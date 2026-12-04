@@ -201,3 +201,24 @@ Correctness: G5 suite passes; 1 GB rnd/rep roundtrip byte-identical; ratio
 unchanged (1 GB rep level 1: GPU 97934 B vs CPU 97853 B, +0.08%; level 3:
 byte-identical csize).
 
+
+## G23 : per-position device work (2026-12-04, RTX 3070, driver 620.70.10, CUDA 13.4)
+
+Warp-aggregated atomics (`__match_any_sync` grouping) in fillHist/scatter/insert
+plus the fused candidate-slot clear in search (the 16 MB/batch `d_cand` memset is
+gone; the greedy walk is bounded by the last slot search writes). Commits
+`bcb4f3b53`, `f81933269`, `608638ff5`, `8826193eb`; details and methodology in
+RELEASE_GOALS.md (G23). Controlled `.so`-swap A/B vs f9d625b88, min-of-3/5
+interleaved (GPUs shared with a llama-server - only A/B ratios are meaningful):
+
+| dataset  | device total/batch | HOSTPROF wait/block | csize            |
+| -------- | ------------------ | ------------------- | ---------------- |
+| rep256   | 1.00x              | -3.1%               | parity (~74.5 KiB)|
+| rnd256   | 0.97x (neutral)    | -1.1%               | parity (256 MiB)  |
+| zeros16  | **4.71x** (fillHist 10.1x, scatter 10.7x, insert 18.8x) | - | **708 -> 590 B** |
+
+The G22 "data-independent per-position phases" hypothesis held only for
+content with intra-warp same-hash duplicates; the remaining rep gap is pipeline
+latency (wait 0.066 ms/block vs device phase total 0.0184 ms/block), not device
+compute. G5 suite passes at every commit; 256 MB and 1 GB rep roundtrips
+byte-identical.

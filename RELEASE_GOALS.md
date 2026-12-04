@@ -652,3 +652,84 @@ data-independent phases (H2D 0.058 + fillHist 0.110 + rowScan 0.014 + scatter
 ms/block), which is above the CPU's 0.0205 ms/block even with a zero-cost
 greedy. Closing it needs cheaper fillHist/scatter/search (the per-position
 work), not the greedy.
+
+**G23 : per-position device work - warp-aggregated atomics + fused candidate
+clear (2026-12-04, RTX 3070, driver 620.70.10, CUDA 13.4, L1, -T1).**
+The G22 follow-up, one commit per kernel. The three atomic-heavy per-position
+kernels (fillHist/scatter/insert) now aggregate same-hash lanes of a warp with
+`__match_any_sync` (up to 32x fewer atomics on same-hash-heavy content), and
+the un-instrumented 16 MB-per-batch `d_cand` memset between scatter and search
+is fused into the search kernel (every valid position writes its own 8-byte
+slot; the greedy walk is bounded by `pib + MATCH_CAP <= size`, the last slot
+the search is guaranteed to write, so no tail slot is ever read stale):
+
+- *G23.1 (fillHist, `bcb4f3b53`)* : shared-memory blockMeta (the per-thread
+  locate walk was a chain of dependent global loads) + warp-aggregated
+  histogram atomicAdd. All-same-byte 16 MB: 0.346 -> 0.032 ms/batch (10.7x).
+- *G23.2 (scatter, `f81933269`)* : warp-grouped slot reservation - the group
+  leader adds the group size to the row counter in ONE atomicAdd and
+  broadcasts the base with `__shfl_sync`; lanes take consecutive slots in
+  lane (= position) order. Same effect on the row order: within a warp the
+  row is now *exactly* in position order (before: atomic completion order,
+  only approximately lane order), so the search sees fewer inversions -
+  all-same-byte 16 MB csize improves 708 -> 590 B. Scatter 0.350 -> 0.032
+  ms/batch (10.8x) on that content.
+- *G23.3 (search, `608638ff5`)* : fused candidate-slot clear (above). The
+  memset was a full pass of its own (B x 128 KB x 8 B = 16 MB/batch) outside
+  every profiler phase; HOSTPROF wait/block (interleaved A/B vs the
+  f9d625b88 binary) : rep256 0.0626 -> 0.0591 ms (-5.6%), rnd256 0.0483 ->
+  0.0419 (-13.2%). The search kernel's own phase time is unchanged (the
+  writes ride along with it).
+- *G23.4 (insert, `8826193eb`)* : warp-aggregated atomicMax - positions rise
+  with lane index, so the group's latest position is its last lane's value
+  (one `__shfl_sync`) and the leader issues one atomicMax. Singleton groups
+  (random data) keep the direct atomic : routing them through the shuffle
+  adds a dependent step before the atomic and regressed rnd insert 0.020 ->
+  0.033 ms/batch. All-same-byte insert 0.326 -> 0.016 ms/batch (20x).
+
+Series-level controlled A/B (same binary, `libzstd_gpu_shared.so` swapped
+between f9d625b88 and HEAD, interleaved runs, min-of-3 phases / min-of-5
+HOSTPROF - the machine's GPUs are shared with a llama-server, so absolute
+numbers run above the quiet-GPU figures; only the A/B ratios are meaningful):
+
+| dataset  | phase            | G22 base | G23 HEAD | ratio  |
+| -------- | ---------------- | -------- | -------- | ------ |
+| rep256   | fillHist         | 0.0352   | 0.0353   | 1.00x  |
+|          | scatter          | 0.0518   | 0.0520   | 1.00x  |
+|          | search           | 0.0446   | 0.0455   | 0.98x  |
+|          | insert           | 0.0293   | 0.0295   | 0.99x  |
+|          | **total/batch**  | **0.2951** | **0.2952** | 1.00x |
+| rnd256   | fillHist         | 0.0255   | 0.0269   | 0.95x  |
+|          | scatter          | 0.0509   | 0.0512   | 0.99x  |
+|          | search           | 0.0519   | 0.0551   | 0.94x  |
+|          | insert           | 0.0178   | 0.0184   | 0.97x  |
+|          | **total/batch**  | **0.2227** | **0.2288** | 0.97x |
+| zeros16  | fillHist         | 0.3246   | 0.0321   | 10.1x  |
+|          | scatter          | 0.3308   | 0.0310   | 10.7x  |
+|          | insert           | 0.3087   | 0.0164   | 18.8x  |
+|          | **total/batch**  | **1.1466** | **0.2436** | **4.71x** |
+
+HOSTPROF wait/block (min-of-5 interleaved) : rep256 0.0677 -> 0.0656 ms
+(-3.1%), rnd256 0.0463 -> 0.0458 (-1.1%).
+
+What this says about the G22 rep gap : the per-position atomic bottleneck was
+**content-dependent**, not data-independent as G22 assumed. It only exists
+where a warp's 32 consecutive positions share hashes (all-same-byte, periods
+<= 32 B, long same-byte runs) - there the series is a 4.7x device-time win
+plus a ratio win. rep (57 B period) and rnd have no intra-warp duplicates, so
+the aggregations are neutral and the only per-position win is the fused clear
+(-3.1% wait on rep). On this 3070 the rep device phase total is now 0.0184
+ms/block (0.2951/16) - *below* the CPU's 0.0205 ms/block rep figure - while
+the per-block HOSTPROF wait is 0.066 ms : the remaining rep end-to-end gap is
+**pipeline latency** (launches, staging, per-batch fixed costs), not device
+compute. The next lever is the per-batch fixed cost (fewer/cheaper launches,
+deeper batches - G10/G11 territory), not the per-position kernels.
+
+Correctness : G5 suite passes at every commit; 256 MB rep and 1 GB rep
+roundtrips byte-identical (`cmp`); 1 GB rep GPU csize unchanged by the series
+(309733 B HEAD vs 310765 B base, within the pre-existing cross-run scatter
+nondeterminism). Note the 1 GB rep csize on *this* dataset (rep16 x 64, 57 B
+period) is ~3.2x the CPU's (98180 B) on base and HEAD alike - a pre-existing
+property of this generator (G21 caveat #2), not a G23 regression; the G14
++0.08% figure was measured on a different periodic dataset. rep256 GPU csize
+74.1-75.0 KiB vs CPU ~74.5 KiB (parity); zeros16 csize improves 708 -> 590 B.
