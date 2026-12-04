@@ -141,14 +141,45 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
                             unsigned* __restrict__ d_hist,
                             unsigned totalPos)
 {
+    /* G23.1 : the per-block metadata is cached in shared memory once per CUDA
+     * block. The per-thread gpuBatchLocate walk over d_blockMeta was a chain
+     * of dependent global loads (up to B iterations) executed by every thread;
+     * the shared copy turns it into cheap shared-memory reads. */
+    __shared__ unsigned s_meta[ZSTD_GPU_MAX_BATCH * 2];
+    {
+        unsigned const nMeta = B * 2u;
+        for (unsigned e = threadIdx.x; e < nMeta; e += blockDim.x)
+            s_meta[e] = d_blockMeta[e];
+    }
+    __syncthreads();
+
     unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= totalPos) return;
-    unsigned i, a, pib;
-    gpuBatchLocate(d_blockMeta, B, t, i, a, pib);
-    unsigned char const* const p = d_window + (a - winBase);
-    unsigned const h = gpuHash(p, hashLog, mls);
-    d_posHash[t] = ((unsigned long long)a << 32) | (unsigned long long)h;
-    atomicAdd(&d_hist[h], 1);
+    unsigned const active = (t < totalPos);
+    unsigned a = 0;
+    unsigned h = 0xFFFFFFFFu;   /* inactive lanes : outside the hash range */
+    if (active) {
+        unsigned i, pib;
+        gpuBatchLocate(s_meta, B, t, i, a, pib);
+        h = gpuHash(d_window + (a - winBase), hashLog, mls);
+        d_posHash[t] = ((unsigned long long)a << 32) | (unsigned long long)h;
+    }
+    /* G23.1 : warp-aggregated histogram update. __match_any_sync groups the
+     * active lanes of the warp by fingerprint; the group leader adds the
+     * group's size in one atomicAdd instead of one atomic per lane. On
+     * content with short repeats (same-hash neighbors) this cuts the
+     * histogram atomic traffic up to 32x; on random data the groups are
+     * singletons and the cost is unchanged (match_any is one instruction).
+     * The inactive lanes carry h = 0xFFFFFFFF (outside the hash range, so
+     * they never join a group) and take part in the sync only. */
+    {
+        unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
+        if (active) {
+            unsigned const mask = __match_any_sync(activeMask, h);
+            unsigned const lane = threadIdx.x & 31u;
+            if (lane == ((unsigned)__ffs(mask) - 1u))
+                atomicAdd(&d_hist[h], __popc(mask));
+        }
+    }
 }
 
 /* ======================================================================== */
