@@ -305,13 +305,33 @@ __global__ void gpuScatter(unsigned totalPos,
                            unsigned long long* __restrict__ d_sorted,
                            unsigned* __restrict__ d_slot)
 {
+    /* G23.2 : warp-grouped slot reservation. Same-hash lanes of a warp take
+     * consecutive slots in lane (i.e. position) order : the group leader adds
+     * the group size to the row counter in ONE atomicAdd and broadcasts the
+     * base with __shfl_sync; each lane offsets it by its rank within the
+     * group. Atomic traffic drops up to 32x on same-hash-heavy content, and
+     * the within-warp row order becomes exactly position order (before, it
+     * followed atomic completion order, only approximately lane order).
+     * Cross-warp order is unchanged (still scheduling-dependent, hence the
+     * search's inversion fallback). */
     unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= totalPos) return;
-    unsigned const h = (unsigned)d_posHash[t];
-    unsigned const slot = atomicAdd(&d_rowCounter[h], 1);
-    unsigned const dst = d_rowStart[h] + slot;
-    d_sorted[dst] = d_posHash[t];
-    d_slot[t] = dst;
+    unsigned const active = (t < totalPos);
+    unsigned long long const packed = active ? d_posHash[t] : 0ull;
+    unsigned const h = (unsigned)packed;   /* inactive lanes : h unused */
+    if (active) {
+        unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
+        unsigned const mask = __match_any_sync(activeMask, h);
+        unsigned const lane = threadIdx.x & 31u;
+        unsigned const leader = (unsigned)__ffs(mask) - 1u;
+        unsigned const rank = __popc(mask & ((1u << lane) - 1u));
+        unsigned base = 0;
+        if (lane == leader)
+            base = atomicAdd(&d_rowCounter[h], __popc(mask));
+        base = __shfl_sync(mask, base, (int)leader);
+        unsigned const dst = d_rowStart[h] + base + rank;
+        d_sorted[dst] = packed;
+        d_slot[t] = dst;
+    }
 }
 
 /* The search (sort-free, G6): for each valid position, the in-batch
