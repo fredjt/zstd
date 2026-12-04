@@ -469,12 +469,40 @@ __global__ void gpuInsert(unsigned totalPos,
                           const unsigned long long* __restrict__ d_posHash,
                           unsigned* __restrict__ d_table)
 {
+    /* G23.4 : warp-aggregated table update. Same-hash lanes of a warp are
+     * grouped with __match_any_sync; positions rise with lane index, so the
+     * group's maximum is the last lane's value, read with one __shfl_sync.
+     * The group leader then issues ONE atomicMax instead of one per position
+     * (up to 32x fewer table atomics on same-hash-heavy content; on random
+     * data the groups are singletons and the cost is unchanged). The stored
+     * value semantics are identical : the latest position per fingerprint
+     * (pos+1, 0 = empty). */
     unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= totalPos) return;
-    unsigned long long const packed = d_posHash[t];
-    unsigned const a = (unsigned)(packed >> 32);
-    unsigned const h = (unsigned)packed;
-    atomicMax(d_table + h, a + 1);   /* store pos+1; a+1 is the latest so far */
+    unsigned const active = (t < totalPos);
+    unsigned a = 0;
+    unsigned h = 0;
+    if (active) {
+        unsigned long long const packed = d_posHash[t];
+        a = (unsigned)(packed >> 32);
+        h = (unsigned)packed;
+    }
+    if (active) {
+        unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
+        unsigned const mask = __match_any_sync(activeMask, h);
+        unsigned const lane = threadIdx.x & 31u;
+        if (mask == (1u << lane)) {
+            /* Singleton group (random data) : issue the atomic directly on
+             * the lane's own value. Routing singletons through the shuffle
+             * adds a dependent step before the atomic and measurably lowers
+             * the atomic issue rate (rnd insert 0.020 -> 0.033 ms/batch). */
+            atomicMax(d_table + h, a + 1u);   /* store pos+1 */
+        } else {
+            unsigned const lastLane = 31u - (unsigned)__clz(mask);
+            unsigned const val = __shfl_sync(mask, a + 1u, (int)lastLane);
+            if (lane == ((unsigned)__ffs(mask) - 1u))
+                atomicMax(d_table + h, val);   /* the latest so far */
+        }
+    }
 }
 
 /* ======================================================================== */
