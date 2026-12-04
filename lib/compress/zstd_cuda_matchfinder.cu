@@ -428,17 +428,30 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
              * ZSTD_GPU_MATCH_CAP and the greedy extends it. */
             pass = (gpuRead64(d_window + (a - winBase)) == gpuRead64(qp));
         }
-        if (pass) {
-            /* Frame-block index and position-within-block from the absolute
-             * position (the batch starts at batchStart, blocks are BLOCKSIZE
-             * apart, a power of two). */
+        /* G23.3 : the candidate-slot clear is fused into the search : every
+         * valid position writes its own 8-byte slot unconditionally (the
+         * candidate writes (offset, CAP), a non-candidate writes (0, 0)).
+         * This removes the per-batch full d_cand memset that used to run
+         * before the search (B * 128 KB * 8 B = up to 16 MB per batch, in a
+         * pass of its own). Slots past a block's valid positions (the last 7
+         * bytes of a partial block) are never read : the prefilter only
+         * produces candidates where 8 bytes fit, and the greedy walk stops
+         * at pib + ZSTD_GPU_MATCH_CAP <= size. Frame-block index and
+         * position-within-block from the absolute position (the batch starts
+         * at batchStart, blocks are BLOCKSIZE apart, a power of two). */
+        {
             unsigned const off = a - batchStart;
             i = off >> 17;
             unsigned const pib = off & (ZSTD_GPU_BLOCKSIZE - 1);
             unsigned* const c = d_cand + (i * ZSTD_GPU_BLOCKSIZE + pib) * 2;
-            c[0] = a - qc;                    /* offset */
-            c[1] = ZSTD_GPU_MATCH_CAP;        /* capped length (the greedy extends it) */
-            isCand = 1;
+            if (pass) {
+                c[0] = a - qc;                    /* offset */
+                c[1] = ZSTD_GPU_MATCH_CAP;        /* capped length (the greedy extends it) */
+                isCand = 1;
+            } else {
+                c[0] = 0;
+                c[1] = 0;
+            }
         }
     }
     if (isCand) atomicAdd(&s_count[i], 1);   /* per-CUDA-block reduction */
@@ -518,14 +531,19 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
     for (;;) {
         /* Phase A : thread 0 finds the next match-start (or marks done). */
         if (t == 0) {
+            /* G23.3 : the walk is bounded by pib + MATCH_CAP <= size, the
+             * last slot the search is guaranteed to write (a candidate needs
+             * 8 bytes to fit). Slots past it belonged to no position and
+             * used to be zeroed by the pre-search d_cand memset, which the
+             * fused clear removed; reading them could pick up stale data. */
             unsigned pib = s_pib;
             unsigned off = 0;
-            while (pib + 1 < size) {
+            while (pib + ZSTD_GPU_MATCH_CAP <= size) {
                 off = d_cand[(i * ZSTD_GPU_BLOCKSIZE + pib) * 2];
                 if (off != 0) break;
                 pib++;
             }
-            if (pib + 1 >= size) { s_state = 1; }
+            if (pib + ZSTD_GPU_MATCH_CAP > size) { s_state = 1; }
             else { s_pib = pib; s_off = off; }
         }
         __syncthreads();
@@ -1129,12 +1147,10 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 (unsigned long long*)gpuMF->d_keyA, (unsigned*)gpuMF->d_slot);
             gpuProfRec(gpuMF, buf, 7, gpuMF->stream);
 
-            /* Clear the batch's candidate slots before the search. The search
-             * only writes positions that yield a valid candidate, and the
-             * greedy treats any non-zero offset as a match : stale data from a
-             * previous batch must not leak through as a phantom match. */
-            if (cudaMemsetAsync(gpuMF->d_cand, 0, (size_t)count * ZSTD_GPU_BLOCKSIZE * 8, gpuMF->stream) != cudaSuccess)
-                return ERROR(GPU_cudaMemcpyFailed);
+            /* G23.3 : the d_cand clear is fused into gpuSearch (every valid
+             * position writes its own slot), so the 16 MB-per-batch memset is
+             * gone. Only the tiny per-block candidate counts still need
+             * clearing (the search accumulates into them with atomics). */
             if (cudaMemsetAsync(gpuMF->d_nbCand, 0, (size_t)count * 4, gpuMF->stream) != cudaSuccess)
                 return ERROR(GPU_cudaMemcpyFailed);
 
