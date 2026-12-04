@@ -58,6 +58,12 @@ whose name is derived from the source _file_ name:
 It is possible to concatenate multiple `.zst` files. `zstd` will decompress
 such agglomerated file as if it was a single `.zst` file.
 
+### Symbolic Links
+A symbolic link named on the command line is followed when the output is
+standard output (`-c`, `--stdout`), and with `-t` and `-l`. Otherwise, or when
+`-r` is used, symbolic links are skipped with a warning. `-f` overrides this
+and follows all symbolic links.
+
 OPTIONS
 -------
 
@@ -121,8 +127,13 @@ the last one takes effect.
 * `--fast[=#]`:
     switch to ultra-fast compression levels.
     If `=#` is not present, it defaults to `1`.
+    `#` must be a positive integer. Values above the maximum supported by the
+    linked library (`-ZSTD_minCLevel()`, currently 131072) are clamped to that
+    maximum.
     The higher the value, the faster the compression speed,
     at the cost of some compression ratio.
+    Start with `--fast=1` or `--fast=4` and benchmark on your own data before
+    choosing a higher value; the speed and ratio trade-off depends on the input.
     This setting overwrites compression level if one was set previously.
     Similarly, if a compression level is set after `--fast`, it overrides it.
 * `-T#`, `--threads=#`:
@@ -310,15 +321,19 @@ the last one takes effect.
 * `-q`, `--quiet`:
     suppress warnings, interactivity, and notifications.
     specify twice to suppress errors too.
-* `--no-progress`:
-    do not display the progress bar, but keep all other messages.
+* `--[no-]progress`:
+    `--progress` displays the progress bar even where it is hidden by default:
+    when `stderr` is not a console (pipe, file), when the output is `stdout`, or with `-q`.
+    Each update starts with a carriage return (`\r`).
+    `--no-progress` does not display the progress bar, but keeps all other messages.
 * `--show-default-cparams`:
     shows the default compression parameters that will be used for a particular input file, based on the provided compression level and the input size.
     If the provided file is not a regular file (e.g. a pipe), this flag will output the parameters used for inputs of unknown size.
 * `--exclude-compressed`:
     only compress files that are not already compressed.
 * `--`:
-    All arguments after `--` are treated as files
+    All arguments after `--` are treated as files.
+    `-` still means standard input: a file named `-` can be given as `./-`.
 
 
 ### gzip Operation Modifiers
@@ -335,8 +350,8 @@ options that intend to mimic the `gzip` behavior:
 ### Environment Variables
 Employing environment variables to set parameters has security implications.
 Therefore, this avenue is intentionally limited.
-Only `ZSTD_CLEVEL` and `ZSTD_NBTHREADS` are currently supported.
-They set the default compression level and number of threads to use during compression, respectively.
+Only `ZSTD_CLEVEL`, `ZSTD_NBTHREADS` and `ZSTD_MEMORY` are currently supported.
+They set the default compression level, the number of threads to use during compression, and the memory limit, respectively.
 
 `ZSTD_CLEVEL` can be used to set the level between 1 and 19 (the "normal" range).
 If the value of `ZSTD_CLEVEL` is not a valid integer, it will be ignored with a warning message.
@@ -348,8 +363,14 @@ If the value of `ZSTD_NBTHREADS` is not a valid unsigned integer, it will be ign
 which is either 64 in 32-bit mode, or 256 for 64-bit environments.
 `zstd` must be compiled with multithread support for this variable to have any effect.
 
-They can both be overridden by corresponding command line arguments:
-`-#` for compression level and `-T#` for number of compression threads.
+`ZSTD_MEMORY` can be used to set the memory limit, with the same syntax as `--memory=#` (for example `ZSTD_MEMORY=2GiB`).
+If the value of `ZSTD_MEMORY` is not a valid size, it will be ignored with a warning message.
+`ZSTD_MEMORY` just replaces the default memory limit of decompression and `--patch-from` (128 MiB), see `--memory=#`.
+It does not change the limit for dictionary training.
+
+They can be overridden by corresponding command line arguments:
+`-#` for compression level, `-T#` for number of compression threads,
+and `-M#`, `--memory=#` or `--long=#` for the memory limit.
 
 
 ADVANCED COMPRESSION OPTIONS
@@ -541,6 +562,8 @@ Compression of small files similar to the sample set will be greatly improved.
     The slower cover dictionary builder can be accessed with `--train-cover`.
     Default `--train` is equivalent to `--train-fastcover=d=8,steps=4`.
 
+    The dictionary is saved in the zstd dictionary format, see `--raw-dict` for a raw dictionary.
+
 * `-o FILE`:
     Dictionary saved into `FILE` (default name: dictionary).
 * `--maxdict=#`:
@@ -587,6 +610,15 @@ Compression of small files similar to the sample set will be greatly improved.
     This compares favorably to 4 bytes default.
 
     Note that RFC8878 reserves IDs less than 32768 and greater than or equal to 2\^31, so they should not be used in public.
+
+* `--raw-dict`:
+    Save a raw dictionary: only its content, without the zstd header
+    (magic number, dictionary ID and entropy tables).
+    Some formats require a raw dictionary, such as the `dcz` content encoding
+    of HTTP Compression Dictionary Transport (RFC 9842).
+    `zstd -D` accepts raw dictionaries too,
+    but the full dictionary usually compresses better, thanks to its entropy tables.
+    `--dictID` has no effect with `--raw-dict`.
 
 * `--train-cover[=k#,d=#,steps=#,split=#,shrink[=#]]`:
     Select parameters for the default dictionary builder algorithm named cover.

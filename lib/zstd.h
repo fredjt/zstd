@@ -8,6 +8,14 @@
  * You may select, at your option, one of the above-listed licenses.
  */
 
+/* The clang module libzstd (lib/module.modulemap, used by the Swift package)
+ * always exposes the static-only API: a module map can't define macros. */
+#if defined(__building_module)
+#  if __building_module(libzstd) && !defined(ZSTD_STATIC_LINKING_ONLY)
+#    define ZSTD_STATIC_LINKING_ONLY
+#  endif
+#endif
+
 #ifndef ZSTD_H_235446
 #define ZSTD_H_235446
 
@@ -62,7 +70,7 @@ extern "C" {
 #else
 #  if defined (__cplusplus) && (__cplusplus >= 201402) /* C++14 or greater */
 #    define ZSTD_DEPRECATED(message) [[deprecated(message)]]
-#  elif (defined(GNUC) && (GNUC > 4 || (GNUC == 4 && GNUC_MINOR >= 5))) || defined(__clang__) || defined(__IAR_SYSTEMS_ICC__)
+#  elif (defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 5))) || defined(__clang__) || defined(__IAR_SYSTEMS_ICC__)
 #    define ZSTD_DEPRECATED(message) __attribute__((deprecated(message)))
 #  elif defined(__GNUC__) && (__GNUC__ >= 3)
 #    define ZSTD_DEPRECATED(message) __attribute__((deprecated))
@@ -106,6 +114,119 @@ extern "C" {
   Advanced experimental APIs should never be used with a dynamically-linked
   library. They are not "stable"; their definitions or signatures may change in
   the future. Only static linking is allowed.
+*******************************************************************************/
+
+/*******************************************************************************
+  Compatibility
+
+  Cross-version compatibility:
+    Zstd guarantees cross-version compatibility, in both directions:
+      - Backward compatibility. Every zstd decompressor can decode frames
+        produced by any earlier zstd compressor, back to v1.0. This holds
+        indefinitely: all future versions will keep decoding data written by
+        old compressors.
+      - Forward compatibility. Every zstd v1.x decompressor can decode any frame
+        produced by any zstd v1.x compressor, including compressor versions
+        released after that decompressor. This holds for the entire v1.x line.
+        As of November 2026, there are no plans for a v2.0.
+    Upgrading or downgrading within v1.x never requires re-compressing
+    existing data.
+
+    The guarantee has these conditions:
+      - Resources. A frame can require more memory than a decompressor is
+        configured to accept. By default the streaming decompressor rejects
+        windows larger than (1 << ZSTD_WINDOWLOG_LIMIT_DEFAULT) bytes. Use
+        ZSTD_d_windowLogMax to raise the limit when decoding frames compressed
+        with a larger window (e.g. `--long=31` in the CLI).
+      - Dictionaries. Frames compressed with a dictionary can only be decoded
+        with that same dictionary.
+      - Non-default formats. Variants that are not the standard frame format,
+        such as ZSTD_f_zstd1_magicless, must be selected explicitly on both the
+        compression and decompression side.
+      - Decoder bugs. Some decompressor versions are known to wrongly reject
+        certain valid frames. These bugs, the versions they affect, and whether
+        the reference compressor can produce the affected frames, are
+        documented in doc/decompressor_errata.md. Most of the listed frames are
+        never produced by the reference compressor, so they mostly matter when
+        decoding data from other compressors.
+
+  Third-party implementations:
+    The zstd format is specified by RFC 8878 (see also
+    doc/zstd_compression_format.md). Any compressor or decompressor that
+    correctly implements the specification is compatible with the reference
+    library: the reference decompressor decodes frames from such a compressor,
+    and such a decompressor decodes frames from the reference compressor.
+    Zstd cannot guarantee the correctness of third-party code. If a frame
+    produced by a third-party compressor is rejected by the reference
+    decompressor, that usually indicates a bug in the third-party
+    implementation. If the frame is valid, it is a bug in the reference
+    decompressor: please report it, so it can be fixed and added to
+    doc/decompressor_errata.md.
+*******************************************************************************/
+
+/*******************************************************************************
+  Determinism
+
+  Decompression:
+    Decompressing a valid zstd frame always produces the same output. The result
+    is fully defined by the zstd format specification (RFC 8878), and does not
+    depend on the library version, build options, or the decompression API used.
+    A limit such as a maximum window size may make decompression fail, but
+    never changes the output.
+
+  Compression:
+    The zstd format does not dictate what a compressor must produce, so many
+    different compressed representations of the same data are valid. Zstd's
+    compressor is nonetheless deterministic, within the limits listed below:
+    compressing the same input with the same zstd version and the same
+    parameters produces the same compressed bytes, regardless of:
+      - the CPU architecture, SIMD extensions available at runtime, operating
+        system, or compiler, as long as the pointer width (32-bit or 64-bit)
+        is the same (see the limits below);
+      - whether the compression context is new or was used for earlier
+        compressions;
+      - the number of worker threads (any ZSTD_c_nbWorkers >= 1 gives the same
+        result), and thread scheduling.
+    This only holds when ZSTD_isDeterministicBuild() returns 1. If it returns 0,
+    the library was built with options that change the compressor's output.
+
+  Limits of the guarantee, i.e. what can change the compressed output:
+    - Library version. The output may change between any two versions, including
+      patch releases. Compression levels may map to different internal
+      parameters in different versions. Do not assume that two versions produce
+      byte-identical output.
+    - Parameters. This includes the compression level, every explicitly set
+      parameter, and the source size, whether pledged with
+      ZSTD_CCtx_setPledgedSrcSize() or passed to a one-shot function. Zstd
+      tunes its parameters for small inputs, so the same data compressed with
+      its size known and with its size unknown may produce different output.
+    - Single-threaded (ZSTD_c_nbWorkers == 0) and multi-threaded
+      (ZSTD_c_nbWorkers >= 1) compression produce different output, because
+      multi-threaded compression splits the input into jobs. ZSTD_c_jobSize and
+      ZSTD_c_overlapLog also change the multi-threaded output.
+    - 32-bit vs 64-bit. No determinism is guaranteed between 32-bit and 64-bit
+      builds. 32-bit and 64-bit builds produce the same output for the majority
+      of parameters and inputs, however there are a few known differences and
+      testing gaps, so no determinism guarantee is provided at this time.
+    - Streaming. The output depends on the ZSTD_EndDirective values passed to
+      ZSTD_compressStream2(): ZSTD_e_flush and ZSTD_e_end end the current block.
+      Even without flushing, identical output is only guaranteed for an
+      identical sequence of calls, not merely identical input data. Different
+      entry points (one-shot, streaming, ...) are not guaranteed to produce the
+      same output for the same data and parameters.
+    - Dictionaries and prefixes. The dictionary content, how it is loaded
+      (e.g. raw buffer vs ZSTD_CDict vs prefix), and dictionary-related
+      parameters can change the output. A prefix that happens to be contiguous
+      in memory with the data being compressed is compressed differently than
+      a non-contiguous one: enable ZSTD_c_deterministicRefPrefix to make the
+      result independent of buffer placement. This covers prefixes, dictionaries
+      loaded by reference, and ZSTD_CDict objects created by reference.
+    - Experimental features, such as external sequence producers, are only
+      deterministic if the code they plug in is.
+
+  Byte-exact output across different versions is therefore never guaranteed.
+  It is never recommended to depend on the exact output of zstd compression,
+  as that locks you into a specific zstd version.
 *******************************************************************************/
 
 /*------   Version   ------*/
@@ -168,6 +289,8 @@ ZSTDLIB_API size_t ZSTD_compress( void* dst, size_t dstCapacity,
  * `dstCapacity` is an upper bound of originalSize to regenerate.
  *  First frame's decompressed size can be extracted using ZSTD_getFrameContentSize().
  *  If maximum upper bound isn't known, prefer using streaming mode to decompress data.
+ *  Note : the whole `dst` buffer, up to `dstCapacity`, may be used as workspace.
+ *         Bytes beyond the returned size can be overwritten: their content is unspecified.
  * @return : the number of bytes decompressed into `dst` (<= `dstCapacity`),
  *           or an errorCode if it fails (which can be tested using ZSTD_isError()). */
 ZSTDLIB_API size_t ZSTD_decompress( void* dst, size_t dstCapacity,
@@ -225,6 +348,28 @@ ZSTDLIB_API unsigned long long ZSTD_getDecompressedSize(const void* src, size_t 
  *          it returns the size of the complete skippable frame,
  *          which is always equal to its content size + 8 bytes for headers. */
 ZSTDLIB_API size_t ZSTD_findFrameCompressedSize(const void* src, size_t srcSize);
+
+typedef enum { ZSTD_frame, ZSTD_skippableFrame } ZSTD_FrameType_e;
+#define ZSTD_frameType_e ZSTD_FrameType_e /* old name */
+typedef struct {
+    unsigned long long frameContentSize; /**< if == ZSTD_CONTENTSIZE_UNKNOWN, it means this field is not available. 0 means "empty" */
+    unsigned long long windowSize;       /**< can be very large, up to <= frameContentSize */
+    unsigned blockSizeMax;
+    ZSTD_FrameType_e frameType;          /**< if == ZSTD_skippableFrame, frameContentSize is the size of skippable content */
+    unsigned headerSize;
+    unsigned dictID;                     /**< for ZSTD_skippableFrame, contains the skippable magic variant [0-15] */
+    unsigned checksumFlag;
+    unsigned _reserved1;
+    unsigned _reserved2;
+} ZSTD_FrameHeader;
+#define ZSTD_frameHeader ZSTD_FrameHeader /* old name */
+
+/*! ZSTD_getFrameHeader() : Requires v1.6.0+
+ *  decode Frame Header into `zfhPtr`, or requires larger `srcSize`.
+ * @return : 0 => header is complete, `zfhPtr` is correctly filled,
+ *          >0 => `srcSize` is too small, @return value is the wanted `srcSize` amount, `zfhPtr` is not filled,
+ *           or an error code, which can be tested using ZSTD_isError() */
+ZSTDLIB_API size_t ZSTD_getFrameHeader(ZSTD_FrameHeader* zfhPtr, const void* src, size_t srcSize);
 
 
 /*======  Compression helper functions  ======*/
@@ -943,6 +1088,8 @@ ZSTDLIB_API size_t ZSTD_initDStream(ZSTD_DStream* zds);
  *   check ZSTD_decompressStream() @return value,
  *   if > 0, invoke it again to flush remaining data to output.
  * Note : with no additional input, amount of data flushed <= ZSTD_BLOCKSIZE_MAX.
+ * Note : the whole output buffer, from `output.pos` to `output.size`, may be used as workspace.
+ *        Bytes beyond the updated `output.pos` can be overwritten: their content is unspecified.
  *
  * @return : 0 when a frame is completely decoded and fully flushed,
  *           or an error code, which can be tested using ZSTD_isError(),
@@ -986,7 +1133,8 @@ ZSTDLIB_API size_t ZSTD_compress_usingDict(ZSTD_CCtx* ctx,
  *         It's intended for a dictionary used only once.
  *  Note : When `dict == NULL || dictSize < 8` no dictionary is used.
  *  Note : The streaming session of @dctx is reset first, as with
- *         ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only). */
+ *         ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only).
+ *  Note : like ZSTD_decompress(), the whole `dst` buffer may be used as workspace. */
 ZSTDLIB_API size_t ZSTD_decompress_usingDict(ZSTD_DCtx* dctx,
                                              void* dst, size_t dstCapacity,
                                        const void* src, size_t srcSize,
@@ -1036,6 +1184,13 @@ typedef struct ZSTD_DDict_s ZSTD_DDict;
  *  dictBuffer can be released after DDict creation, as its content is copied inside DDict. */
 ZSTDLIB_API ZSTD_DDict* ZSTD_createDDict(const void* dictBuffer, size_t dictSize);
 
+/*! ZSTD_createDDict_byReference() : Requires v1.6.0+
+ *  Create a digested dictionary, ready to start decompression operation without startup delay.
+ *  Dictionary content is referenced, and therefore stays in dictBuffer.
+ *  It is important that dictBuffer outlives DDict,
+ *  it must remain read accessible throughout the lifetime of DDict */
+ZSTDLIB_API ZSTD_DDict* ZSTD_createDDict_byReference(const void* dictBuffer, size_t dictSize);
+
 /*! ZSTD_freeDDict() :
  *  Function frees memory allocated with ZSTD_createDDict()
  *  If a NULL pointer is passed, no operation is performed. */
@@ -1046,7 +1201,8 @@ ZSTDLIB_API size_t      ZSTD_freeDDict(ZSTD_DDict* ddict);
  *  Recommended when same dictionary is used multiple times.
  *  Uses the supplied DDict, regardless of dictionaries referenced in dctx.
  *  The streaming session of @dctx is reset first, as with
- *  ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only). */
+ *  ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only).
+ *  Like ZSTD_decompress(), the whole `dst` buffer may be used as workspace. */
 ZSTDLIB_API size_t ZSTD_decompress_usingDDict(ZSTD_DCtx* dctx,
                                               void* dst, size_t dstCapacity,
                                         const void* src, size_t srcSize,
@@ -1124,6 +1280,23 @@ ZSTDLIB_API unsigned ZSTD_getDictID_fromFrame(const void* src, size_t srcSize);
  */
 ZSTDLIB_API size_t ZSTD_CCtx_loadDictionary(ZSTD_CCtx* cctx, const void* dict, size_t dictSize);
 
+typedef enum {
+    ZSTD_dct_auto = 0,       /**< dictionary is "full" when starting with ZSTD_MAGIC_DICTIONARY, otherwise it is "rawContent" */
+    ZSTD_dct_rawContent = 1, /**< ensures dictionary is always loaded as rawContent, even if it starts with ZSTD_MAGIC_DICTIONARY */
+    ZSTD_dct_fullDict = 2    /**< refuses to load a dictionary if it does not respect Zstandard's specification, starting with ZSTD_MAGIC_DICTIONARY */
+} ZSTD_dictContentType_e;
+
+typedef enum {
+    ZSTD_dlm_byCopy = 0,  /**< Copy dictionary content internally */
+    ZSTD_dlm_byRef = 1    /**< Reference dictionary content -- the dictionary buffer must outlive its users. */
+} ZSTD_dictLoadMethod_e;
+
+/*! ZSTD_CCtx_loadDictionary_advanced() : Requires v1.6.0+
+ *  Same as ZSTD_CCtx_loadDictionary(), but gives finer control over
+ *  how to load the dictionary (by copy ? by reference ?)
+ *  and how to interpret it (automatic ? force raw mode ? full mode only ?) */
+ZSTDLIB_API size_t ZSTD_CCtx_loadDictionary_advanced(ZSTD_CCtx* cctx, const void* dict, size_t dictSize, ZSTD_dictLoadMethod_e dictLoadMethod, ZSTD_dictContentType_e dictContentType);
+
 /*! ZSTD_CCtx_refCDict() : Requires v1.4.0+
  *  Reference a prepared dictionary, to be used for all future compressed frames.
  *  Note that compression parameters are enforced from within CDict,
@@ -1178,6 +1351,13 @@ ZSTDLIB_API size_t ZSTD_CCtx_refPrefix(ZSTD_CCtx* cctx,
  *           how dictionary content is loaded and interpreted.
  */
 ZSTDLIB_API size_t ZSTD_DCtx_loadDictionary(ZSTD_DCtx* dctx, const void* dict, size_t dictSize);
+
+/*! ZSTD_DCtx_loadDictionary_advanced() : Requires v1.6.0+
+ *  Same as ZSTD_DCtx_loadDictionary(),
+ *  but gives direct control over
+ *  how to load the dictionary (by copy ? by reference ?)
+ *  and how to interpret it (automatic ? force raw mode ? full mode only ?). */
+ZSTDLIB_API size_t ZSTD_DCtx_loadDictionary_advanced(ZSTD_DCtx* dctx, const void* dict, size_t dictSize, ZSTD_dictLoadMethod_e dictLoadMethod, ZSTD_dictContentType_e dictContentType);
 
 /*! ZSTD_DCtx_refDDict() : Requires v1.4.0+
  *  Reference a prepared dictionary, to be used to decompress next frames.
@@ -1427,17 +1607,6 @@ typedef struct {
 } ZSTD_parameters;
 
 typedef enum {
-    ZSTD_dct_auto = 0,       /* dictionary is "full" when starting with ZSTD_MAGIC_DICTIONARY, otherwise it is "rawContent" */
-    ZSTD_dct_rawContent = 1, /* ensures dictionary is always loaded as rawContent, even if it starts with ZSTD_MAGIC_DICTIONARY */
-    ZSTD_dct_fullDict = 2    /* refuses to load a dictionary if it does not respect Zstandard's specification, starting with ZSTD_MAGIC_DICTIONARY */
-} ZSTD_dictContentType_e;
-
-typedef enum {
-    ZSTD_dlm_byCopy = 0,  /**< Copy dictionary content internally */
-    ZSTD_dlm_byRef = 1    /**< Reference dictionary content -- the dictionary buffer must outlive its users. */
-} ZSTD_dictLoadMethod_e;
-
-typedef enum {
     ZSTD_f_zstd1 = 0,           /* zstd frame format, specified in zstd_compression_format.md (default) */
     ZSTD_f_zstd1_magicless = 1  /* Variant of zstd frame format, without initial 4-bytes magic number.
                                  * Useful to save 4 bytes per generated frame.
@@ -1564,27 +1733,6 @@ ZSTDLIB_STATIC_API unsigned long long ZSTD_decompressBound(const void* src, size
  *           or an error code (if srcSize is too small) */
 ZSTDLIB_STATIC_API size_t ZSTD_frameHeaderSize(const void* src, size_t srcSize);
 
-typedef enum { ZSTD_frame, ZSTD_skippableFrame } ZSTD_FrameType_e;
-#define ZSTD_frameType_e ZSTD_FrameType_e /* old name */
-typedef struct {
-    unsigned long long frameContentSize; /* if == ZSTD_CONTENTSIZE_UNKNOWN, it means this field is not available. 0 means "empty" */
-    unsigned long long windowSize;       /* can be very large, up to <= frameContentSize */
-    unsigned blockSizeMax;
-    ZSTD_FrameType_e frameType;          /* if == ZSTD_skippableFrame, frameContentSize is the size of skippable content */
-    unsigned headerSize;
-    unsigned dictID;                     /* for ZSTD_skippableFrame, contains the skippable magic variant [0-15] */
-    unsigned checksumFlag;
-    unsigned _reserved1;
-    unsigned _reserved2;
-} ZSTD_FrameHeader;
-#define ZSTD_frameHeader ZSTD_FrameHeader /* old name */
-
-/*! ZSTD_getFrameHeader() :
- *  decode Frame Header into `zfhPtr`, or requires larger `srcSize`.
- * @return : 0 => header is complete, `zfhPtr` is correctly filled,
- *          >0 => `srcSize` is too small, @return value is the wanted `srcSize` amount, `zfhPtr` is not filled,
- *           or an error code, which can be tested using ZSTD_isError() */
-ZSTDLIB_STATIC_API size_t ZSTD_getFrameHeader(ZSTD_FrameHeader* zfhPtr, const void* src, size_t srcSize);
 /*! ZSTD_getFrameHeader_advanced() :
  *  same as ZSTD_getFrameHeader(),
  *  with added capability to select a format (like ZSTD_f_zstd1_magicless) */
@@ -2076,12 +2224,6 @@ size_t ZSTD_compress_usingCDict_advanced(ZSTD_CCtx* cctx,
  *  It saves some memory, but also requires that `dict` outlives its usage within `cctx` */
 ZSTDLIB_STATIC_API size_t ZSTD_CCtx_loadDictionary_byReference(ZSTD_CCtx* cctx, const void* dict, size_t dictSize);
 
-/*! ZSTD_CCtx_loadDictionary_advanced() :
- *  Same as ZSTD_CCtx_loadDictionary(), but gives finer control over
- *  how to load the dictionary (by copy ? by reference ?)
- *  and how to interpret it (automatic ? force raw mode ? full mode only ?) */
-ZSTDLIB_STATIC_API size_t ZSTD_CCtx_loadDictionary_advanced(ZSTD_CCtx* cctx, const void* dict, size_t dictSize, ZSTD_dictLoadMethod_e dictLoadMethod, ZSTD_dictContentType_e dictContentType);
-
 /*! ZSTD_CCtx_refPrefix_advanced() :
  *  Same as ZSTD_CCtx_refPrefix(), but gives finer control over
  *  how to interpret prefix content (automatic ? force raw mode (default) ? full mode only ?) */
@@ -2343,6 +2485,9 @@ ZSTDLIB_STATIC_API size_t ZSTD_CCtx_refPrefix_advanced(ZSTD_CCtx* cctx, const vo
  * contiguous, and is free if they weren't contiguous. We don't expect that
  * intentionally making the dictionary and data contiguous will be worth the
  * cost to memcpy() the data.
+ *
+ * This covers ZSTD_CCtx_refPrefix(), ZSTD_CCtx_loadDictionary_byReference(),
+ * and CDicts created with ZSTD_dlm_byRef.
  */
 #define ZSTD_c_deterministicRefPrefix ZSTD_c_experimentalParam15
 
@@ -2516,26 +2661,12 @@ ZSTDLIB_STATIC_API size_t ZSTD_compressStream2_simpleArgs (
  *  Note 3 : Skippable Frame Identifiers are considered valid. */
 ZSTDLIB_STATIC_API unsigned ZSTD_isFrame(const void* buffer, size_t size);
 
-/*! ZSTD_createDDict_byReference() :
- *  Create a digested dictionary, ready to start decompression operation without startup delay.
- *  Dictionary content is referenced, and therefore stays in dictBuffer.
- *  It is important that dictBuffer outlives DDict,
- *  it must remain read accessible throughout the lifetime of DDict */
-ZSTDLIB_STATIC_API ZSTD_DDict* ZSTD_createDDict_byReference(const void* dictBuffer, size_t dictSize);
-
 /*! ZSTD_DCtx_loadDictionary_byReference() :
  *  Same as ZSTD_DCtx_loadDictionary(),
  *  but references `dict` content instead of copying it into `dctx`.
  *  This saves memory if `dict` remains around.,
  *  However, it's imperative that `dict` remains accessible (and unmodified) while being used, so it must outlive decompression. */
 ZSTDLIB_STATIC_API size_t ZSTD_DCtx_loadDictionary_byReference(ZSTD_DCtx* dctx, const void* dict, size_t dictSize);
-
-/*! ZSTD_DCtx_loadDictionary_advanced() :
- *  Same as ZSTD_DCtx_loadDictionary(),
- *  but gives direct control over
- *  how to load the dictionary (by copy ? by reference ?)
- *  and how to interpret it (automatic ? force raw mode ? full mode only ?). */
-ZSTDLIB_STATIC_API size_t ZSTD_DCtx_loadDictionary_advanced(ZSTD_DCtx* dctx, const void* dict, size_t dictSize, ZSTD_dictLoadMethod_e dictLoadMethod, ZSTD_dictContentType_e dictContentType);
 
 /*! ZSTD_DCtx_refPrefix_advanced() :
  *  Same as ZSTD_DCtx_refPrefix(), but gives finer control over
@@ -3234,14 +3365,14 @@ ZSTDLIB_STATIC_API ZSTD_nextInputType_e ZSTD_nextInputType(ZSTD_DCtx* dctx);
 /*! ZSTD_isDeterministicBuild() :
  * Returns 1 if the library is built using standard compilation flags,
  * and participates in determinism guarantees with other builds of the
- * same version.
+ * same version and pointer width.
  * If this function returns 0, it means the library was compiled with
  * non-standard compilation flags that change the output of the
  * compressor.
  * This is mainly used for Zstd's determinism test suite, which is only
  * run when this function returns 1.
  */
-ZSTDLIB_API int ZSTD_isDeterministicBuild(void);
+ZSTDLIB_STATIC_API int ZSTD_isDeterministicBuild(void);
 
 
 /* ========================================= */
@@ -3284,6 +3415,8 @@ ZSTDLIB_API int ZSTD_isDeterministicBuild(void);
       + In case of multiple successive blocks, should some of them be uncompressed,
         decoder must be informed of their existence in order to follow proper history.
         Use ZSTD_insertBlock() for such a case.
+    - ZSTD_decompressBlock() may use the whole `dst` buffer, up to `dstCapacity`, as workspace.
+      Bytes beyond the returned size can be overwritten: their content is unspecified.
 */
 
 /*=====   Raw zstd block functions  =====*/

@@ -45,6 +45,11 @@ else ()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "amd64.*|AMD64.*|x86_64.*|X86_64.*" AND ${ZSTD_HAS_NOEXECSTACK})
         enable_language(ASM)
         set(DecompressSources ${DecompressSources} ${LIBRARY_DIR}/decompress/huf_decompress_amd64.S)
+	# Compile huf_decompress_amd64.S with CMAKE_C_FLAGS to support
+	# Intel CET:
+	# 1. Define ZSTD_CET_ENDBRANCH to endbr64 for IBT.
+	# 2. Add IBT and SHSTK markers to huf_decompress_amd64.S.o.
+	set(CMAKE_ASM_FLAGS "${CMAKE_C_FLAGS}")
     else()
         add_compile_options(-DZSTD_DISABLE_ASM)
     endif()
@@ -171,7 +176,8 @@ endif ()
 # Our assembly expects to be compiled by a C compiler, and is only enabled for
 # __GNUC__ compatible compilers. Otherwise all the ASM code is disabled by
 # macros.
-if(NOT CMAKE_ASM_COMPILER STREQUAL CMAKE_C_COMPILER)
+if(NOT CMAKE_ASM_COMPILER STREQUAL CMAKE_C_COMPILER
+   OR NOT "${CMAKE_ASM_COMPILER_ARG1}" STREQUAL "${CMAKE_C_COMPILER_ARG1}")
     # Exclude CUDA sources from the C language setting
     set(C_SOURCES ${Sources})
     if (ZSTD_BUILD_GPU AND ZSTD_GPU_SOURCES)
@@ -211,6 +217,7 @@ if (ZSTD_BUILD_SHARED)
             target_link_libraries(libzstd_shared ${THREADS_LIBS})
         endif ()
     endif ()
+    set_target_properties(libzstd_shared PROPERTIES C_VISIBILITY_PRESET hidden)
     add_definition(libzstd_shared ZSTDLIB_VISIBLE)
     add_definition(libzstd_shared ZSTDERRORLIB_VISIBLE)
     add_definition(libzstd_shared ZDICTLIB_VISIBLE)
@@ -385,7 +392,7 @@ foreach(target_suffix IN ITEMS "_shared" "_static" "")
 endforeach()
 
 # uninstall target
-if (NOT TARGET uninstall)
+if (NOT ZSTD_IS_SUBPROJECT AND NOT TARGET uninstall)
     configure_file(
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake_uninstall.cmake.in"
             "${CMAKE_CURRENT_BINARY_DIR}/cmake_uninstall.cmake"

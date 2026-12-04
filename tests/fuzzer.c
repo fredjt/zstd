@@ -48,6 +48,8 @@
 #include "pool.h"         /* POOL_sizeof */
 #include "compress/hist.h" /* HIST_count_wksp */
 #include "compress/zstd_compress_internal.h" /* ZSTD_get1BlockSummary */
+#include "compress/zstd_ldm.h" /* LDM rolling hash */
+#include "compress/zstdmt_compress.h" /* ZSTDMT_getJobInputRange */
 #include "decompress/zstd_decompress_internal.h" /* ZSTD_DCtx */
 #include "decompress/zstd_ddict.h" /* empty DDict storage invariants */
 #include "bitstream.h"    /* BIT_reloadDStream boundary tests */
@@ -1387,6 +1389,101 @@ static unsigned test_histCountWksp(unsigned seed, unsigned testNb)
     return testNb;
 }
 
+static void test_histCountOverflowCase(const BYTE* source, size_t sourceSize,
+                                      unsigned maxSymbolValue)
+{
+    unsigned workspace[HIST_WKSP_SIZE_U32];
+    unsigned expected[260] = { 0 };
+    unsigned expectedMaxSymbol = 0;
+    unsigned expectedLargest = 0;
+    unsigned fast;
+    size_t index;
+
+    for (index = 0; index < sourceSize; ++index) {
+        unsigned const symbol = source[index];
+        CHECK(symbol <= maxSymbolValue);
+        ++expected[symbol];
+        expectedMaxSymbol = MAX(expectedMaxSymbol, symbol);
+        expectedLargest = MAX(expectedLargest, expected[symbol]);
+    }
+    /* Entries past maxSymbolValue must not be written. */
+    for (index = maxSymbolValue + 1; index < COUNTOF(expected); ++index)
+        expected[index] = ~0U;
+
+    for (fast = 0; fast < 2; ++fast) {
+        unsigned count[COUNTOF(expected)];
+        unsigned maxSymbol = maxSymbolValue;
+        size_t result;
+        memset(count, 0xFF, sizeof(count));
+        result = fast
+            ? HIST_countFast_wksp(count, &maxSymbol, source, sourceSize, workspace, sizeof(workspace))
+            : HIST_count_wksp(count, &maxSymbol, source, sourceSize, workspace, sizeof(workspace));
+        CHECK_EQ(result, expectedLargest);
+        CHECK_EQ(maxSymbol, expectedMaxSymbol);
+        for (index = 0; index < COUNTOF(expected); ++index)
+            CHECK_EQ(count[index], expected[index]);
+    }
+}
+
+static void test_histCountOverflow(unsigned testNb)
+{
+    /* The SVE2 histogram counts in chunks of 65520 bytes. Cover the sizes
+     * around 1 and 2 chunks, 16-bit wraparound, and a 4-chunk input. */
+    static const size_t sizes[] = {
+        65519, 65520, 65521, 65536, 131040, 131041, 131072, 196625
+    };
+    static const unsigned symbols[] = { 0, 63, 64, 159, 160, 255 };
+    size_t const capacity = sizes[COUNTOF(sizes) - 1];
+    BYTE* const source = (BYTE*)malloc(capacity);
+    unsigned workspace[HIST_WKSP_SIZE_U32];
+    unsigned symbol;
+    size_t sizeIndex, symbolIndex, index;
+    CHECK(source != NULL);
+
+    DISPLAYLEVEL(3, "test%3u : histogram counter overflow : ", testNb);
+
+    /* Every symbol, so every counter lane overflows. */
+    for (symbol = 0; symbol <= 255; ++symbol) {
+        memset(source, (int)symbol, 131072);
+        test_histCountOverflowCase(source, 65536, symbol);
+        test_histCountOverflowCase(source, 131072, 255);
+    }
+
+    /* Every size, for symbols in each pass, plus a differing tail. */
+    for (symbolIndex = 0; symbolIndex < COUNTOF(symbols); ++symbolIndex) {
+        symbol = symbols[symbolIndex];
+        memset(source, (int)symbol, capacity);
+        for (sizeIndex = 0; sizeIndex < COUNTOF(sizes); ++sizeIndex) {
+            test_histCountOverflowCase(source, sizes[sizeIndex], symbol);
+            test_histCountOverflowCase(source, sizes[sizeIndex], 255);
+        }
+        for (index = 65536; index < capacity; ++index)
+            source[index] = (BYTE)(symbol + 1 + (index - 65536) % 255);
+        test_histCountOverflowCase(source, capacity, 255);
+    }
+
+    /* Per-chunk max symbols that rise and then fall. */
+    memset(source, 1, 65520);
+    memset(source + 65520, 255, 65520);
+    memset(source + 131040, 0, capacity - 131040);
+    test_histCountOverflowCase(source, capacity, 255);
+
+    /* A symbol out of range in the last chunk is an error. */
+    {   unsigned count[260];
+        unsigned maxSymbol = 159;
+        memset(source, 1, capacity);
+        source[capacity - 1] = 160;
+        memset(count, 0xFF, sizeof(count));
+        CHECK_EQ(HIST_count_wksp(count, &maxSymbol, source, capacity, workspace, sizeof(workspace)),
+                 ERROR(maxSymbolValue_tooSmall));
+        CHECK_EQ(maxSymbol, 159);
+        for (index = 160; index < COUNTOF(count); ++index)
+            CHECK_EQ(count[index], ~0U);
+    }
+    free(source);
+    DISPLAYLEVEL(3, "OK \n");
+}
+
 static void test_setCParams(unsigned tnb)
 {
     ZSTD_CCtx* const cctx = ZSTD_createCCtx();
@@ -1404,6 +1501,64 @@ static void test_setCParams(unsigned tnb)
     CHECK(ZSTD_isError(ZSTD_CCtx_setCParams(cctx, cparams)));
 
     free(cctx);
+    DISPLAYLEVEL(3, "OK \n");
+}
+
+static void test_blockSplitter_longLengthBoundaries(unsigned testNb)
+{
+    ZSTD_longLengthType_e const types[] = {
+        ZSTD_llt_literalLength, ZSTD_llt_matchLength
+    };
+    SeqDef sequences[] = { { 4, 1, 0 }, { 4, 1, 0 }, { 4, 1, 0 }, { 4, 1, 0 } };
+    BYTE literals[0x10000 + COUNTOF(sequences)];
+    BYTE llCode[COUNTOF(sequences) + 1];
+    BYTE mlCode[COUNTOF(sequences) + 1];
+    BYTE ofCode[COUNTOF(sequences) + 1];
+    SeqStore_t original = { 0 };
+    size_t type;
+
+    DISPLAYLEVEL(3, "test%3u : block splitter long length boundaries : ", testNb);
+    original.sequencesStart = sequences;
+    original.sequences = sequences + COUNTOF(sequences);
+    original.litStart = literals;
+    original.llCode = llCode;
+    original.mlCode = mlCode;
+    original.ofCode = ofCode;
+    original.maxNbSeq = COUNTOF(sequences);
+    original.maxNbLit = sizeof(literals);
+    original.longLengthPos = 2;
+
+    for (type = 0; type < COUNTOF(types); ++type) {
+        size_t start;
+        original.longLengthType = types[type];
+        original.lit = literals + COUNTOF(sequences)
+                     + (types[type] == ZSTD_llt_literalLength ? 0x10000 : 0);
+        for (start = 0; start <= COUNTOF(sequences); ++start) {
+            size_t end;
+            for (end = start; end <= COUNTOF(sequences); ++end) {
+                SeqStore_t chunk;
+                int const containsLong = start <= original.longLengthPos
+                                      && original.longLengthPos < end;
+                size_t i;
+                memset(llCode, 0xA5, sizeof(llCode));
+                memset(mlCode, 0xA5, sizeof(mlCode));
+                memset(ofCode, 0xA5, sizeof(ofCode));
+                ZSTD_deriveSeqStoreChunk(&chunk, &original, start, end);
+                ZSTD_seqToCodes(&chunk);
+                for (i = 0; i < COUNTOF(llCode); ++i) {
+                    int const inChunk = start <= i && i < end;
+                    int const isLong = i == original.longLengthPos;
+                    CHECK_EQ(llCode[i], !inChunk ? 0xA5 :
+                        isLong && types[type] == ZSTD_llt_literalLength ? MaxLL : 1);
+                    CHECK_EQ(mlCode[i], !inChunk ? 0xA5 :
+                        isLong && types[type] == ZSTD_llt_matchLength ? MaxML : 0);
+                    CHECK_EQ(ofCode[i], inChunk ? 2 : 0xA5);
+                }
+                CHECK_EQ(chunk.longLengthType, containsLong ? types[type] : ZSTD_llt_none);
+                if (containsLong) CHECK_EQ(chunk.longLengthPos, original.longLengthPos - start);
+            }
+        }
+    }
     DISPLAYLEVEL(3, "OK \n");
 }
 
@@ -1831,6 +1986,99 @@ static void FUZ_dictFree(void* opaque, void* allocation)
     free(allocation);
 }
 
+/* Writes an FSE table description (NCount) for symbols [0, maxSymbol] where
+ * symbol 1 is absent (zero count), symbols 2..maxSymbol have probability
+ * 1/2^tableLog, and symbol 0 takes the rest. Returns the bytes written. */
+static size_t FUZ_writeNCount(BYTE* dst, size_t capacity,
+        unsigned maxSymbol, unsigned tableLog)
+{
+    short norm[MaxSeq + 1] = { 0 };
+    size_t n;
+    unsigned s;
+    assert(maxSymbol >= 2);
+    for (s = 2; s <= maxSymbol; ++s)
+        norm[s] = 1;
+    norm[0] = (short)((1U << tableLog) - (maxSymbol - 1));
+    CHECK_VAR(n, FSE_writeNCount(dst, capacity, norm, maxSymbol, tableLog));
+    return n;
+}
+
+/* Guards against the optimal parser (btopt/btultra/btultra2) reading
+ * uninitialized or out-of-range costs when it seeds its statistics from a
+ * dictionary's entropy tables.
+ *
+ * The dictionary format allows the match length and literal length FSE tables
+ * to omit the high symbols (they are implicitly absent), and to contain absent
+ * symbols inside the listed range. The compressor used to build its tables
+ * only up to the last listed symbol, leaving the costs of the omitted symbols
+ * uninitialized. An absent symbol at the maximum table log costs tableLog+1,
+ * which is not below the frequency scale, and a Huffman table deeper than 11
+ * bits is likewise too deep for the scale. Both tripped an assert and, in
+ * release builds, made an invalid shift (#4681).
+ *
+ * The dictionary is hand-built to follow the format, rather than trained, so
+ * the test does not depend on dictionary training. The only observable
+ * contract is that compression with this valid dictionary succeeds and
+ * round-trips, so that is what is checked. The bug itself is detected by
+ * asserts (and sanitizers), so this test is most effective in debug builds. */
+static void test_optimalParserDictEntropy(unsigned tnb)
+{
+    BYTE dict[1024];
+    BYTE src[1024];
+    BYTE compressed[ZSTD_COMPRESSBOUND(sizeof(src))];
+    BYTE decoded[sizeof(src)];
+    size_t pos = 8;
+    unsigned i;
+    ZSTD_strategy strategy;
+    ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+    ZSTD_DCtx* const dctx = ZSTD_createDCtx();
+
+    DISPLAYLEVEL(3, "test%3u : optimal parser with sparse dictionary entropy tables : ", tnb);
+    CHECK(cctx != NULL && dctx != NULL);
+
+    /* Dictionary: magic, ID, skewed 12-bit Huffman table with every literal
+     * present, FSE tables at the maximum table log with symbol 1 absent
+     * (offset: symbols 0-MaxOff, ML & LL: symbols 0-2 only), repcodes, and
+     * content. */
+    MEM_writeLE32(dict, ZSTD_MAGIC_DICTIONARY);
+    MEM_writeLE32(dict + 4, 1);
+    {   unsigned counts[MaxLit + 1];
+        HUF_CREATE_STATIC_CTABLE(hufTable, MaxLit);
+        U64 workspace[HUF_WORKSPACE_SIZE_U64];
+        size_t n;
+        for (i = 0; i <= MaxLit; ++i)
+            counts[i] = i < 16 ? 1U << (16 - i) : 1;
+        CHECK_Z(HUF_buildCTable_wksp(hufTable, counts, MaxLit, 12, workspace, sizeof(workspace)));
+        CHECK_VAR(n, HUF_writeCTable_wksp(dict + pos, sizeof(dict) - pos,
+                    hufTable, MaxLit, 12, workspace, sizeof(workspace)));
+        pos += n;
+    }
+    pos += FUZ_writeNCount(dict + pos, sizeof(dict) - pos, MaxOff, OffFSELog);
+    pos += FUZ_writeNCount(dict + pos, sizeof(dict) - pos, 2, MLFSELog);
+    pos += FUZ_writeNCount(dict + pos, sizeof(dict) - pos, 2, LLFSELog);
+    for (i = 0; i < ZSTD_REP_NUM; ++i, pos += 4)
+        MEM_writeLE32(dict + pos, 1 + i);
+    for (i = 0; i < 256; ++i)
+        dict[pos++] = (BYTE)i;
+    CHECK(pos <= sizeof(dict));
+
+    for (i = 0; i < sizeof(src); ++i)
+        src[i] = (BYTE)(i % 251);
+
+    for (strategy = ZSTD_btopt; strategy <= ZSTD_btultra2; ++strategy) {
+        size_t cSize, dSize;
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_strategy, (int)strategy));
+        CHECK_Z(ZSTD_CCtx_loadDictionary(cctx, dict, pos));
+        CHECK_VAR(cSize, ZSTD_compress2(cctx, compressed, sizeof(compressed), src, sizeof(src)));
+        CHECK_VAR(dSize, ZSTD_decompress_usingDict(dctx, decoded, sizeof(decoded),
+                    compressed, cSize, dict, pos));
+        CHECK(dSize == sizeof(src) && !memcmp(decoded, src, sizeof(src)));
+    }
+    ZSTD_freeCCtx(cctx);
+    ZSTD_freeDCtx(dctx);
+    DISPLAYLEVEL(3, "OK \n");
+}
+
 static void test_dictionaryLoadErrors(const void* dict, size_t dictSize)
 {
     FUZ_dictAllocState state = { 0, 0 };
@@ -2211,6 +2459,104 @@ static void FUZ_mdict_checkOutput(size_t r, const void* out, const char* expecte
     CHECK_Z(r);
     CHECK_EQ(r, strlen(expected));
     CHECK_EQ(memcmp(out, expected, r), 0);
+}
+
+/* Layout of FUZ_mdict_makeDict(): 28-byte header, then 16 bytes of content. */
+#define FUZ_DH_HEADER   28
+#define FUZ_DH_CONTENT  16
+#define FUZ_DH_DICT     (FUZ_DH_HEADER + FUZ_DH_CONTENT)
+
+/* A frame whose only sequence is a four-byte match at `offset`. */
+static size_t FUZ_ddictHeader_makeFrame(BYTE* frame, U32 dictID, unsigned offset)
+{
+    BYTE* op = frame + 17;
+    unsigned const ofCode = ZSTD_highbit32(offset + ZSTD_REP_NUM);
+    MEM_writeLE32(frame, ZSTD_MAGICNUMBER);
+    frame[4] = 0x83; frame[5] = 0x38;  /* 4-byte dictID and size, 128 KiB window */
+    MEM_writeLE32(frame + 6, dictID);
+    MEM_writeLE32(frame + 10, 4);
+    *op++ = 0;  /* no literals */
+    *op++ = 1; *op++ = 0x54;  /* one sequence, three RLE tables */
+    *op++ = 0; *op++ = (BYTE)ofCode; *op++ = 1;  /* LL=0, ML=4 */
+    *op++ = (BYTE)((1U << ofCode) | (offset + 3 - (1U << ofCode)));
+    MEM_writeLE24(frame + 14, (U32)((op - (frame + 17)) << 3) | (bt_compressed << 1) | 1);
+    return (size_t)(op - frame);
+}
+
+/* Matches into the header must be rejected; all others must decode. */
+static void FUZ_ddictHeader_check(size_t r, const BYTE* out, const BYTE* dict,
+                                  unsigned offset, int raw)
+{
+    if (!raw && offset > FUZ_DH_CONTENT) {
+        CHECK_EQ(ZSTD_getErrorCode(r), ZSTD_error_corruption_detected);
+    } else {
+        CHECK_EQ(r, 4);
+        CHECK_EQ(memcmp(out, dict + FUZ_DH_DICT - offset, 4), 0);
+    }
+}
+
+static void FUZ_ddictHeader_testOffset(ZSTD_DCtx* dctx, const ZSTD_DDict* ddict,
+        const BYTE* dict, unsigned offset, int raw)
+{
+    ZSTD_dictContentType_e const type = raw ? ZSTD_dct_rawContent : ZSTD_dct_fullDict;
+    BYTE frame[32], out[4];
+    size_t const size = FUZ_ddictHeader_makeFrame(frame, ZSTD_getDictID_fromDDict(ddict), offset);
+    int mode;
+
+    /* Every way of installing a dictionary reaches the same decoder state. */
+    for (mode = 0; mode < (raw ? 5 : 6); ++mode) {
+        size_t r;
+        CHECK_Z(ZSTD_DCtx_reset(dctx, ZSTD_reset_session_and_parameters));
+        switch (mode) {
+        case 0: r = ZSTD_decompress_usingDDict(dctx, out, sizeof(out), frame, size, ddict); break;
+        case 1: case 2:
+            CHECK_Z(ZSTD_DCtx_refDDict(dctx, ddict));
+            r = FUZ_mdict_decompressStream(dctx, out, sizeof(out), frame, size, mode == 1 ? 1 : size);
+            break;
+        case 3:
+            CHECK_Z(ZSTD_DCtx_loadDictionary_advanced(dctx, dict, FUZ_DH_DICT, ZSTD_dlm_byCopy, type));
+            r = ZSTD_decompressDCtx(dctx, out, sizeof(out), frame, size);
+            break;
+        case 4:
+            CHECK_Z(ZSTD_DCtx_refPrefix_advanced(dctx, dict, FUZ_DH_DICT, type));
+            r = ZSTD_decompressDCtx(dctx, out, sizeof(out), frame, size);
+            break;
+        default: /* Control: the non-DDict API, which already rejected these. */
+            r = ZSTD_decompress_usingDict(dctx, out, sizeof(out), frame, size, dict, FUZ_DH_DICT);
+            break;
+        }
+        FUZ_ddictHeader_check(r, out, dict, offset, raw);
+    }
+}
+
+static void test_decompressDDictHeader(unsigned tnb)
+{
+    /* The last valid offset, the first header byte, and the dictionary magic. */
+    static const unsigned offsets[] = { FUZ_DH_CONTENT, FUZ_DH_CONTENT + 1, FUZ_DH_DICT };
+    BYTE dict[FUZ_DH_DICT];
+    ZSTD_DCtx* const dctx = ZSTD_createDCtx();
+    ZSTD_DDict* ddicts[2];
+    int raw;
+    size_t i;
+    DISPLAYLEVEL(3, "test%3u : formatted dictionary headers are not match history : ", tnb);
+    FUZ_mdict_makeDict(dict, 1, 0);
+    for (i = 0; i < FUZ_DH_CONTENT; ++i) dict[FUZ_DH_HEADER + i] = (BYTE)(0x80 + i);
+    ddicts[0] = ZSTD_createDDict(dict, sizeof(dict));
+    ddicts[1] = ZSTD_createDDict_advanced(dict, sizeof(dict),
+                ZSTD_dlm_byCopy, ZSTD_dct_rawContent, ZSTD_defaultCMem);
+    CHECK(dctx != NULL && ddicts[0] != NULL && ddicts[1] != NULL);
+
+    for (raw = 0; raw < 2; ++raw) {
+        /* Legacy decoders need the complete dictionary, header included. */
+        CHECK_EQ(ZSTD_DDict_dictSize(ddicts[raw]), sizeof(dict));
+        CHECK_EQ(memcmp(ZSTD_DDict_dictContent(ddicts[raw]), dict, sizeof(dict)), 0);
+        for (i = 0; i < COUNTOF(offsets); ++i)
+            FUZ_ddictHeader_testOffset(dctx, ddicts[raw], dict, offsets[i], raw);
+    }
+    ZSTD_freeDDict(ddicts[0]);
+    ZSTD_freeDDict(ddicts[1]);
+    ZSTD_freeDCtx(dctx);
+    DISPLAYLEVEL(3, "OK \n");
 }
 
 static void FUZ_mdict_testOneShot(void)
@@ -2672,6 +3018,31 @@ static unsigned test_sessionReset(unsigned testNb)
     return testNb;
 }
 
+/* Mirrors the slot selection of the DDict hashset in zstd_decompress.c, for a
+ * table of 64 slots. The library hashes the in-memory bytes of the dictID, so
+ * the slot of a given ID depends on the host's endianness. Tests must not
+ * hard-code IDs that collide: find them with this function instead. */
+static size_t FUZ_ddictHashSlot64(U32 dictID)
+{
+    return (size_t)(XXH64(&dictID, sizeof(dictID), 0) & 63);
+}
+
+/* Finds two distinct nonzero dictIDs that fit in one byte (so they can be
+ * patched into a frame header with a 1-byte dictID field) and that both hash
+ * to the last slot (63) of a 64-slot DDict hashset. Returns 0 on success. */
+static int FUZ_findLastSlotCollidingIDs(U32* first, U32* second)
+{
+    U32 id;
+    U32 found = 0;
+    for (id = 1; id < 256; ++id) {
+        if (FUZ_ddictHashSlot64(id) != 63) continue;
+        if (found == 0) *first = id;
+        else *second = id;
+        if (++found == 2) return 0;
+    }
+    return 1;
+}
+
 static void FUZ_mdict_testZeroID(void)
 {
     U32 const zero = 0;
@@ -2682,7 +3053,7 @@ static void FUZ_mdict_testZeroID(void)
     BYTE frame[32], out[32];
     size_t n, r;
     /* Find a nonzero ID in raw dictionary 0's initial 64-slot hash bucket. */
-    while ((XXH64(&id, sizeof(id), 0) & 63) != (XXH64(&zero, sizeof(zero), 0) & 63))
+    while (FUZ_ddictHashSlot64(id) != FUZ_ddictHashSlot64(zero))
         ++id;
     full = FUZ_mdict_createDict(id, 'A');
     n = FUZ_mdict_makeFrame(frame, id, 0);
@@ -3310,6 +3681,34 @@ static void test_decoderPointerBoundaries(unsigned tnb)
     DISPLAYLEVEL(3, "OK \n");
 }
 
+static void test_ldmGearReset(unsigned testNb)
+{
+    static const size_t lengths[] = { 0, 1, 3, 4, 5, 63, 64, 65 };
+    BYTE data[65];
+    size_t i;
+
+    DISPLAYLEVEL(3, "test%3u : LDM gear reset matches feed : ", testNb);
+    for (i = 0; i < sizeof(data); ++i) data[i] = (BYTE)(i * 17 + 31);
+    for (i = 0; i < COUNTOF(lengths); ++i) {
+        /* A zero mask records every byte, including a full split batch. */
+        ldmRollingHashState_t reset = { 0x12345678, 0 };
+        ldmRollingHashState_t fed = reset;
+        size_t pos = 0;
+        ZSTD_ldm_gear_reset(&reset, data, lengths[i]);
+        while (pos < lengths[i]) {
+            size_t splits[LDM_BATCH_SIZE];
+            unsigned numSplits = 0;
+            size_t const consumed = ZSTD_ldm_gear_feed(
+                    &fed, data + pos, lengths[i] - pos, splits, &numSplits);
+            CHECK(consumed > 0 && consumed <= lengths[i] - pos);
+            pos += consumed;
+        }
+        CHECK_EQ(reset.rolling, fed.rolling);
+        CHECK_EQ(reset.stopMask, fed.stopMask);
+    }
+    DISPLAYLEVEL(3, "OK \n");
+}
+
 static int basicUnitTests(U32 const seed, double compressibility)
 {
     size_t const CNBuffSize = 5 MB;
@@ -3330,6 +3729,7 @@ static int basicUnitTests(U32 const seed, double compressibility)
     RDG_genBuffer(CNBuffer, CNBuffSize, compressibility, 0., seed);
 
     /* Basic tests */
+    test_ldmGearReset(testNb++);
     DISPLAYLEVEL(3, "test%3u : ZSTD_getErrorName : ", testNb++);
     {   const char* errorString = ZSTD_getErrorName(0);
         DISPLAYLEVEL(3, "OK : %s \n", errorString);
@@ -3364,6 +3764,8 @@ static int basicUnitTests(U32 const seed, double compressibility)
 
     test_decompressHuffmanTable(testNb++);
 
+    test_decompressDDictHeader(testNb++);
+
     test_decoderPointerBoundaries(testNb++);
 
     test_decompressSplitLitBuffer(testNb++);
@@ -3375,6 +3777,8 @@ static int basicUnitTests(U32 const seed, double compressibility)
     test_decompressStreamSplitHeader(testNb++);
 
     test_setCParams(testNb++);
+
+    test_optimalParserDictEntropy(testNb++);
 
     DISPLAYLEVEL(3, "test%3u : ZSTD_adjustCParams : ", testNb++);
     {
@@ -3390,6 +3794,7 @@ static int basicUnitTests(U32 const seed, double compressibility)
     DISPLAYLEVEL(3, "OK \n");
 
     testNb = test_histCountWksp(seed, testNb);
+    test_histCountOverflow(testNb++);
 
     DISPLAYLEVEL(3, "test%3u : compress %u bytes : ", testNb++, (unsigned)CNBuffSize);
     {   ZSTD_CCtx* const cctx = ZSTD_createCCtx();
@@ -3887,6 +4292,56 @@ static int basicUnitTests(U32 const seed, double compressibility)
     }
     DISPLAYLEVEL(3, "OK \n");
 
+    DISPLAYLEVEL(3, "test%3i : testing CDict by reference for determinism : ", testNb++);
+    {   /* Same contract as the test above, for a CDict referencing the caller's
+         * buffer. ZSTD_dictForceCopy selects the affected path. */
+        size_t const testSize = 128 KB;
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        char* const dict = (char*)malloc(2 * testSize);
+        int level;
+
+        if (cctx == NULL || dict == NULL) {
+            DISPLAY("Not enough memory, aborting\n");
+            testResult = 1;
+            goto _end;
+        }
+        RDG_genBuffer(dict, testSize, 0.5, 0.5, seed);
+        RDG_genBuffer(CNBuffer, testSize, 0.6, 0.6, seed);
+        memcpy(dict + testSize, CNBuffer, testSize);
+
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_deterministicRefPrefix, 1));
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_forceAttachDict, ZSTD_dictForceCopy));
+        for (level = 1; level <= 5; ++level) {
+            ZSTD_CDict* const cdict = ZSTD_createCDict_byReference(dict, testSize, level);
+            size_t cSize0;
+            XXH64_hash_t compressedChecksum0;
+
+            if (cdict == NULL) {
+                DISPLAY("Not enough memory, aborting\n");
+                testResult = 1;
+                goto _end;
+            }
+
+            CHECK_Z(ZSTD_CCtx_refCDict(cctx, cdict));
+            cSize = ZSTD_compress2(cctx, compressedBuffer, compressedBufferSize, CNBuffer, testSize);
+            CHECK_Z(cSize);
+            cSize0 = cSize;
+            compressedChecksum0 = XXH64(compressedBuffer, cSize, 0);
+
+            CHECK_Z(ZSTD_CCtx_refCDict(cctx, cdict));
+            cSize = ZSTD_compress2(cctx, compressedBuffer, compressedBufferSize, dict + testSize, testSize);
+            CHECK_Z(cSize);
+            ZSTD_freeCDict(cdict);
+
+            if (cSize != cSize0) goto _output_error;
+            if (XXH64(compressedBuffer, cSize, 0) != compressedChecksum0) goto _output_error;
+        }
+
+        ZSTD_freeCCtx(cctx);
+        free(dict);
+    }
+    DISPLAYLEVEL(3, "OK \n");
+
     DISPLAYLEVEL(3, "test%3i : LDM + opt parser with small uncompressible block ", testNb++);
     {   ZSTD_CCtx* cctx = ZSTD_createCCtx();
         ZSTD_DCtx* dctx = ZSTD_createDCtx();
@@ -4195,6 +4650,7 @@ static int basicUnitTests(U32 const seed, double compressibility)
     }
     DISPLAYLEVEL(3, "OK \n");
 
+    test_blockSplitter_longLengthBoundaries(testNb++);
     test_blockSplitter_incompressibleExpansionProtection(testNb++, seed);
     test_targetCBlockSize_dstCapacity(testNb++);
 
@@ -5259,6 +5715,18 @@ static int basicUnitTests(U32 const seed, double compressibility)
         receivedSize = ZSTD_readSkippableFrame(NULL, 0, &readMagic, compressedBuffer, skippableSize);
         CHECK_EQ(skippableSize, receivedSize + ZSTD_SKIPPABLEHEADERSIZE);
         CHECK_EQ(seed % 15, readMagic);
+    }
+    DISPLAYLEVEL(3, "OK \n");
+
+    DISPLAYLEVEL(3, "test%3i : skippable frames don't require a dictionary : ", testNb++);
+    {   unsigned magicVariant;
+        for (magicVariant = 0; magicVariant < 16; magicVariant++) {
+            size_t const skippableSize = ZSTD_writeSkippableFrame(
+                                compressedBuffer, compressedBufferSize,
+                                CNBuffer, 10, magicVariant);
+            CHECK_Z(skippableSize);
+            CHECK_EQ(0, ZSTD_getDictID_fromFrame(compressedBuffer, skippableSize));
+        }
     }
     DISPLAYLEVEL(3, "OK \n");
 
@@ -6340,9 +6808,11 @@ static int basicUnitTests(U32 const seed, double compressibility)
         {
             /* Simplified repro for T283341343 - relies on ASAN to catch OOB read.
              * Original bug: probe does idx &= mask; idx++ -> idx can become 64 OOB.
-             * IDs 3 and 47 both hash XXH64(id) & 63 == 63 (last slot).
-             * Setup: register dict 3 (occupies slot 63), then decompress frame
-             * whose header dictID is patched to 47 (collides to same slot).
+             * Two IDs that both hash to slot 63 (last slot) are searched for,
+             * because the hash depends on endianness (3 and 47 on little-endian).
+             * Setup: register the victim dict (occupies slot 63), then decompress
+             * a frame whose header dictID is patched to the attacker ID (collides
+             * to the same slot).
              * Buggy getDDict reads slot 64 OOB. With ASAN=1 this is reported as
              * heap-buffer-overflow even though glibc would see 0 and return
              * "dictionary mismatch". No custom allocator needed.
@@ -6365,10 +6835,12 @@ static int basicUnitTests(U32 const seed, double compressibility)
             int pos;
             int i;
 
-            victimID = 3;
-            attackerID = 47;
-            victimIdx = XXH64(&victimID, sizeof(victimID), 0) & 63;
-            attackerIdx = XXH64(&attackerID, sizeof(attackerID), 0) & 63;
+            if (FUZ_findLastSlotCollidingIDs(&victimID, &attackerID)) {
+                DISPLAY("no colliding dictIDs found\n");
+                goto _output_error;
+            }
+            victimIdx = FUZ_ddictHashSlot64(victimID);
+            attackerIdx = FUZ_ddictHashSlot64(attackerID);
             if (victimIdx != 63 || attackerIdx != 63) {
                 DISPLAY("hash assumption broken\n");
                 goto _output_error;
@@ -6405,7 +6877,7 @@ static int basicUnitTests(U32 const seed, double compressibility)
                 goto _oob_error2;
             }
 
-            /* Patch dictID in frame header to attackerID (47) */
+            /* Patch dictID in frame header to attackerID */
             frame = (BYTE*)compressedBuffer;
             fhd = frame[4];
             dictIDSizeCode = fhd & 3;
@@ -6449,7 +6921,7 @@ static int basicUnitTests(U32 const seed, double compressibility)
 
         DISPLAYLEVEL(3, "test%3i : DDict hashset OOB write T283341343 (ASAN) : ", testNb++);
         {
-            /* Write path version of above: same colliding IDs 3 and 47 → slot 63.
+            /* Write path version of above: same colliding IDs → slot 63.
              * Insertion does while(table[idx]!=NULL) { idx&=mask; idx++; }
              * Second insertion with colliding ID should wrap to slot 0, but buggy code
              * writes to slot 64 OOB (8-byte write). With ASAN this is heap-buffer-overflow
@@ -6465,10 +6937,12 @@ static int basicUnitTests(U32 const seed, double compressibility)
             ZSTD_DDict* victimDDict2;
             ZSTD_DDict* attackerDDict2;
 
-            victimID2 = 3;
-            attackerID2 = 47;
-            vIdx2 = XXH64(&victimID2, sizeof(victimID2), 0) & 63;
-            aIdx2 = XXH64(&attackerID2, sizeof(attackerID2), 0) & 63;
+            if (FUZ_findLastSlotCollidingIDs(&victimID2, &attackerID2)) {
+                DISPLAY("no colliding dictIDs found for write test\n");
+                goto _output_error;
+            }
+            vIdx2 = FUZ_ddictHashSlot64(victimID2);
+            aIdx2 = FUZ_ddictHashSlot64(attackerID2);
             if (vIdx2 != 63 || aIdx2 != 63) {
                 DISPLAY("hash assumption broken for write test\n");
                 goto _output_error;
@@ -6723,6 +7197,27 @@ static int basicUnitTests(U32 const seed, double compressibility)
             ZSTD_freeCCtx(cctx);
         }
     }
+
+    DISPLAYLEVEL(3, "test%3i : MT input ring protects source behind an external prefix : ", testNb++);
+    {   BYTE ring[8] = { 0 };
+        BYTE externalPrefix[3] = { 0 };
+        ZSTDMT_Range const src = { ring + 4, 4 };
+        ZSTDMT_Range prefix = { externalPrefix, sizeof(externalPrefix) };
+        ZSTDMT_Range inUse = ZSTDMT_getJobInputRange(prefix, src, 1);
+        CHECK(inUse.start == src.start && inUse.size == src.size);
+
+        /* Later jobs retain their preceding input-ring prefix. */
+        prefix.start = ring;
+        prefix.size = 4;
+        inUse = ZSTDMT_getJobInputRange(prefix, src, 0);
+        CHECK(inUse.start == prefix.start && inUse.size == prefix.size);
+
+        /* With no prefix, the source itself must remain protected. */
+        prefix.size = 0;
+        inUse = ZSTDMT_getJobInputRange(prefix, src, 0);
+        CHECK(inUse.start == src.start && inUse.size == src.size);
+    }
+    DISPLAYLEVEL(3, "OK \n");
 
     DISPLAYLEVEL(3, "test%3i : oversized round buffer must fail cleanly on 32-bit : ", testNb++);
     /* On 32-bit builds the round buffer size can exceed 4 GiB, which
@@ -7534,6 +8029,53 @@ static int basicUnitTests(U32 const seed, double compressibility)
     DISPLAYLEVEL(3, "OK \n");
 
 #ifdef ZSTD_MULTITHREAD
+    DISPLAYLEVEL(3, "test%3i : MT input ring keeps source alive behind an external prefix : ", testNb++);
+    /* The first job's external prefix is not stored in the input ring, so only
+     * the job's own source may be protected from being overwritten.
+     * Only the first job is compressible, so later jobs finish quickly and the
+     * ring wraps while the first job is still running. */
+    {   ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        ZSTD_DCtx* const dctx = ZSTD_createDCtx();
+        size_t const prefixSize = 1 MB;
+        size_t const jobSize = 4 MB;
+        size_t const srroundTripCSize = 32 MB;
+        size_t const dstCapacity = ZSTD_compressBound(srroundTripCSize);
+        void* const prefix = malloc(prefixSize);
+        void* const src = calloc(1, srroundTripCSize);
+        void* const dst = malloc(dstCapacity);
+        void* const out = malloc(srroundTripCSize);
+        CHECK(cctx && dctx && prefix && src && dst && out);
+
+        RDG_genBuffer(prefix, prefixSize, compressibility, 0.5, seed);
+        memset(prefix, 0, sizeof(U32));   /* not a dictionary: no ZSTD_MAGIC_NUMBER */
+        RDG_genBuffer(src, jobSize, compressibility, 0.5, seed + 1);
+
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, 2));
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 19));
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, 17));
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_jobSize, (int)jobSize));
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1));
+        CHECK_Z(ZSTD_CCtx_refPrefix(cctx, prefix, prefixSize));
+        {   size_t const roundTripCSize = ZSTD_compress2(cctx, dst, dstCapacity, src, srroundTripCSize);
+            CHECK_Z(roundTripCSize);
+            CHECK_Z(ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 17));
+            CHECK_Z(ZSTD_DCtx_refPrefix(dctx, prefix, prefixSize));
+            {   size_t const dSize = ZSTD_decompressDCtx(dctx, out, srroundTripCSize, dst, roundTripCSize);
+                CHECK_Z(dSize);
+                CHECK(dSize == srroundTripCSize);
+                CHECK(memcmp(out, src, srroundTripCSize) == 0);
+            }
+        }
+
+        free(out);
+        free(dst);
+        free(src);
+        free(prefix);
+        ZSTD_freeDCtx(dctx);
+        ZSTD_freeCCtx(cctx);
+    }
+    DISPLAYLEVEL(3, "OK \n");
+
     DISPLAYLEVEL(3, "test%3i : passing wrong full dict should fail on compressStream2 refPrefix ", testNb++);
     {   ZSTD_CCtx* cctx = ZSTD_createCCtx();
         size_t const srcSize = 1 MB + 5;   /* A little more than ZSTDMT_JOBSIZE_MIN */
