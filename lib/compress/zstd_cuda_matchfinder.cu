@@ -1152,7 +1152,15 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 unsigned const sz = gpuMF->batchSize[i];
                 totalPos += (sz >= 8) ? (sz - 7) : 0;
             }
-            unsigned const grid = (totalPos + ZSTD_GPU_THREADS - 1) / ZSTD_GPU_THREADS;
+            /* totalPos can be 0 for tiny batches (any input shorter than
+             * MINMATCH + 4 yields no candidate positions). Launching a
+             * zero-block grid is an invalid configuration : the launch
+             * fails, the match finder degrades to the CPU for the rest of
+             * the frame and a spurious warning is printed. Every position
+             * kernel guards its work with (t < totalPos), so a single
+             * fully inactive block is safe and semantically a no-op. */
+            unsigned grid = (totalPos + ZSTD_GPU_THREADS - 1) / ZSTD_GPU_THREADS;
+            if (grid == 0) grid = 1;
             unsigned const nHist = 1u << gpuMF->hashLog;
             unsigned const nScanBlocks = (nHist + 1023u) / 1024u;
             unsigned const nSubBlocks = (nScanBlocks + 1023u) / 1024u;
