@@ -805,3 +805,28 @@ adaptive B (G11.2). Ratio: rep is still +24.5% at 1 GB (was +483% on the
 old sync path); rnd byte-identical. The 1 MB rep GPU csize spread
 (382-570 B across reruns, old pre-G24 file 570 B, CPU 164 B) is
 pre-existing small-input nondeterminism, not a regression.
+
+**G25 status (2026-12-05, RTX 3060, HEAD `5e6512aca`).** Ring window +
+overlap attempt. `d_window`/`d_blockMeta` are now per-batch-parity rings:
+a submit copies the retained window tail across parities (ONE D2D - the
+`d_windowTmp` bounce existed only because src/dst overlapped within one
+allocation) and appends there, so the next batch's slide/H2D no longer
+wait on the previous batch's compute - the wait narrows to the batch that
+last used the same parity slot (`evCompute[buf]`, `batchIdx >= 2`). The
+three streams are `cudaStreamNonBlocking` (drops the legacy NULL-stream
+coupling; defensive). Measured (L1 256 MB, min-of-3): rep 1403.1 ->
+1446.7 MB/s (+3.1%), rnd 969.5 -> 986.9 MB/s (+1.8%); G5 36/36, no
+fallbacks. The +3% is the removed tmp bounce and the narrowed wait, **not**
+the intended H2D/compute overlap: an nsys trace of the pipeline shows 0%
+of memcpy time overlapping the compute kernels, while a synthetic probe
+(kernel on one stream, H2D+D2D on another) overlaps perfectly on this
+machine - the platform is not the limiter. The copies execute only when
+the compute stream is idle, so the host submit cadence (`inFlight` gate +
+per-block blocking waits in `processBlock`) or a deeper ordering still
+binds them. G26 candidates: correlate the CUDA API trace with the GPU
+timeline to find who delays the H2D issue; or go 3-deep (triple the
+parity-2 buffers) so the host can submit two batches ahead. The device-
+side floor from G24 stands: scatter+search are 54% of device time (75%
+for rnd) and remain the big lever. Housekeeping: the dmesg Xid 31 (MMU
+fault, `zstd` pids) entries on this host are from Dec 4 - the pre-fix
+stress era; no new faults today (G5 + bench + profiled runs all clean).
