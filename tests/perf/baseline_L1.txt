@@ -1,0 +1,19 @@
+# G7 level-1 CPU-vs-GPU baseline (post-G19 chunk pipeline, RTX 3070
+# reference machine). Not the published table in doc/perf_results.md.
+# Columns : mode lvl MB dataset csize_B MB_s
+cpu L1 1MB rnd 1048610 1691.2
+cpu L1 16MB rnd 16777610 2141.4
+cpu L1 256MB rnd 268441610 1894.6
+cpu L1 1024MB rnd 1073766410 1894.2
+cpu L1 1MB rep 164 4118.1
+cpu L1 16MB rep 1604 9005.9
+cpu L1 256MB rep 24644 7121.2
+cpu L1 1024MB rep 98372 6809.9
+gpu L1 1MB rnd 1048610 44.9
+gpu L1 16MB rnd 16777610 430.9
+gpu L1 256MB rnd 268441610 1184.5
+gpu L1 1024MB rnd 1073766410 1312.7
+gpu L1 1MB rep 157 38.3
+gpu L1 16MB rep 1477 476.3
+gpu L1 256MB rep 22597 1136.4
+gpu L1 1024MB rep 90181 1249.3

@@ -70,5 +70,10 @@ perf.data.old
 .cache/
 .gitconfig
 
-# G7 perf harness build artifact
+# G7 perf harness build artifacts
 /tests/perf/gpu_cpu_bench
+/tests/perf/cpu_mf
+/tests/perf/h2d_bw
+
+# Agent session scratch (notes, debug scripts) - never for the repo
+unsloth-tmp/
