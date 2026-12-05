@@ -156,7 +156,6 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned*      d_nbCand;          /**< per-block candidate count [B] (0 => no match) */
     unsigned*      d_blockMeta;       /**< per-block (absStart, size) [B][2] */
 
-    unsigned*      h_cand[2];         /**< pinned mirror of d_cand (double-buffered) */
     unsigned char* h_staging[2];      /**< pinned H2D staging (double-buffered) */
     unsigned*      h_nbSeq[2];        /**< pinned mirror of d_nbSeq */
     ZSTD_GpuSequence* h_seq[2];       /**< pinned mirror of d_seq (double-buffered) */
@@ -197,7 +196,6 @@ struct ZSTD_GpuMatchFinder_s {
     void* d_subPrefix;
     void* d_cand;
     void* d_nbCand;
-    void* h_cand[2];
     void* h_staging[2];
     void* h_nbSeq[2];
     void* h_seq[2];

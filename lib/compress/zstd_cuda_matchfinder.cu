@@ -841,10 +841,7 @@ size_t ZSTD_createGpuMatchFinder(
 
         /* ---- Host pinned buffers (double-buffered) ---- */
         {
-            size_t const cbytes = (size_t)mf->B * ZSTD_GPU_BLOCKSIZE * 8;
             size_t const sbytes = (size_t)mf->B * ZSTD_GPU_BLOCKSIZE;
-            if (cudaMallocHost(&mf->h_cand[0], cbytes) != cudaSuccess) goto fail;
-            if (cudaMallocHost(&mf->h_cand[1], cbytes) != cudaSuccess) goto fail;
             if (cudaMallocHost(&mf->h_staging[0], sbytes) != cudaSuccess) goto fail;
             if (cudaMallocHost(&mf->h_staging[1], sbytes) != cudaSuccess) goto fail;
             if (cudaMallocHost(&mf->h_nbSeq[0], (size_t)mf->B * 4) != cudaSuccess) goto fail;
@@ -946,8 +943,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
         if (gpuMF->d_nbSeq[b]) cudaFree(gpuMF->d_nbSeq[b]);
     }
     if (gpuMF->d_blockMeta) cudaFree(gpuMF->d_blockMeta);
-    if (gpuMF->h_cand[0]) cudaFreeHost(gpuMF->h_cand[0]);
-    if (gpuMF->h_cand[1]) cudaFreeHost(gpuMF->h_cand[1]);
+
     if (gpuMF->h_staging[0]) cudaFreeHost(gpuMF->h_staging[0]);
     if (gpuMF->h_staging[1]) cudaFreeHost(gpuMF->h_staging[1]);
     if (gpuMF->h_nbSeq[0]) cudaFreeHost(gpuMF->h_nbSeq[0]);
