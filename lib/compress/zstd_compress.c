@@ -6353,6 +6353,38 @@ static size_t ZSTD_compressStream_generic(ZSTD_CStream* zcs,
                 ZSTD_CCtx_reset(zcs, ZSTD_reset_session_only);
                 someMoreWork = 0; break;
             }
+            /* GPU bulk shortcut : hand the whole remaining input to one
+             * ZSTD_compressContinue_public call so ZSTD_compress_frameChunk
+             * sees many blocks at once. The GPU chunk pipeline's look-ahead
+             * is limited to the current frame chunk, and this streaming loop
+             * would otherwise feed it one blockSizeMax block per call - every
+             * batch degenerating to a single block and paying the per-batch
+             * costs (window slide, H2D, launches, syncs) per block. The frame
+             * chunker still splits the input into blockSizeMax blocks
+             * internally, so the output is unchanged. Requires the caller's
+             * output buffer to hold the whole compressed range (the CLI sizes
+             * it with ZSTD_compressBound when --gpu is on); otherwise the
+             * normal per-block path below handles the input. */
+            if ( (flushMode == ZSTD_e_continue)
+              && (zcs->appliedParams.gpuMatchFinder)
+              && (   (zcs->appliedParams.cParams.strategy == ZSTD_fast)
+                  || (zcs->appliedParams.cParams.strategy == ZSTD_dfast)
+                  || (zcs->appliedParams.cParams.strategy == ZSTD_greedy) )
+              && (zcs->blockSizeMax == ZSTD_BLOCKSIZE_MAX)
+              && !ZSTD_useTargetCBlockSize(&zcs->appliedParams)
+              && !ZSTD_blockSplitterEnabled(&zcs->appliedParams)
+              && !ZSTD_gpuRuntimeFailed
+              && (zcs->inBuffPos == 0)
+              && ((size_t)(oend-op) >= ZSTD_compressBound((size_t)(iend-ip))) ) {
+                size_t const cSize = ZSTD_compressContinue_public(zcs,
+                                                op, (size_t)(oend-op),
+                                                ip, (size_t)(iend-ip));
+                DEBUGLOG(4, "ZSTD_compressContinue (GPU bulk) : cSize=%u", (unsigned)cSize);
+                FORWARD_IF_ERROR(cSize, "ZSTD_compressContinue (GPU bulk) failed");
+                ip = iend;
+                op += cSize;
+                someMoreWork = 0; break;
+            }
             /* complete loading into inBuffer in buffered mode */
             if (zcs->appliedParams.inBufferMode == ZSTD_bm_buffered) {
                 size_t const toLoad = zcs->inBuffTarget - zcs->inBuffPos;

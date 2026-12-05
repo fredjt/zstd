@@ -147,3 +147,80 @@ Findings:
   slot assignment (per-warp segment via ballot/prefix-sum, or an exclusive
   scan over bucket counts) would remove the variance; until then, G7
   benchmarking on small periodic inputs should quote ranges, not points.
+
+## G24 : batch starvation fix - real 16-block batches (2026-12-04)
+
+The G6 speed clause ("per-batch fixed costs") turned out to be a starvation
+bug, not a kernel-efficiency problem.
+
+**Root cause.** The CLI streams the file in `ZSTD_CStreamInSize()` (~128 KB)
+feeds, and `ZSTD_compressStream_generic` additionally caps every
+`ZSTD_compressContinue_public` call at `blockSizeMax` (128 KB). Each feed
+becomes one frame chunk; the GPU chunk pipeline's look-ahead is limited to
+the current chunk, so every batch degenerated to a SINGLE block. nsys proved
+it: 2048 kernel instances for 2048 total blocks (= 1 block/batch), and the
+per-batch costs - window slide (~84 us of D2D per batch, 80.7% of all GPU
+memcpy time), H2D, ~16 launches, the full rowScan, the greedy launch - were
+paid per 128 KB block. The B=16 machinery (G10/G11/G19) had never actually
+engaged in any CLI measurement; the profiler's "per batch of 16 blocks"
+header printed the configured B, not the real count. (The one-shot library
+API - whole input as one chunk - was the only path that ever saw real
+batches.)
+
+**Fixes.**
+
+- `zstd_compress.c`: a GPU bulk shortcut in `zcss_load` - when the GPU
+  match-finder conditions hold, the flush mode is `e_continue`, and the
+  caller's output buffer holds `ZSTD_compressBound(remaining)`, the whole
+  remaining input goes to ONE `ZSTD_compressContinue_public` call. The frame
+  chunker still splits into identical 128 KB blocks internally, so the
+  output is unchanged; only the chunk granularity (and thus the batch
+  depth) changes. Without enough output space it falls back to the normal
+  per-block path.
+- `programs/fileio.c`: with `--gpu`, the CLI feeds 8 MB per stream call
+  (`FIO_GPU_FEED_SIZE`) and sizes its output buffer with
+  `ZSTD_compressBound` so the shortcut engages. Non-GPU behavior is
+  untouched (identical buffer sizes as before).
+- `zstd_cuda_matchfinder.{cu,h}`: three pipeline changes that real batches
+  require:
+  - result D2H (nbSeq + sequences) moved to a dedicated `d2hStream`, so the
+    next batch's slide/H2D on `copyStream` is no longer FIFO-ordered behind
+    the current batch's compute event;
+  - a per-batch `synced` flag skips the redundant `cudaEventSynchronize`
+    calls on already-complete events (2 per batch instead of 32);
+  - each submit's device writes (blockMeta H2D, window slide, window H2D)
+    now wait on the PREVIOUS batch's `evCompute`. At 1 block/batch the host
+    waited per block, which hid the race; with real batches the slide could
+    rewrite `d_window` bytes the previous batch's kernels are still reading.
+    In a host-bound pipeline the wait is free (the event is already
+    complete); under device contention it is the difference between correct
+    output and a corrupted window.
+
+**Results** (256 MB, RTX 3060 shared with a resident workload - absolute
+values are pessimistic, A/B ratios are the meaningful part; min-of-N):
+
+| metric (per 128 KB block) | before | after  |
+| ------------------------- | ------ | ------ |
+| rep HOSTPROF total        | 0.265  | 0.092  |
+| rep submit                | 0.0520 | 0.0008 |
+| rep wait                  | 0.205  | 0.078  |
+| rnd HOSTPROF total        | 0.234  | 0.123  |
+| rep wall (incl. init+IO)  | 985 ms | 555 ms |
+| rnd wall (incl. init+IO)  | 1103 ms| 835 ms |
+
+rep is 2.9x faster on the GPU path, rnd 1.9x. `wait` (0.078) now matches
+device time (0.083 ms/block): the pipeline is finally DEVICE-bound, which
+is the state G19's design intended. Per 16-block batch (rep), device phases:
+H2D 0.205, fillHist 0.196, rowScan 0.010, scatter 0.435, search 0.285,
+insert 0.154, greedy 0.043, D2H 0.003 ms - total 1.331 ms. rowScan and
+greedy fell from ~29% to ~4% of device time (amortized/parallelized across
+the batch); the remaining floor is scatter (33%), search (21%), fillHist
+(15%), H2D (15%), insert (12%).
+
+G5 suite: 36/36 (first full validation of multi-block batching). 256 MB
+rep/rnd roundtrips byte-exact.
+
+**Next levers** (if G6 pursues further): scatter/search kernel efficiency
+(the device floor now), recovering H2D/compute overlap lost to the
+correctness wait (a ring window would remove the slide entirely), and a
+larger adaptive B (G11.2).

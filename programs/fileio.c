@@ -139,6 +139,16 @@ char const* FIO_lzmaVersion(void)
 *  Lightweight wrapper used by compression paths to manage buffered
 *  reads/writes without the async job machinery.
 ***************************************/
+
+/* --gpu input feed size. The GPU chunk pipeline batches blocks per frame
+ * chunk (its look-ahead is limited to the current chunk), and each stream
+ * feed becomes one frame chunk. At the default streaming feed (~128 KB =
+ * one block) every batch degenerates to a single block and the per-batch
+ * costs (window slide, H2D, kernel launches, syncs) are paid per block;
+ * a bigger feed lets batches reach the match finder's full depth. The
+ * output buffer is drained incrementally by the compression loop, so only
+ * the input side needs to grow. */
+#define FIO_GPU_FEED_SIZE (8 * 1024 * 1024)
 typedef struct {
     const FIO_prefs_t* prefs;
     FILE* srcFile;
@@ -1514,7 +1524,15 @@ static cRess_t FIO_createCResources(FIO_prefs_t* const prefs,
     dictBufferType = (useMMap && !forceNoUseMMap) ? FIO_mmapDict : FIO_mallocDict;
     FIO_initDict(&ress.dict, dictFileName, prefs, &ress.dictFileStat, dictBufferType);   /* works with dictFileName==NULL */
 
-    FIO_SyncCompressIO_init(&ress.io, prefs, ZSTD_CStreamInSize(), ZSTD_CStreamOutSize());
+    {
+        size_t const inCap = prefs->gpuEnabled ? FIO_GPU_FEED_SIZE : ZSTD_CStreamInSize();
+        /* The GPU bulk shortcut in ZSTD_compressStream_generic needs the
+         * caller's output buffer to hold the whole compressed feed;
+         * size it with compressBound so the shortcut engages. */
+        size_t const outCap = prefs->gpuEnabled ? ZSTD_compressBound(FIO_GPU_FEED_SIZE)
+                                                : ZSTD_CStreamOutSize();
+        FIO_SyncCompressIO_init(&ress.io, prefs, inCap, outCap);
+    }
 
     /* Advanced parameters, including dictionary */
     if (dictFileName && (ress.dict.dictBuffer==NULL))
@@ -1939,7 +1957,10 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
     do {
         size_t stillToFlush;
         /* Fill input Buffer */
-        size_t const inSize = FIO_SyncCompressIO_fillBuffer(syncIO, ZSTD_CStreamInSize());
+        /* Feed as much as the input buffer holds: for --gpu that is
+         * FIO_GPU_FEED_SIZE (multi-block batches); otherwise inCapacity is
+         * exactly ZSTD_CStreamInSize() and behaviour is unchanged. */
+        size_t const inSize = FIO_SyncCompressIO_fillBuffer(syncIO, syncIO->inCapacity);
         ZSTD_inBuffer inBuff = setInBuffer( syncIO->srcBuffer, syncIO->srcBufferLoaded, 0 );
         DISPLAYLEVEL(6, "fread %u bytes from source \n", (unsigned)inSize);
         *readsize += inSize;
