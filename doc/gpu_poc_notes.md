@@ -79,3 +79,33 @@ is a post-POC design item.
   it, so no double free).
 
 See `tests/perf/` for the G7 benchmark harness and results.
+
+
+## G5 test suite + two fixes (2026-12-04)
+
+- tests/gpu_tests.sh rewritten for the G5 acceptance: auto-discovers a
+  CUDA-capable binary (ZSTD_BIN wins), probes each GPU and auto-selects a
+  usable one (skips devices whose VRAM is exhausted), and distinguishes
+  three probe outcomes (OK / no device -> contract cases only + SKIP
+  notice, never a failure / device present but unusable -> FAIL with
+  diagnostics). Strict "fallback = FAIL" inside the matrix so silent
+  degradation can never pass on a GPU machine. Matrix: sizes
+  1/3/4/128K-1/128K/128K+1/1M/10M/100M; contents same/random/repeated/
+  periodic/dictlike; levels 1/3/9/19; stdin vs file; the 128 KB window
+  boundary (G4.3); CPU-fallback contract incl. the warning assertion;
+  no---gpu baseline + ratio info; independent-decoder cross-check.
+  Knobs: ZSTD_BIN, ZSTD_SYS_BIN, ZSTD_GPU_TESTS_QUICK=1,
+  ZSTD_GPU_TESTS_KEEP=1.
+- fix 981022c18: clamp the GPU pipeline grid to >= 1 block. Tiny batches
+  (input < MINMATCH+4) yielded totalPos=0 -> <<<0>>> launch -> invalid
+  configuration -> spurious "kernel launch failed" + the MF degraded to
+  CPU for the rest of the frame (visible on 4-byte inputs, e.g. a 4-byte
+  tail block). compute-sanitizer: 0 errors on 1/3/4/8 B and 128 KB.
+- fix (programs/fileio.c): --gpu now forces ZSTD_c_nbWorkers=0. The CLI's
+  default worker thread builds a second context whose init fails the
+  one-MF-per-process claim (G8 contract) on inputs split into >= 2 jobs
+  (~>= 10 MB here): warning + half the file on CPU. Multithreaded --gpu
+  is G16 (one shared MF per session, bounded queue).
+- verified: local full suite green on the RTX 3060 (auto-selected; the
+  3070 is occupied by the resident chat model); DEVBOX0 36/36 green on
+  the GTX 1050 Ti (sm_61); independent decode cross-check green on both.
