@@ -92,7 +92,12 @@ __device__ __forceinline__ unsigned gpuRead32(const unsigned char* p)
 __device__ __forceinline__ unsigned gpuHash(const unsigned char* p, unsigned hBits, unsigned mls)
 {
     if (mls == 4) {
-        return (unsigned)(((unsigned long long)gpuRead32(p) * 2654435761ULL) >> (32 - hBits));
+        /* 32-bit WRAPPING multiply, exactly like the CPU's ZSTD_hash4
+         * ((U32)(ZSTD_read32(p) * Prime5)) >> (32 - hBits). Promoting the
+         * product to 64 bits first would keep 64-hBits significant bits and
+         * the (unsigned) cast would then truncate: h would no longer be
+         * bounded by hBits, and d_hist[h] would access far out of bounds. */
+        return (gpuRead32(p) * 2654435761u) >> (32 - hBits);
     }
     {
         unsigned long long const u = gpuRead64(p);
