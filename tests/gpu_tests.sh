@@ -1,156 +1,380 @@
 #!/bin/sh
-# GPU match-finding correctness tests (POC goal G5)
+# ============================================================================
+# G5 : GPU match-finding correctness suite (see RELEASE_GOALS.md)
 #
-# Exercises the --gpu compression path of a CUDA-enabled zstd binary and
-# verifies that every compressed output
-#   1. passes `zstd -t`
-#   2. decompresses back to the byte-identical original
+# For every case : compress with --gpu, then
+#   1. `zstd -t` the frame
+#   2. decompress it
+#   3. `cmp` against the original
 #
-# The suite is skipped (exit 0) when the binary was built without CUDA or
-# when no GPU is available, so it never fails on non-GPU CI.
-
+# On a machine where the GPU probe succeeded, a runtime fallback to the CPU
+# match finder is a FAILURE : the frame stays valid, but the GPU path was
+# supposed to run, and silent degradation would hide regressions.
+#
+# The probe itself distinguishes three outcomes :
+#   - no CUDA device at all       -> the CPU-fallback contract cases run,
+#                                    then the GPU matrix is SKIPPED with a
+#                                    notice (never a failure : non-GPU CI)
+#   - device present, init fails  -> FAILURE with diagnostics
+#   - device present, probe OK    -> full matrix, no case may fall back
+# When several GPUs are visible and the default one cannot be used (e.g. its
+# VRAM is exhausted by another process), each GPU is probed in turn and the
+# first usable one is selected via CUDA_VISIBLE_DEVICES.
+#
+# Coverage (G5) : sizes 1/3/4 B (MINMATCH edges), 128 KB and +-1, 1 MB,
+# 10 MB, 100 MB (multi-block); contents all-same-byte (nbSeq==0), random
+# (incompressible), repeated sentence, periodic (long matches), dict-like;
+# levels 1/3/9/19 (strategies outside the GPU gate stay on the CPU by design
+# - only validity is checked there); stdin streaming vs file; window boundary
+# (G4.3); the CPU-fallback warning contract (G8); baseline runs without --gpu
+# (the spec's "--no-gpu" : the CLI has no such flag) plus an informational
+# ratio comparison; and a frame-compatibility cross-check with an independent
+# (upstream) zstd when one is found on PATH.
+#
+# Env knobs :
+#   ZSTD_BIN                zstd binary to test (absolute or cwd-relative;
+#                           default : first CUDA-capable candidate among
+#                           build-gpu/build/cmake/programs/zstd,
+#                           build-gpu/programs/zstd, programs/zstd)
+#   ZSTD_SYS_BIN            independent zstd for the frame cross-check
+#                           (default : auto-detected from PATH)
+#   ZSTD_GPU_TESTS_QUICK=1  sizes <= 1 MB and levels 1,3 only (fast iteration)
+#   ZSTD_GPU_TESTS_KEEP=1   keep the work directory (debugging)
+#
+# Invoked by tests/playTests.sh, which relies on this script to decide
+# whether to run or skip. Exit status : 0 = all passed, or suite skipped
+# with a notice; 1 = at least one failure.
+# ============================================================================
 set -u
 
-ZSTD_BIN="${ZSTD_BIN:-../programs/zstd}"
-WORKDIR=$(mktemp -d)
-trap 'rm -rf "$WORKDIR"' EXIT INT TERM
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT="$DIR/.."
 
-fail=0
-note()    { echo "  [gpu] $*"; }
-failcase(){ echo "  [gpu] FAIL: $*"; fail=1; }
+# --- work directory ----------------------------------------------------------
+WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/zstd_gpu_tests.XXXXXX")
+cleanup() {
+    if [ "${ZSTD_GPU_TESTS_KEEP:-0}" = "1" ]; then
+        echo "  [gpu] work directory kept : $WORKDIR"
+    else
+        rm -rf "$WORKDIR"
+    fi
+}
+trap cleanup EXIT INT TERM
 
-# gen <name> <bytes> <type> : write $WORKDIR/<name> with content of <type>
+pass=0; fail=0; t_start=$(date +%s)
+note()     { echo "  [gpu] $*"; }
+failcase() { echo "  [gpu] FAIL: $*"; fail=$((fail + 1)); }
+showerr()  { head -3 "$1" 2>/dev/null | sed 's/^/      | /'; }
+
+# --- binary discovery ---------------------------------------------------------
+if [ -n "${ZSTD_BIN:-}" ]; then
+    case "$ZSTD_BIN" in
+        /*) : ;;
+        *)  ZSTD_BIN="$PWD/$ZSTD_BIN" ;;
+    esac
+    if [ ! -x "$ZSTD_BIN" ] || ! "$ZSTD_BIN" --help 2>/dev/null | grep -q -- "--gpu"; then
+        echo "  [gpu] ZSTD_BIN=$ZSTD_BIN is not a CUDA-capable zstd - skipping GPU tests"
+        exit 0
+    fi
+else
+    ZSTD_BIN=""
+    for c in "$ROOT/build-gpu/build/cmake/programs/zstd" \
+             "$ROOT/build-gpu/programs/zstd" \
+             "$ROOT/programs/zstd"; do
+        if [ -x "$c" ] && "$c" --help 2>/dev/null | grep -q -- "--gpu"; then
+            ZSTD_BIN="$c"; break
+        fi
+    done
+    if [ -z "$ZSTD_BIN" ]; then
+        echo "  [gpu] no CUDA-capable zstd binary found - skipping GPU tests"
+        exit 0
+    fi
+fi
+
+# --- content generators -------------------------------------------------------
 gen() {
     name=$1; bytes=$2; type=$3
+    f="$WORKDIR/$name"
     case $type in
-        same)      head -c "$bytes" /dev/zero > "$WORKDIR/$name" ;;
-        random)    head -c "$bytes" /dev/urandom > "$WORKDIR/$name" ;;
-        repeated)  yes "the quick brown fox jumps over the lazy dog." | head -c "$bytes" > "$WORKDIR/$name" ;;
+        same)
+            head -c "$bytes" /dev/zero > "$f" ;;
+        random)
+            head -c "$bytes" /dev/urandom > "$f" ;;
+        repeated)
+            yes "the quick brown fox jumps over the lazy dog." | head -c "$bytes" > "$f" ;;
         periodic)
+            # 4 KB pseudo-random pattern, doubled until it covers $bytes
             head -c 4096 /dev/urandom > "$WORKDIR/.pat"
-            i=0
-            while [ "$i" -lt "$bytes" ]; do
-                cat "$WORKDIR/.pat" >> "$WORKDIR/$name"
-                i=$((i + 4096))
+            cp "$WORKDIR/.pat" "$f"
+            n=4096
+            while [ "$n" -lt "$bytes" ]; do
+                cat "$f" "$f" > "$f.d" && mv "$f.d" "$f"
+                n=$((n * 2))
             done
-            head -c "$bytes" "$WORKDIR/$name" > "$WORKDIR/$name.tmp" && mv "$WORKDIR/$name.tmp" "$WORKDIR/$name"
-            ;;
-        dictlike)  cat ../lib/compress/*.c 2>/dev/null | head -c "$bytes" > "$WORKDIR/$name" ;;
+            head -c "$bytes" "$f" > "$f.t" && mv "$f.t" "$f"
+            rm -f "$WORKDIR/.pat" ;;
+        dictlike)
+            # CSV-like records from a small vocabulary (deterministic Lehmer
+            # LCG; the integer products stay below 2^53, exact in awk doubles)
+            awk -v max="$bytes" 'BEGIN {
+                s = 12345; n = 0
+                split("alpha bravo charlie delta echo foxtrot golf hotel", V, " ")
+                while (n < max) {
+                    s = (s * 48271) % 2147483647; a = V[1 + s % 8]
+                    s = (s * 48271) % 2147483647; b = V[1 + s % 8]
+                    s = (s * 48271) % 2147483647; c = s % 100000
+                    line = a "," b "," c "\n"
+                    printf "%s", line; n += length(line)
+                }
+            }' > "$f"
+            if [ ! -s "$f" ]; then   # no usable awk : fall back to source text
+                cat "$ROOT"/lib/compress/*.c 2>/dev/null | head -c "$bytes" > "$f"
+            fi ;;
+        *)
+            failcase "gen : unknown content type $type"; return 1 ;;
     esac
 }
 
-# rt <label> <level> <srcfile> [flags...]
+# --- roundtrip helpers ---------------------------------------------------------
+# rt <label> <level> <srcfile> [extra zstd flags...]
 rt() {
     label=$1; lvl=$2; src=$3; shift 3
-    z="$WORKDIR/$label.zst"; out="$WORKDIR/$label.out"
-    if ! $ZSTD_BIN -v1 -"$lvl" --gpu $@ -f "$src" -o "$z" 2>/dev/null; then
-        failcase "$label compress (level $lvl)"; return
+    z="$WORKDIR/$label.zst"; out="$WORKDIR/$label.out"; err="$WORKDIR/$label.err"
+    t0=$(date +%s)
+    if ! "$ZSTD_BIN" -q -"$lvl" --gpu ${1+"$@"} -f "$src" -o "$z" 2> "$err"; then
+        failcase "$label compress (level $lvl)"; showerr "$err"; return
     fi
-    if ! $ZSTD_BIN -t "$z" 2>/dev/null; then
-        failcase "$label zstd -t"; return
+    if grep -q "falling back\|initialization failed" "$err"; then
+        failcase "$label (level $lvl) : GPU fell back to the CPU match finder"; showerr "$err"; return
     fi
-    if ! $ZSTD_BIN -d -f "$z" -o "$out" 2>/dev/null; then
-        failcase "$label decompress"; return
+    if ! "$ZSTD_BIN" -q -t "$z" 2> "$err"; then
+        failcase "$label zstd -t"; showerr "$err"; return
+    fi
+    if ! "$ZSTD_BIN" -q -d -f "$z" -o "$out" 2>> "$err"; then
+        failcase "$label decompress"; showerr "$err"; return
     fi
     if ! cmp -s "$src" "$out"; then
         failcase "$label roundtrip mismatch"; return
     fi
-    note "$label (level $lvl) OK"
+    pass=$((pass + 1))
+    note "$label (lvl $lvl) OK  [$(( $(date +%s) - t0 ))s]"
 }
 
-# stdin variant: same as rt but feed the source through stdin
+# rt_stdin <label> <level> <srcfile> : compress from stdin, decompress via pipe
 rt_stdin() {
     label=$1; lvl=$2; src=$3
-    z="$WORKDIR/$label.zst"; out="$WORKDIR/$label.out"
-    if ! $ZSTD_BIN -v1 -"$lvl" --gpu -f < "$src" -o "$z" 2>/dev/null; then
-        failcase "$label stdin compress"; return
+    z="$WORKDIR/$label.zst"; err="$WORKDIR/$label.err"
+    t0=$(date +%s)
+    if ! "$ZSTD_BIN" -q -"$lvl" --gpu -f < "$src" -o "$z" 2> "$err"; then
+        failcase "$label stdin compress"; showerr "$err"; return
     fi
-    if ! $ZSTD_BIN -t "$z" 2>/dev/null; then
-        failcase "$label stdin zstd -t"; return
+    if grep -q "falling back\|initialization failed" "$err"; then
+        failcase "$label stdin : GPU fell back to the CPU match finder"; showerr "$err"; return
     fi
-    if ! $ZSTD_BIN -d -f "$z" -o "$out" 2>/dev/null; then
-        failcase "$label stdin decompress"; return
+    if ! "$ZSTD_BIN" -q -t "$z" 2> "$err"; then
+        failcase "$label stdin zstd -t"; showerr "$err"; return
     fi
-    if ! cmp -s "$src" "$out"; then
+    if ! cat "$z" | "$ZSTD_BIN" -q -d -c 2>> "$err" | cmp -s - "$src"; then
         failcase "$label stdin roundtrip mismatch"; return
     fi
-    note "$label stdin (level $lvl) OK"
+    pass=$((pass + 1))
+    note "$label stdin (lvl $lvl) OK  [$(( $(date +%s) - t0 ))s]"
 }
 
-# --- Detection : skip gracefully when no CUDA binary or no GPU -------------
-if [ ! -x "$ZSTD_BIN" ]; then
-    echo "  [gpu] no zstd binary at $ZSTD_BIN - skipping GPU tests"
-    exit 0
-fi
-if ! $ZSTD_BIN --help 2>/dev/null | grep -q -- "--gpu"; then
-    echo "  [gpu] binary built without CUDA support - skipping GPU tests"
-    exit 0
-fi
-gen probe 65536 repeated
-if ! $ZSTD_BIN -v3 -3 --gpu -f "$WORKDIR/probe" -o "$WORKDIR/probe.zst" 2>&1 \
-        | grep -q "Using GPU-accelerated match finder"; then
-    echo "  [gpu] no GPU available (or CUDA runtime missing) - skipping GPU tests"
-    exit 0
-fi
-note "GPU detected - running correctness suite"
-
-# --- Sizes : edge cases around MINMATCH and the 128 KB block boundary ------
-for s in 1 3 4 131071 131072 131073 1048576 10485760 104857600; do
-    gen sz_$s $s repeated
-    rt "sz_$s" 3 "$WORKDIR/sz_$s"
-done
-
-# --- Contents at 1 MB -------------------------------------------------------
-for t in same random repeated periodic dictlike; do
-    gen ct_$t 1048576 $t
-    rt "ct_$t" 3 "$WORKDIR/ct_$t"
-done
-
-# --- cLevels on match-rich inputs ------------------------------------------
-for l in 1 3 9 19; do
-    rt "lvl_${l}_blk"  $l "$WORKDIR/sz_131072"
-    rt "lvl_${l}_1mb"  $l "$WORKDIR/ct_periodic"
-done
-
-# --- stdin vs file ----------------------------------------------------------
-rt_stdin "stdin_blk" 3 "$WORKDIR/sz_131072"
-rt_stdin "stdin_1mb" 9 "$WORKDIR/ct_repeated"
-
-# --- Window enforcement (G4.3) ----------------------------------------------
-# Two identical 128 KB halves : matches sit exactly at distance 128 KB.
-gen win 131072 random
-cat "$WORKDIR/win" "$WORKDIR/win" > "$WORKDIR/win_dup"
-rt "win_default" 3 "$WORKDIR/win_dup"   # level 3 window = 128 KB : exact boundary
-
-# --- CPU-only fallback : warn, but still produce valid output ---------------
-gen fb 1048576 repeated
-if CUDA_VISIBLE_DEVICES= $ZSTD_BIN -v3 -3 --gpu -f "$WORKDIR/fb" -o "$WORKDIR/fb.zst" 2>/dev/null; then
-    if $ZSTD_BIN -t "$WORKDIR/fb.zst" 2>/dev/null \
-       && $ZSTD_BIN -d -f "$WORKDIR/fb.zst" -o "$WORKDIR/fb.out" 2>/dev/null \
-       && cmp -s "$WORKDIR/fb" "$WORKDIR/fb.out"; then
-        note "CPU fallback (CUDA_VISIBLE_DEVICES=) OK"
+# --- GPU probe / device selection ----------------------------------------------
+# probe <dev|DEFAULT> : 0 = GPU works end-to-end, 1 = no CUDA device,
+# 2 = device present but the match finder could not be used
+probe() {
+    _d=$1
+    if [ "$_d" = "DEFAULT" ]; then
+        unset CUDA_VISIBLE_DEVICES
     else
-        failcase "CPU fallback roundtrip"
+        CUDA_VISIBLE_DEVICES="$_d"; export CUDA_VISIBLE_DEVICES
     fi
-else
-    failcase "CPU fallback compress"
+    PROBE_OUT=$("$ZSTD_BIN" -v3 -3 --gpu -f "$WORKDIR/probe" -o "$WORKDIR/probe.zst" 2>&1)
+    _rc=$?
+    case "$PROBE_OUT" in
+        *"Using GPU-accelerated match finder"*)
+            case "$PROBE_OUT" in
+                *"falling back"*|*"initialization failed"*) return 2 ;;
+            esac
+            [ "$_rc" -eq 0 ] || return 2
+            return 0 ;;
+        *"no CUDA device"*|*"CUDA not available"*)
+            return 1 ;;
+        *)
+            return 2 ;;
+    esac
+}
+
+gen probe 65536 repeated
+
+NDEV=0
+if command -v nvidia-smi >/dev/null 2>&1; then
+    NDEV=$(nvidia-smi -L 2>/dev/null | grep -c "^GPU ")
+    [ -n "$NDEV" ] || NDEV=0
 fi
 
-# --- Baseline : plain (no --gpu) runs in a CUDA build stay valid ------------
-for t in repeated random; do
-    if $ZSTD_BIN -v1 -3 -f "$WORKDIR/ct_$t" -o "$WORKDIR/base_$t.zst" 2>/dev/null \
-       && $ZSTD_BIN -t "$WORKDIR/base_$t.zst" 2>/dev/null \
-       && $ZSTD_BIN -d -f "$WORKDIR/base_$t.zst" -o "$WORKDIR/base_$t.out" 2>/dev/null \
-       && cmp -s "$WORKDIR/ct_$t" "$WORKDIR/base_$t.out"; then
-        note "baseline (no --gpu) $t OK"
+SEL=DEFAULT; RC=2
+probe DEFAULT; RC=$?
+if [ "$RC" -eq 2 ] && [ "$NDEV" -gt 0 ]; then
+    # Default device unusable (e.g. VRAM exhausted by another process) :
+    # try each visible GPU before giving up.
+    i=0
+    while [ "$i" -lt "$NDEV" ]; do
+        probe "$i"; RC=$?
+        if [ "$RC" -eq 0 ]; then SEL=$i; break; fi
+        i=$((i + 1))
+    done
+fi
+
+GPU=0
+case $RC in
+    0)
+        if [ "$SEL" != "DEFAULT" ]; then
+            export CUDA_VISIBLE_DEVICES="$SEL"
+        else
+            unset CUDA_VISIBLE_DEVICES
+        fi
+        note "GPU probe OK (CUDA_VISIBLE_DEVICES=$SEL) - running the full correctness suite"
+        GPU=1 ;;
+    1)
+        note "no usable CUDA device - running the CPU-fallback contract cases only"
+        note "GPU matrix SKIPPED with this notice (never a failure : non-GPU CI)" ;;
+    2)
+        failcase "a CUDA device is present but the GPU match finder cannot be used"
+        printf '%s\n' "$PROBE_OUT" | head -4 | sed 's/^/      | /'
+        note "hint : check VRAM headroom (nvidia-smi), driver/UVM consistency,"
+        note "       or whether the binary carries a kernel image for this GPU." ;;
+esac
+
+# --- the matrix -----------------------------------------------------------------
+if [ "${ZSTD_GPU_TESTS_QUICK:-0}" = "1" ]; then
+    SIZES="1 3 4 131071 131072 131073 1048576"
+    LEVELS="1 3"
+    BIG=0
+else
+    SIZES="1 3 4 131071 131072 131073 1048576 10485760 104857600"
+    LEVELS="1 3 9 19"
+    BIG=1
+fi
+
+if [ "$GPU" = "1" ]; then
+    # sizes : MINMATCH edges and the 128 KB block boundary
+    for s in $SIZES; do
+        gen sz_$s "$s" repeated
+        rt "sz_$s" 3 "$WORKDIR/sz_$s"
+    done
+
+    # content types at 1 MB
+    for t in same random repeated periodic dictlike; do
+        gen ct_$t 1048576 "$t"
+        rt "ct_$t" 3 "$WORKDIR/ct_$t"
+    done
+
+    # cLevels : 1, 3, 9, 19 on a single block and on 1 MB
+    for l in $LEVELS; do
+        rt "lvl_${l}_blk" "$l" "$WORKDIR/sz_131072"
+        rt "lvl_${l}_1mb" "$l" "$WORKDIR/ct_periodic"
+    done
+
+    # large multi-block inputs (nbSeq==0, incompressible, long matches)
+    if [ "$BIG" = "1" ]; then
+        gen big_same 10485760 same
+        rt "big_same" 3 "$WORKDIR/big_same"
+        gen big_random 10485760 random
+        rt "big_random" 3 "$WORKDIR/big_random"
+        gen big_periodic 10485760 periodic
+        rt "big_periodic" 1 "$WORKDIR/big_periodic"
+        gen big_dict 10485760 dictlike
+        rt "big_dict" 3 "$WORKDIR/big_dict"
+    fi
+
+    # stdin streaming vs file
+    rt_stdin "stdin_blk" 3 "$WORKDIR/sz_131072"
+    rt_stdin "stdin_rep" 1 "$WORKDIR/ct_repeated"
+    rt_stdin "stdin_rnd" 3 "$WORKDIR/ct_random"
+
+    # window enforcement (G4.3) : matches at exactly 128 KB distance
+    gen win 131072 random
+    cat "$WORKDIR/win" "$WORKDIR/win" > "$WORKDIR/win_dup"
+    rt "win_default" 3 "$WORKDIR/win_dup"
+fi
+
+# --- CPU-fallback contract (G8) : --gpu without a CUDA device must warn and
+#     still produce a valid frame (runs in every mode) --------------------------
+gen fb_src 1048576 repeated
+if CUDA_VISIBLE_DEVICES= "$ZSTD_BIN" -v3 -3 --gpu -f "$WORKDIR/fb_src" -o "$WORKDIR/fb.zst" > "$WORKDIR/fb.log" 2>&1 \
+   && grep -q "CUDA not available\|no CUDA device" "$WORKDIR/fb.log" \
+   && "$ZSTD_BIN" -q -t "$WORKDIR/fb.zst" \
+   && "$ZSTD_BIN" -q -d -f "$WORKDIR/fb.zst" -o "$WORKDIR/fb.out" \
+   && cmp -s "$WORKDIR/fb_src" "$WORKDIR/fb.out"; then
+    pass=$((pass + 1))
+    note "CPU-fallback contract (warned + valid frame) OK"
+else
+    failcase "CPU-fallback contract (warning and/or valid frame)"
+    showerr "$WORKDIR/fb.log"
+fi
+
+# --- baseline : the same binary without --gpu stays valid -----------------------
+gen base_rep 1048576 repeated
+gen base_rnd 1048576 random
+for t in rep rnd; do
+    case $t in
+        rep) src="$WORKDIR/base_rep" ;;
+        rnd) src="$WORKDIR/base_rnd" ;;
+    esac
+    if "$ZSTD_BIN" -q -3 -f "$src" -o "$WORKDIR/base_$t.zst" 2> /dev/null \
+       && "$ZSTD_BIN" -q -t "$WORKDIR/base_$t.zst" \
+       && "$ZSTD_BIN" -q -d -f "$WORKDIR/base_$t.zst" -o "$WORKDIR/base_$t.out" \
+       && cmp -s "$src" "$WORKDIR/base_$t.out"; then
+        pass=$((pass + 1)); note "baseline (no --gpu) $t OK"
     else
         failcase "baseline (no --gpu) $t"
     fi
 done
 
+# informational : --gpu vs CPU ratio on 1 MB (may differ by design, G6.4)
+if [ "$GPU" = "1" ]; then
+    for t in repeated periodic; do
+        "$ZSTD_BIN" -q -3 -f "$WORKDIR/ct_$t" -o "$WORKDIR/ratio_$t.zst" 2> /dev/null
+        note "ratio 1MB $t : gpu=$(wc -c < "$WORKDIR/ct_$t.zst")  cpu=$(wc -c < "$WORKDIR/ratio_$t.zst")  bytes"
+    done
+fi
+
+# --- frame compatibility : an independent (upstream) zstd must read the frames --
+SYSZ=${ZSTD_SYS_BIN:-}
+if [ -z "$SYSZ" ] && [ "$GPU" = "1" ]; then
+    p=$(command -v zstd 2>/dev/null) || p=""
+    if [ -n "$p" ]; then
+        pa=$(CDPATH= cd -- "$(dirname -- "$p")" && pwd)/$(basename -- "$p")
+        za=$(CDPATH= cd -- "$(dirname -- "$ZSTD_BIN")" && pwd)/$(basename -- "$ZSTD_BIN")
+        [ "$pa" != "$za" ] && SYSZ="$p"
+    fi
+fi
+if [ -n "$SYSZ" ]; then
+    for t in random repeated periodic; do
+        if "$SYSZ" -q -t "$WORKDIR/ct_$t.zst" \
+           && "$SYSZ" -q -d -f "$WORKDIR/ct_$t.zst" -o "$WORKDIR/ct_$t.sys" \
+           && cmp -s "$WORKDIR/ct_$t" "$WORKDIR/ct_$t.sys"; then
+            pass=$((pass + 1)); note "independent decode ($SYSZ) $t OK"
+        else
+            failcase "independent decode ($SYSZ) $t"
+        fi
+    done
+elif [ "$GPU" = "1" ]; then
+    note "no independent zstd binary found - frame cross-check skipped"
+fi
+
+# --- summary ---------------------------------------------------------------------
+note "summary : $pass passed, $fail failed, $(( $(date +%s) - t_start ))s total"
 if [ "$fail" -ne 0 ]; then
     echo "  [gpu] GPU test suite FAILED"
     exit 1
 fi
-echo "  [gpu] GPU test suite passed"
+if [ "$GPU" = "1" ]; then
+    echo "  [gpu] GPU test suite passed"
+else
+    echo "  [gpu] CPU-fallback contract passed; GPU matrix skipped (no CUDA device)"
+fi
 exit 0
