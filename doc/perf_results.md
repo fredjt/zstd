@@ -222,3 +222,46 @@ content with intra-warp same-hash duplicates; the remaining rep gap is pipeline
 latency (wait 0.066 ms/block vs device phase total 0.0184 ms/block), not device
 compute. G5 suite passes at every commit; 256 MB and 1 GB rep roundtrips
 byte-identical.
+
+## Matrix re-run after G24 + scan-race fix (2026-12-05, RTX 3060)
+
+Full levels 1/3 x 1 MB-1 GB x rnd/rep matrix at HEAD `16c49fcba` (after the
+G24 streaming bulk shortcut and the block-scan race fix), on an RTX 3060
+(sm_86, driver 620.70.10) - a weaker card than the 3070 the tables above were
+taken on, and shared with a resident llama-server, so the absolute figures are
+conservative. Raw file: `tests/perf/results_20261205_011645.txt`. The bench
+measures the library one-shot path (`ZSTD_compress2`), which already ran real
+16-block batches; the G24 streaming-bulk gains apply to the CLI path and are
+not visible in these numbers (see `gpu_poc_notes.md`, G24). Level 1,
+end-to-end MiB/s:
+
+| MB    | rnd : gpu | rnd : cpu | ratio | rep : gpu | rep : cpu | ratio |
+| ----- | --------- | --------- | ----- | --------- | --------- | ----- |
+| 1     | 122.4     | 1697.1    | 0.07x | 134.3     | 4187.8    | 0.03x |
+| 16    | 604.0     | 2624.7    | 0.23x | 873.3     | 6501.5    | 0.13x |
+| 256   | 969.5     | 1854.0    | 0.52x | 1403.1    | 5507.5    | 0.25x |
+| 1024  | 997.7     | 1901.2    | 0.52x | 1455.6    | 6444.9    | 0.23x |
+
+Level 3, 1 GB: rnd 582.9 vs 1631.4 (0.36x), rep 1408.5 vs 3389.7 (0.42x).
+
+Versus the last synchronous-path matrix on the 3070
+(`results_20261115_175610.txt`, pre-G10/G11/G24): 256 MB rnd 0.16x -> 0.52x,
+1 GB rnd 0.14x -> 0.52x, 256 MB rep 0.03x -> 0.25x, 1 GB rep 0.03x -> 0.23x -
+a 3.3-3.7x rnd and 6.8-7.4x rep improvement, on the weaker card. The G6 speed
+clause (GPU >= CPU end-to-end) is still **not met**. The one-shot path is now
+essentially device-bound: 1 GB rep end-to-end is 0.086 ms/block against a
+1.331 ms/16-block-batch device-phase total (0.083 ms/block) from G24, and 1 GB
+rnd 0.125 ms/block against G24's 0.123 ms/block HOSTPROF total - so the
+remaining gap is the device floor itself (scatter/search/fillHist/H2D), not
+host overhead. Closing it is the G24 "next levers" list: scatter/search
+efficiency, a ring window to remove the slide, a larger adaptive B.
+
+csize (level 1): rnd is byte-identical to CPU at every size. rep is still
+worse than CPU - 16 MB 2247 vs 1604 B (+40%), 256 MB 30900 vs 24644 B (+25%),
+1 GB 122433 vs 98372 B (+24.5%) - but ~19x better than the old synchronous
+path, whose 1 GB rep csize was 573450 B (+483%). The 1 MB rep GPU figure
+varies 382-570 B across runs vs CPU's 164 B: five reruns at HEAD reproduce the
+spread and the old pre-G24 file recorded 570 B, so this is pre-existing
+small-input nondeterminism (1 MB is 8 blocks, half a batch; G21 caveats #1/#2),
+not a regression from the race fix or G24. At level 3 the 1 MB rep GPU figure
+is 193 B vs CPU 164 B (+18%).

@@ -1,0 +1,37 @@
+# G7 re-run Sat Dec  5 01:16:45 EST 2026 - post G10/G11 streaming batches + scan-race fix
+# GPU: RTX 3060 (sm_86? check) device 1, idle-but-loaded llama-server caveat
+# zstd: 16c49fcba fix: barrier between read and write phases of the 
+mode   lvl  MB      dataset  csize_B        MB_s
+cpu L1 1MB rnd 1048610 1697.1
+gpu L1 1MB rnd 1048610 122.4
+cpu L1 1MB rep 164 4187.8
+gpu L1 1MB rep 423 134.3
+cpu L1 16MB rnd 16777610 2624.7
+gpu L1 16MB rnd 16777610 604.0
+cpu L1 16MB rep 1604 6501.5
+gpu L1 16MB rep 2247 873.3
+cpu L1 256MB rnd 268441610 1854.0
+gpu L1 256MB rnd 268441610 969.5
+cpu L1 256MB rep 24644 5507.5
+gpu L1 256MB rep 30900 1403.1
+cpu L1 1024MB rnd 1073766410 1901.2
+gpu L1 1024MB rnd 1073766410 997.7
+cpu L1 1024MB rep 98372 6444.9
+gpu L1 1024MB rep 122433 1455.6
+cpu L3 1MB rnd 1048609 983.8
+gpu L3 1MB rnd 1048609 85.6
+cpu L3 1MB rep 164 1258.0
+gpu L3 1MB rep 193 93.2
+cpu L3 16MB rnd 16777610 2010.3
+gpu L3 16MB rnd 16777610 435.3
+cpu L3 16MB rep 1605 3067.5
+gpu L3 16MB rep 2112 784.9
+cpu L3 256MB rnd 268441610 1523.3
+gpu L3 256MB rnd 268441610 572.0
+cpu L3 256MB rep 24645 3219.3
+gpu L3 256MB rep 29088 1351.1
+cpu L3 1024MB rnd 1073766410 1631.4
+gpu L3 1024MB rnd 1073766410 582.9
+cpu L3 1024MB rep 98373 3389.7
+gpu L3 1024MB rep 116691 1408.5
+MATRIX_DONE tests/perf/results_20261205_011645.txt
