@@ -856,6 +856,7 @@ size_t ZSTD_createGpuMatchFinder(
         /* ---- Streams and events ---- */
         if (cudaStreamCreate(&mf->stream) != cudaSuccess) goto fail;
         if (cudaStreamCreate(&mf->copyStream) != cudaSuccess) goto fail;
+        if (cudaStreamCreate(&mf->d2hStream) != cudaSuccess) goto fail;
         for (int b = 0; b < 2; b++) {
             if (cudaEventCreateWithFlags(&mf->evH2d[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
             if (cudaEventCreateWithFlags(&mf->evCompute[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
@@ -922,6 +923,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
      * (the runtime fallback path can free the MF mid-frame). */
     if (gpuMF->stream) cudaStreamSynchronize(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamSynchronize(gpuMF->copyStream);
+    if (gpuMF->d2hStream) cudaStreamSynchronize(gpuMF->d2hStream);
     if (gpuMF->d_window) cudaFree(gpuMF->d_window);
     if (gpuMF->d_windowTmp) cudaFree(gpuMF->d_windowTmp);
     if (gpuMF->d_table) cudaFree(gpuMF->d_table);
@@ -952,6 +954,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->h_seq[1]) cudaFreeHost(gpuMF->h_seq[1]);
     if (gpuMF->stream) cudaStreamDestroy(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamDestroy(gpuMF->copyStream);
+    if (gpuMF->d2hStream) cudaStreamDestroy(gpuMF->d2hStream);
     for (int b = 0; b < 2; b++) {
         if (gpuMF->evH2d[b]) cudaEventDestroy(gpuMF->evH2d[b]);
         if (gpuMF->evCompute[b]) cudaEventDestroy(gpuMF->evCompute[b]);
@@ -988,6 +991,8 @@ size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->batchIdx = 0;
     gpuMF->batchInfo[0].seqsCopied = 0;
     gpuMF->batchInfo[1].seqsCopied = 0;
+    gpuMF->batchInfo[0].synced = 0;
+    gpuMF->batchInfo[1].synced = 0;
     return 0;
 }
 
@@ -1099,6 +1104,21 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 blockMetaHost[buf][i*2+1] = gpuMF->batchSize[i];
                 abs += gpuMF->batchSize[i];
             }
+        }
+        /* Order this batch's device writes (block meta, window slide, H2D)
+         * after the PREVIOUS batch's compute. The compute kernels read
+         * d_blockMeta and the whole d_window, and nothing ordered the
+         * compute stream against copyStream: with real multi-block batches
+         * the slide/H2D of batch k could rewrite bytes batch k-1's kernels
+         * are still reading (the host used to wait per block, which hid
+         * this; the chunk pipeline submits ahead). The wait binds to the
+         * latest record of evCompute[buf^1] at call time - the previous
+         * batch's. In a host-bound pipeline that event is already complete
+         * (the wait is free); under device contention it is the difference
+         * between correct output and a corrupted window. */
+        if (gpuMF->batchIdx > 0) {
+            if (cudaStreamWaitEvent(gpuMF->copyStream, gpuMF->evCompute[buf ^ 1], 0) != cudaSuccess)
+                return ERROR(GPU_cudaMemcpyFailed);
         }
         if (cudaMemcpyAsync(gpuMF->d_blockMeta, blockMetaHost[buf], count * 8,
                             cudaMemcpyHostToDevice, gpuMF->copyStream) != cudaSuccess)
@@ -1260,22 +1280,29 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
             return ERROR(GPU_cudaMemcpyFailed);
 
         /* D2H: the per-block sequence counts (small). The sequence data itself
-         * is copied in waitBlock, once the host knows the counts. */
-        if (cudaStreamWaitEvent(gpuMF->copyStream, gpuMF->evCompute[buf], 0) != cudaSuccess)
+         * is copied in waitBlock, once the host knows the counts. These run on
+         * a dedicated stream, NOT on copyStream: copyStream carries the next
+         * batch's window slide and H2D, and a stream is FIFO - parking the
+         * evCompute wait here would order those behind the current batch's
+         * compute and serialise the pipeline (G10's H2D/compute overlap would
+         * be dead). The wait/event chain below only orders the D2H after the
+         * compute that produced it. */
+        if (cudaStreamWaitEvent(gpuMF->d2hStream, gpuMF->evCompute[buf], 0) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
-        gpuProfRec(gpuMF, buf, 14, gpuMF->copyStream);
+        gpuProfRec(gpuMF, buf, 14, gpuMF->d2hStream);
         if (cudaMemcpyAsync(gpuMF->h_nbSeq[buf], gpuMF->d_nbSeq[buf],
                             (size_t)count * 4,
-                            cudaMemcpyDeviceToHost, gpuMF->copyStream) != cudaSuccess)
+                            cudaMemcpyDeviceToHost, gpuMF->d2hStream) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
-        if (cudaEventRecord(gpuMF->evNbSeq[buf], gpuMF->copyStream) != cudaSuccess)
+        if (cudaEventRecord(gpuMF->evNbSeq[buf], gpuMF->d2hStream) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
-        gpuProfRec(gpuMF, buf, 15, gpuMF->copyStream);
+        gpuProfRec(gpuMF, buf, 15, gpuMF->d2hStream);
 
         /* Record the batch info for waitBlock. */
         gpuMF->batchInfo[buf].buf = buf;
         gpuMF->batchInfo[buf].count = count;
         gpuMF->batchInfo[buf].seqsCopied = 0;
+        gpuMF->batchInfo[buf].synced = 0;
 
         /* Advance the frame position and reset the batch state. */
         gpuMF->framePos += (unsigned)totalBytes;
@@ -1304,13 +1331,19 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
         ZSTD_GpuBatchInfo* info = &gpuMF->batchInfo[slot];
         if (blockInBatch >= info->count) return ERROR(GPU_invalidParameter);
 
-        /* Wait for the nbSeq D2H (small) so the host knows the counts. */
-        if (cudaEventSynchronize(gpuMF->evNbSeq[slot]) != cudaSuccess)
-            return ERROR(GPU_cudaMemcpyFailed);
+        /* Wait for the nbSeq D2H (small) so the host knows the counts, then
+         * for the sequence D2H. Both happen once per batch, on the first block
+         * that reads it: the events are recorded per submit, and the slot
+         * cannot be re-recorded until the whole batch is consumed (the
+         * inFlight < 2 staging limit), so later blocks of the same batch skip
+         * the EventSynchronize calls instead of spinning on events that are
+         * already complete. */
+        if (!info->synced) {
+            if (cudaEventSynchronize(gpuMF->evNbSeq[slot]) != cudaSuccess)
+                return ERROR(GPU_cudaMemcpyFailed);
 
-        /* On the first block of the batch, issue the sequence D2H for every
-         * block in the batch (the host then reads them from the pinned mirror). */
-        {
+            /* Issue the sequence D2H for every block in the batch (the host
+             * then reads them from the pinned mirror). */
             if (!info->seqsCopied) {
                 for (unsigned i = 0; i < info->count; i++) {
                     unsigned const nb = gpuMF->h_nbSeq[slot][i];
@@ -1319,15 +1352,16 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
                     if (cudaMemcpyAsync(gpuMF->h_seq[slot] + (size_t)i * ZSTD_GPU_MAX_SEQS,
                                         (ZSTD_GpuSequence*)gpuMF->d_seq[slot] + (size_t)i * ZSTD_GPU_MAX_SEQS,
                                         (size_t)nb * sizeof(ZSTD_GpuSequence),
-                                        cudaMemcpyDeviceToHost, gpuMF->copyStream) != cudaSuccess)
+                                        cudaMemcpyDeviceToHost, gpuMF->d2hStream) != cudaSuccess)
                         return ERROR(GPU_cudaMemcpyFailed);
                 }
-                if (cudaEventRecord(gpuMF->evD2H[slot], gpuMF->copyStream) != cudaSuccess)
+                if (cudaEventRecord(gpuMF->evD2H[slot], gpuMF->d2hStream) != cudaSuccess)
                     return ERROR(GPU_cudaMemcpyFailed);
                 info->seqsCopied = 1;
             }
             if (cudaEventSynchronize(gpuMF->evD2H[slot]) != cudaSuccess)
                 return ERROR(GPU_cudaMemcpyFailed);
+            info->synced = 1;
         }
 
         /* G17: accumulate the per-phase times now that all of this batch's

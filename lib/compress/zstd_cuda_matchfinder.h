@@ -77,6 +77,12 @@ typedef struct {
     unsigned buf;        /**< staging/result buffer index (0/1) */
     unsigned count;      /**< number of blocks in the batch */
     unsigned seqsCopied; /**< the batch's sequence D2H has been issued */
+    unsigned synced;     /**< this batch's evNbSeq/evD2H have been synchronized
+                          *  once; the slot cannot be re-recorded until the
+                          *  whole batch is consumed (inFlight < 2), so the
+                          *  remaining blocks skip the redundant
+                          *  EventSynchronize calls (they would only spin on
+                          *  already-complete events). */
 } ZSTD_GpuBatchInfo;
 
 /**
@@ -161,7 +167,12 @@ struct ZSTD_GpuMatchFinder_s {
     ZSTD_GpuSequence* h_seq[2];       /**< pinned mirror of d_seq (double-buffered) */
 
     cudaStream_t stream;              /**< compute stream */
-    cudaStream_t copyStream;          /**< H2D/D2H stream */
+    cudaStream_t copyStream;          /**< window slide + H2D stream */
+    cudaStream_t d2hStream;           /**< result D2H stream (kept off copyStream
+                                       *  so the next batch's slide/H2D is not
+                                       *  ordered behind the current batch's
+                                       *  compute - FIFO would serialise the
+                                       *  pipeline and kill the G10 overlap) */
     cudaEvent_t evH2d[2];
     cudaEvent_t evCompute[2];
     cudaEvent_t evD2H[2];
@@ -201,6 +212,7 @@ struct ZSTD_GpuMatchFinder_s {
     void* h_seq[2];
     void* stream;
     void* copyStream;
+    void* d2hStream;
     void* evH2d[2];
     void* evCompute[2];
     void* evD2H[2];
