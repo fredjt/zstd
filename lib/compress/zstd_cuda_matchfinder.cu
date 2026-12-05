@@ -220,9 +220,19 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
  * the call s_scan[i] holds the inclusive prefix sum of lanes [0..i]. */
 __device__ __forceinline__ void gpuBlockScan1024(unsigned* s_scan)
 {
+    /* In-place Hillis-Steele. The barrier between the read and the write of
+     * each step is required : within a warp the read instruction retires
+     * before the write (lockstep lanes), but across warps another warp's
+     * write to s_scan[tid-stride] can land before this warp reads it, and
+     * the step then double-counts. A wrong prefix corrupts d_rowStart, and
+     * the scatter's d_rowStart[h] + base goes out of bounds -> illegal
+     * address. compute-sanitizer --tool racecheck flags 256 hazards per
+     * launch without the middle barrier (GTX 1050 Ti / sm_61, exposed by
+     * the G10/G11 pipeline's busier scheduling; latent since G6). */
     for (unsigned stride = 1; stride < 1024; stride <<= 1) {
         __syncthreads();
         unsigned const up = (threadIdx.x >= stride) ? s_scan[threadIdx.x - stride] : 0;
+        __syncthreads();
         s_scan[threadIdx.x] += up;
     }
     __syncthreads();
