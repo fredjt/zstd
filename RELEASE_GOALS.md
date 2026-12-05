@@ -733,3 +733,75 @@ period) is ~3.2x the CPU's (98180 B) on base and HEAD alike - a pre-existing
 property of this generator (G21 caveat #2), not a G23 regression; the G14
 +0.08% figure was measured on a different periodic dataset. rep256 GPU csize
 74.1-75.0 KiB vs CPU ~74.5 KiB (parity); zeros16 csize improves 708 -> 590 B.
+
+**G24 : batch starvation fix - real 16-block batches (2026-12-04/05, shared
+RTX 3060; commits `bd1b4c92b`, `3cbcebab8`, `26e0f9f13`).** The G6/G10/G11
+pipeline had never actually engaged in any CLI measurement: the CLI streams
+~128 KB feeds and the streaming loop caps every continue call at
+blockSizeMax, so every frame chunk carried one block and every GPU batch
+degenerated to B=1 (nsys: 2048 kernel instances for 2048 blocks). All
+per-batch fixed costs - the ~84 us window slide D2D (80.7% of GPU memcpy
+time), H2D, ~10 launches, full rowScan, greedy - were paid per 128 KB.
+
+- *`bd1b4c92b` (pipeline correctness for real batches)* : result D2H moved
+  to a dedicated stream (on copyStream the FIFO ordered the next batch's
+  slide/H2D behind the current batch's compute event, serialising the
+  pipeline); each submit's device writes now wait on the previous batch's
+  evCompute before the window slide rewrites d_window bytes the previous
+  batch's kernels may still be reading (with B=1 the per-block host wait
+  had hidden this race); a per-batch 'synced' flag skips
+  cudaEventSynchronize on already-complete events (2 per batch instead of
+  up to 32).
+- *`26e0f9f13` (bulk shortcut)* : in zcss_load, when the GPU match-finder
+  conditions hold, the flush is e_continue and the caller's output buffer
+  holds compressBound(remaining), the whole remaining input goes to ONE
+  continue call - the frame chunker still splits into identical 128 KB
+  blocks, so output is unchanged; falls back to the per-block path without
+  enough output space. fileio.c --gpu feeds 8 MB per stream call into a
+  compressBound-sized buffer so the shortcut engages; non-GPU behavior is
+  byte-identical.
+
+256 MB on the shared 3060 (min-of-N, HOSTPROF per block): rep total
+0.265 -> 0.092 ms (2.9x), wall 985 -> 555 ms; rnd total 0.234 -> 0.123 ms
+(1.9x), wall 1103 -> 835 ms. rowScan+greedy fell from ~29% to ~4% of device
+time; the floor is now scatter 33%, search 21%, fillHist 15%, H2D 15%,
+insert 12%. wait (0.078 ms/block) now matches device time (0.083) : the
+pipeline is finally DEVICE-bound, the state G19's design intended. G5 suite
+36/36 (first full validation of multi-block batching); 256 MB rep/rnd
+roundtrips byte-exact. Details in doc/gpu_poc_notes.md (G24).
+
+**Scan-race fix (commit `16c49fcba`) : a latent G6 bug found on the dev box
+(GTX 1050 Ti, sm_61).** Bringing DEVBOX0 current (it was 4 commits behind)
+surfaced flaky "GPU match finder: cudaMemcpy failed" CPU fallbacks on
+6-100 MB inputs at levels 1/3 in 30-75% of runs - a heisenbug that any
+instrumentation hid, and invisible to compute-sanitizer memcheck (which
+serializes). Root cause: `gpuBlockScan1024`'s in-place Hillis-Steele synced
+only before each step's read, not between the read and the write : across
+warps, another warp's write to `s_scan[tid-stride]` can land before this
+warp reads it, the step double-counts, `d_rowStart` is wrong, and
+`gpuScatter`'s `d_rowStart[h] + base` goes out of bounds -> illegal memory
+access surfacing at the next event/copy sync. Latent since G6; the G10/G11
+pipeline's busier scheduling on the 6-SM card exposed it. Fix: one extra
+`__syncthreads()` per scan step. Verified: racecheck clean (256
+hazards/launch before), 40/40 stress runs on DEVBOX0 without fallback
+(6/10 MB x lvl 1/3 x 10), G5 suite 36/36 on both machines, 10/10 clean on
+the studio 3070. Lesson recorded: keep the small dev box current - its
+scheduling is a good exposure test for pipeline races, and memcheck alone
+cannot find this class (racecheck can).
+
+**G6 status after G24 (2026-12-05, RTX 3060, HEAD `16c49fcba`).** Full
+matrix re-run (`tests/perf/results_20261205_011645.txt`, details in
+doc/perf_results.md): 1 GB level 1 rnd 0.52x, rep 0.23x of CPU - versus
+0.14x/0.03x on the old synchronous-path 3070 table, i.e. a 3.3-7.4x
+improvement on the weaker, shared card. The G6 speed clause is still
+**not met**. The remaining gap is now device-side: one-shot rep end-to-end
+0.086 ms/block matches G24's device-phase total 0.083 ms/block, and rnd
+0.125 matches its 0.123 HOSTPROF total - host overhead is no longer the
+floor. Reaching CPU (rep 0.0205, rnd 0.069 ms/block) needs ~4x (rep) /
+~1.8x (rnd) less device time; the levers are G24's list: scatter/search
+kernel efficiency (54% of device time between them), a ring window to
+remove the slide + its serialisation with H2D (H2D is 15%), and a larger
+adaptive B (G11.2). Ratio: rep is still +24.5% at 1 GB (was +483% on the
+old sync path); rnd byte-identical. The 1 MB rep GPU csize spread
+(382-570 B across reruns, old pre-G24 file 570 B, CPU 164 B) is
+pre-existing small-input nondeterminism, not a regression.
