@@ -1582,6 +1582,13 @@ static cRess_t FIO_createCResources(FIO_prefs_t* const prefs,
         } else {
             DISPLAYLEVEL(3, "Using GPU-accelerated match finder\n");
             CHECK( ZSTD_CCtx_setParameter(ress.cctx, ZSTD_c_gpuMatchFinder, 1) );
+            /* --gpu runs single-threaded for now : the POC allows at most one
+             * GPU match finder per process (G8 contract), while the CLI would
+             * otherwise run with a worker thread (nbWorkers=1) whose context
+             * fails the single claim and compresses its share of the input on
+             * the CPU behind a spurious warning. Multithreaded --gpu is G16. */
+            CHECK( ZSTD_CCtx_setParameter(ress.cctx, ZSTD_c_nbWorkers, 0) );
+            DISPLAYLEVEL(2, "Note : --gpu compression is single-threaded for now (multithreaded GPU support is planned)\n");
         }
     }
 #endif
