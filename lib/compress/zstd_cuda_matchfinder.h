@@ -130,8 +130,10 @@ struct ZSTD_GpuMatchFinder_s {
 
     /* CUDA resources */
 #ifdef ZSTD_CUDA
-    unsigned char* d_window;          /**< device sliding window (windowSize + 128 KB) */
-    unsigned char* d_windowTmp;       /**< temp buffer for the overlapping window slide */
+    unsigned char* d_window[2];       /**< ring window, one buffer per batch parity (G25): a submit copies the retained tail into the other buffer and appends there, so the next batch's slide/H2D never writes bytes the previous batch's kernels read */
+    /* d_windowTmp removed by G25 : with distinct src/dst parity buffers the
+     * slide no longer overlaps within one allocation, and the bounce buffer
+     * is gone (total window memory unchanged: 2 x wbuf vs wbuf + tmp). */
     unsigned*      d_table;           /**< persistent fingerprint -> latest pos+1 */
     unsigned long long* d_keyA;       /**< sort-free: (absPos,hash) words grouped by hash row */
     unsigned long long* d_keyB;       /**< (retained; unused by the sort-free path) */
@@ -160,7 +162,7 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned*      d_seq[2];          /**< final sequences [B][MAX_SEQS] x 12 B (double-buffered per batch parity: the next batch's greedy must not overwrite a batch whose D2H is still in flight) */
     unsigned*      d_nbSeq[2];        /**< per-block sequence count [B] (double-buffered, same reason) */
     unsigned*      d_nbCand;          /**< per-block candidate count [B] (0 => no match) */
-    unsigned*      d_blockMeta;       /**< per-block (absStart, size) [B][2] */
+    unsigned*      d_blockMeta[2];    /**< per-block (absStart, size) [B][2], double-buffered per batch parity (G25 : the next batch's meta H2D must not overwrite the one the previous batch's kernels read) */
 
     unsigned char* h_staging[2];      /**< pinned H2D staging (double-buffered) */
     unsigned*      h_nbSeq[2];        /**< pinned mirror of d_nbSeq */
@@ -191,8 +193,7 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned    phaseCount;
     cudaEvent_t profEv[2][16];
 #else
-    void* d_window;
-    void* d_windowTmp;
+    void* d_window[2];
     void* d_keyA;
     void* d_keyB;
     void* d_slot;
