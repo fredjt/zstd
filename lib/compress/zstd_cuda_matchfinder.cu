@@ -177,6 +177,7 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
      * The inactive lanes carry h = 0xFFFFFFFF (outside the hash range, so
      * they never join a group) and take part in the sync only. */
     {
+#if __CUDA_ARCH__ >= 700
         unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
         if (active) {
             unsigned const mask = __match_any_sync(activeMask, h);
@@ -184,6 +185,13 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
             if (lane == ((unsigned)__ffs(mask) - 1u))
                 atomicAdd(&d_hist[h], __popc(mask));
         }
+#else
+        /* Pre-Volta fallback (G23.1): __match_any_sync needs sm_70+, so every
+         * active lane issues its own histogram atomic - the pre-G23 behaviour.
+         * Histogram counts are order-insensitive, so results are identical. */
+        if (active)
+            atomicAdd(&d_hist[h], 1u);
+#endif
     }
 }
 
@@ -323,6 +331,7 @@ __global__ void gpuScatter(unsigned totalPos,
     unsigned const active = (t < totalPos);
     unsigned long long const packed = active ? d_posHash[t] : 0ull;
     unsigned const h = (unsigned)packed;   /* inactive lanes : h unused */
+#if __CUDA_ARCH__ >= 700
     if (active) {
         unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
         unsigned const mask = __match_any_sync(activeMask, h);
@@ -337,6 +346,17 @@ __global__ void gpuScatter(unsigned totalPos,
         d_sorted[dst] = packed;
         d_slot[t] = dst;
     }
+#else
+    /* Pre-Volta fallback (G23.2): one atomicAdd per position - the pre-G23
+     * behaviour. Slot order follows atomic completion order (approximately
+     * lane order), which the search's inversion fallback already tolerates. */
+    if (active) {
+        unsigned const base = atomicAdd(&d_rowCounter[h], 1u);
+        unsigned const dst = d_rowStart[h] + base;
+        d_sorted[dst] = packed;
+        d_slot[t] = dst;
+    }
+#endif
 }
 
 /* The search (sort-free, G6): for each valid position, the in-batch
@@ -491,6 +511,7 @@ __global__ void gpuInsert(unsigned totalPos,
         a = (unsigned)(packed >> 32);
         h = (unsigned)packed;
     }
+#if __CUDA_ARCH__ >= 700
     if (active) {
         unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
         unsigned const mask = __match_any_sync(activeMask, h);
@@ -508,6 +529,12 @@ __global__ void gpuInsert(unsigned totalPos,
                 atomicMax(d_table + h, val);   /* the latest so far */
         }
     }
+#else
+    /* Pre-Volta fallback (G23.4): one atomicMax per position - the pre-G23
+     * behaviour. Same stored semantics (latest position per fingerprint). */
+    if (active)
+        atomicMax(d_table + h, a + 1u);   /* store pos+1 */
+#endif
 }
 
 /* ======================================================================== */
