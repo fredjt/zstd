@@ -81,9 +81,19 @@ if (ZSTD_BUILD_GPU)
             ${LIBRARY_DIR}/compress/zstd_cuda_matchfinder.cu
         )
         set_source_files_properties(${LIBRARY_DIR}/compress/zstd_cuda_matchfinder.cu PROPERTIES LANGUAGE CUDA)
+        # Target architectures : default multi-arch list, overridable on the
+        # cmake command line (the make path uses ZSTD_CUDA_ARCHS instead) :
+        #   -DCMAKE_CUDA_ARCHITECTURES=61      pre-Volta (GTX 10 series) ;
+        #                                      needs CUDA 12.x (13 dropped
+        #                                      sm_61) and relies on the
+        #                                      __CUDA_ARCH__ >= 700 gates in
+        #                                      the G23 kernels
+        #   -DCMAKE_CUDA_ARCHITECTURES=native  build for the local GPU only
         # 120 = consumer Blackwell (RTX 50 series) : without it the kernels
         # are absent from the binary and every launch fails on those GPUs.
-        set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90;120")
+        if (NOT CMAKE_CUDA_ARCHITECTURES)
+            set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90;120")
+        endif ()
         
         # Add wrapper to main library sources (not the .cu file)
         list(APPEND ZSTD_GPU_SOURCES ${LIBRARY_DIR}/compress/zstd_cuda_matchfinder_wrapper.c)

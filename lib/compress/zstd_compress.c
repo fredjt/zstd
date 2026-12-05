@@ -3307,14 +3307,12 @@ static size_t ZSTD_buildSeqStore(ZSTD_CCtx* zc, const void* src, size_t srcSize)
     DEBUGLOG(5, "ZSTD_buildSeqStore (srcSize=%zu)", srcSize);
     assert(srcSize <= ZSTD_BLOCKSIZE_MAX);
 
-    /* GPU-accelerated match finding (POC scope : ZSTD_fast strategy only,
-     * i.e. the default level-1 class. The other strategies - dfast, which is
-     * the default at levels 2-3, and greedy/lazy/bt - keep their own table
-     * semantics (8-byte checks, stepped search, backward extension, lazy
-     * lookahead) and stay on the CPU. A --gpu context compresses with the
-     * fast strategy when the selected strategy is fast, and with the
-     * requested strategy on the CPU otherwise. See the design note in
-     * doc/gpu_matchfinding_design.md for the tradeoffs. ) */
+    /* GPU-accelerated match finding : the device kernels implement the
+     * fast (default levels 1-2), dfast (levels 3-4) and greedy (level 5)
+     * strategies, so a --gpu context runs those levels on the GPU. The
+     * lazy/bt strategies (level 6+) keep their own table semantics (lazy
+     * lookahead, backward extension) and stay on the CPU : the frame is
+     * valid either way. See doc/gpu_poc_notes.md for the design notes. */
 #ifdef ZSTD_CUDA
     if (zc->gpuMF && ZSTD_cudaAvailable() &&
         (zc->appliedParams.cParams.strategy == ZSTD_fast ||

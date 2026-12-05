@@ -228,7 +228,8 @@ phase; literals and entropy coding stay on the CPU.
 
 **Prerequisites** : an NVIDIA GPU driver and a CUDA toolkit with `nvcc`
 (12.x or newer, in `PATH` or as `CUDACXX`). Tested with driver 620.70,
-CUDA 13.4 and a GeForce RTX 3070 (sm_86).
+CUDA 13.4 and a GeForce RTX 3070 (sm_86), and with CUDA 12.9 on a GTX
+1050 Ti (sm_61) - pre-Volta GPUs need CUDA 12.x, CUDA 13 dropped sm_61.
 
 **Building with GNU make** (from the repository root):
 
@@ -246,12 +247,24 @@ cmake --build build -j$(nproc)
 The binary is `build/build/cmake/programs/zstd` (CMake) or `programs/zstd`
 (make). Both run out of the build tree without `LD_LIBRARY_PATH`.
 
+**Architecture targets** : the default build covers sm_80/86/89/90/120
+(Ampere through Blackwell). To target other GPUs, override the list :
+
+```sh
+make ZSTD_CUDA=1 ZSTD_CUDA_ARCHS=61 -j$(nproc)
+cmake -S . -B build -DZSTD_BUILD_GPU=ON -DCMAKE_CUDA_ARCHITECTURES=61
+```
+
+(`ZSTD_CUDA_ARCHS=native` / `-DCMAKE_CUDA_ARCHITECTURES=native` builds for
+the machine's own GPU only.)
+
 **Usage** :
 
 ```sh
-zstd --gpu -1 input            # GPU match finding on the fast-strategy level
-zstd --gpu -19 input          # GPU mode, but level 19 is not fast-strategy:
-                              # compresses on the CPU (see limitations)
+zstd --gpu -1 input            # GPU match finding (levels 1-5)
+zstd --gpu -19 input           # GPU mode, but level 19 uses the lazy2/bt
+                               # strategies : compresses on the CPU
+                               # (see limitations)
 ```
 
 The library parameter is `ZSTD_c_gpuMatchFinder` (experimental, 0/1).
@@ -261,10 +274,13 @@ stderr and compresses on the CPU; the output is always a valid zstd frame.
 
 **POC limitations** (see `doc/gpu_poc_notes.md` and `doc/perf_results.md`) :
 match finding only (no GPU entropy coding, decompression, streaming API,
-dictionaries or LZDM); `ZSTD_fast` strategy only (other levels run on the
-CPU); one GPU context per process and no multi-threaded GPU usage; blocks
-are at most 128 KB. Measured speed is below the CPU at level 1 (the GPU
-match-finder is a single-threaded CUDA pipeline); see the results table in
+dictionaries or LZDM); levels 1-5 only - the device kernels implement the
+`fast`, `dfast` and `greedy` strategies, while level 6+ (`lazy`/`bt`) stays
+on the CPU; one GPU context per process and no multi-threaded GPU usage
+(`--gpu` forces single-threaded compression). Speed is data-dependent : the
+GPU wins on incompressible data (where the CPU's per-position hash lookup
+is the cost) and loses on highly repetitive data (where the CPU finds one
+trivially long match per block); see the results table in
 `doc/perf_results.md`.
 
 ## Testing
