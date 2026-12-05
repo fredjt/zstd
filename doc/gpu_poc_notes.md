@@ -109,3 +109,41 @@ See `tests/perf/` for the G7 benchmark harness and results.
 - verified: local full suite green on the RTX 3060 (auto-selected; the
   3070 is occupied by the resident chat model); DEVBOX0 36/36 green on
   the GTX 1050 Ti (sm_61); independent decode cross-check green on both.
+
+## Ratio matrix + run-to-run nondeterminism (2026-12-04, post-bring-up)
+
+Measured csize of `--gpu -T1` vs CPU `-T1` on the GTX 1050 Ti (sm_61,
+CUDA 12.9, official `-DCMAKE_CUDA_ARCHITECTURES=61` build), datasets
+`rnd` = urandom, `rep` = 57-byte period:
+
+| lvl | MB  | rnd        | rep (gpu vs cpu)   |
+| --- | --- | ---------- | ------------------ |
+| 1   | 1   | stored (=) | 169-248 vs 168     |
+| 1   | 16  | stored (=) | 1489-1569 vs 1601  |
+| 1   | 256 | stored (=) | 22628 vs 24521     |
+| 3   | 1   | stored (=) | 168 vs 168         |
+| 3   | 16  | stored (=) | 1537 vs 1608       |
+| 3   | 256 | stored (=) | 22679 vs 24618     |
+
+(rnd is incompressible on both paths -> identical stored frames; rep 16 MB
+and 256 MB are 4-8 % SMALLER on the GPU - the G14 device-window tracking
+finds cross-block matches the CPU's per-block table misses.)
+
+Findings:
+
+- The ~5 % ratio acceptance is met at >= 16 MB on rep and trivially on rnd.
+  The remaining gap is small-input (1 MB) highly-periodic data at level 1.
+- Run-to-run csize nondeterminism on identical input is far larger than the
+  ~0.2 % documented for the Volta+ path: 8 runs of 1 MB rep L1 on the
+  1050 Ti spanned 169-248 B (best run = CPU parity, worst +47 %); the same
+  test on an RTX 3060 (warp-aggregated path, GPU shared with a resident
+  workload) spanned 246-478 B. At 16 MB the spread is mild (~5 %) and the
+  GPU stays below CPU throughout.
+- Conclusion: the nondeterminism is not a pre-Volta-fallback artifact - it
+  is inherent to atomic-timing-dependent candidate-slot order (the scatter
+  path assigns slots with atomics on every arch) interacting with the
+  single-candidate table on highly periodic small inputs; GPU contention
+  widens the timing spread. Frames stay valid in all cases. A deterministic
+  slot assignment (per-warp segment via ballot/prefix-sum, or an exclusive
+  scan over bucket counts) would remove the variance; until then, G7
+  benchmarking on small periodic inputs should quote ranges, not points.
