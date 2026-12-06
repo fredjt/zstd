@@ -246,3 +246,38 @@ worth remembering here:
   L1). The fix is a deterministic row order (stable scatter or sort) - G27.
   All single-sample benchmarks before G27 are one draw from a flapping
   distribution; compare distributions, not single runs.
+
+
+## G27 : deterministic rows - stable LSD radix replaces the counting scatter (2026-12-06)
+
+G26 finding 2 (non-deterministic output) root cause: the counting sort's
+atomicAdd scatter leaves cross-warp slot order scheduling-dependent, so the
+search's q1 = d_sorted[j-1] flapped (16 MB rep 1997-2418 B). G27 restores
+the pre-G21 LSD radix over the hash bits: d_posHash is filled in position
+order and every pass is stable, so each row comes out in position order and
+q1 is exactly the closest previous same-hash position. The scatter's local
+rank uses __match_any_sync within the warp plus a per-warp count array
+across warps (the G23.2 technique) instead of the old O(blockDim^2) shared
+loop; a deterministic quadratic fallback keeps pre-Volta (sm_61) working.
+recordSlot inverts the sorted array through the block metadata (the key's
+high half is absPos now, not the old low-bit t). The counting-sort row
+construction (d_hist row scan, gpuScatter) is removed; the ping-pong is
+seeded so an even pass count (hashLog <= 16) lands in d_keyA and d_posHash
+is never a scatter target.
+
+Verified (RTX 3060, driver-side llama-server resident, as in all recent
+runs): determinism 8/8 bench + 5/5 CLI (16 MB rep) + 3/3 (rnd) bit-identical,
+256 MB rep+rnd DET_OK and RT_OK byte-exact, G5 36/36. Ratio (L1, -3):
+1 MB rep 423 -> 157 B (cpu 164), 16 MB rep 2247 -> 1477 (cpu 1604),
+256 MB rep 30900 -> 22597 (cpu 24644) - the GPU now beats the CPU on
+periodic data at every size; the G21 ratio regression is gone. Throughput:
+the radix's extra passes cost ~30-45% vs the pre-G25 baseline (16 MB rep
+873 -> 470 MB/s, 256 MB rnd 970 -> 704); reducing that is the G28 candidate
+(profile first: ZSTD_GPU_PROFILE=1, then fuse hist into the previous
+scatter / cut passes).
+
+BUG FOUND AND FIXED DURING G27: the first warp-aggregated scatter put
+__ballot_sync(0xFFFFFFFF) inside if (active) - the partially filled last
+block (totalPos % 256 != 0) deadlocked the warp (bench hung > 120 s). The
+ballot must stay outside the branch; only __match_any_sync takes the
+subset mask. G23.1's fillHist had it right; the rewrite did not.

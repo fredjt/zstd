@@ -878,3 +878,18 @@ G25 and G26 throughput/csize distributions overlap (rep 616-897 vs
 the 011645 reference and the G25 +3.1% claim) is one draw from a flapping
 distribution. The G25 synthetic probe still stands (the platform can
 overlap copies and kernels); re-run the G25-vs-G26 comparison after G27.
+
+
+**G27 status (2026-12-06, RTX 3060).** Finding 2 fixed: the counting
+scatter is replaced by the stable LSD radix over the hash bits (warp-
+aggregated local rank, pre-Volta quadratic fallback), so rows come out in
+position order and q1 = d_sorted[j-1] is deterministic. Verified: output
+bit-identical across runs (8/8 bench, 5/5 CLI 16 MB rep, 3/3 rnd, 256 MB
+rep+rnd DET_OK + RT_OK byte-exact), G5 36/36. Ratio recovered and better
+than the CPU at every size (1 MB rep 423 -> 157 B vs cpu 164; 16 MB rep
+2247 -> 1477 vs 1604; 256 MB rep 30900 -> 22597 vs 24644). Cost: ~30-45%
+throughput (16 MB rep 873 -> 470 MB/s vs the pre-G25 baseline; the radix's
+extra passes). G28 candidate: profile (ZSTD_GPU_PROFILE=1) and cut radix
+cost (fuse hist into the previous scatter; fewer passes). The G25-vs-G26
+overlap comparison can now be re-run cleanly (the flapping distribution is
+gone): see doc/gpu_poc_notes.md G27.
