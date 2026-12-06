@@ -107,6 +107,8 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned minMatch;
     unsigned mls;          /**< fingerprint length (== minMatch, clamped 4..8) */
     unsigned B;            /**< blocks per batch */
+    unsigned nPasses;      /**< G27 radix : ceil(hashLog/8) LSD passes over the hash bits */
+    unsigned nBlocksMax;   /**< G27 radix : max CUDA blocks per batch (scan-scratch sizing) */
 
     /* Window / frame state (host-authoritative) */
     unsigned winBase;      /**< absolute position of d_window[0] */
@@ -149,29 +151,30 @@ struct ZSTD_GpuMatchFinder_s {
      * is gone. Per-buffer capacity is unchanged by the G26 deepening (the
      * shift logic bounds usage at windowSize + 2*B*BLOCKSIZE at any depth). */
     unsigned*      d_table;           /**< persistent fingerprint -> latest pos+1 */
-    unsigned long long* d_keyA;       /**< sort-free: (absPos,hash) words grouped by hash row */
-    unsigned long long* d_keyB;       /**< (retained; unused by the sort-free path) */
-    unsigned*      d_slot;            /**< in-batch position -> index in the d_keyA row array */
-    unsigned*      d_rowStart;        /**< per-hash row start in d_keyA (whole batch) */
-    unsigned*      d_rowEnd;          /**< per-hash row end (whole batch) */
-    /* Sort-free device search (G6): per-position scratch + per-hash row state.
-     * d_posHash packs (absolute position, fingerprint) into one 64-bit word
-     * ((absPos << 32) | hash) and is filled in one pass (gpuFillHist); the
-     * scatter copies it into the row array (d_keyA), so the search reads the
-     * predecessor's (absPos, hash) from a single 8-byte load and neither the
-     * search nor the insert re-hashes the window or re-runs the block-locate
-     * loop (the frame-block index is derived from the absolute position). d_hist
-     * is the per-hash count; d_rowStart is its exclusive prefix (the row
-     * starts); d_rowCounter is the scatter write pointer (zeroed per batch).
-     * The d_blockTotal/d_blockPrefix and d_subTotal/d_subPrefix pairs are the
-     * two-level exclusive scan of d_hist. */
+    unsigned long long* d_keyA;       /**< sorted row array (d_sorted): (absPos,hash) words grouped
+                                         by hash row, each row in position order (G27 stable radix).
+                                         After an even radix pass count (hashLog <= 16) this is the
+                                         sorted array; d_keyB is the ping-pong partner. */
+    unsigned long long* d_keyB;       /**< radix ping-pong partner (G27) */
+    unsigned*      d_slot;            /**< in-batch position -> index in the sorted row array */
+    /* Device search (G6; G27 : deterministic rows). d_posHash packs
+     * (absolute position, fingerprint) into one 64-bit word ((absPos << 32)
+     * | hash), filled in position order by gpuFillHist. The stable LSD radix
+     * (hash bits only) copies it into the row array, leaving each row in
+     * position order; the search reads the predecessor's (absPos, hash) from
+     * a single 8-byte load and neither the search nor the insert re-hashes
+     * the window or re-runs the block-locate loop (the frame-block index is
+     * derived from the absolute position). d_blockHist/d_blockStartLocal are
+     * the radix's per-CUDA-block digit scratch [nBlocksMax][256];
+     * d_groupTotal/d_groupPrefix the per-group scans; d_digitTotal/d_digitStart
+     * the digit scans. */
     unsigned long long* d_posHash;    /**< per-position (absPos<<32)|hash [totalPos] */
-    unsigned*      d_hist;            /**< per-hash position count [1<<hashLog] */
-    unsigned*      d_rowCounter;      /**< scatter write pointers [1<<hashLog] */
-    unsigned*      d_blockTotal;      /**< row-scan per-block totals [nScanBlocks] */
-    unsigned*      d_blockPrefix;     /**< row-scan per-block exclusive prefix [nScanBlocks] */
-    unsigned*      d_subTotal;        /**< row-scan sub-block totals [nSubBlocks] */
-    unsigned*      d_subPrefix;       /**< row-scan sub-block exclusive prefix [nSubBlocks] */
+    unsigned*      d_blockHist;       /**< radix per-CUDA-block digit counts [nBlocksMax][256] */
+    unsigned*      d_blockStartLocal; /**< radix within-group exclusive prefix [nBlocksMax][256] */
+    unsigned*      d_groupTotal;      /**< radix per-group digit totals [nGroups][256] */
+    unsigned*      d_groupPrefix;     /**< radix per-group digit exclusive prefix [nGroups][256] */
+    unsigned*      d_digitTotal;      /**< radix digit totals [256] */
+    unsigned*      d_digitStart;      /**< radix digit exclusive prefix [256] */
     unsigned*      d_cand;            /**< per-position candidates [B][128K] x (off,len) */
     unsigned*      d_seq[ZSTD_GPU_DEPTH];          /**< final sequences [B][MAX_SEQS] x 12 B (one slot per pipeline depth: the greedy of a later batch must not overwrite a batch whose D2H is still in flight) */
     unsigned*      d_nbSeq[ZSTD_GPU_DEPTH];        /**< per-block sequence count [B] (per slot, same reason) */
@@ -194,10 +197,9 @@ struct ZSTD_GpuMatchFinder_s {
     cudaEvent_t evD2H[ZSTD_GPU_DEPTH];
     cudaEvent_t evNbSeq[ZSTD_GPU_DEPTH]; /**< nbSeq D2H done (per slot) */
 
-    /* G17 per-phase profiling (ZSTD_GPU_PROFILE=1). Eight phases (G6
-     * sort-free search replaced fillKeys/radix/recordSlot with
-     * fillHist/rowScan/scatter) :
-     * 0 H2D, 1 fillHist, 2 rowScan, 3 scatter, 4 search, 5 insert,
+    /* G17 per-phase profiling (ZSTD_GPU_PROFILE=1). Eight phases (G27
+     * restored the radix for deterministic rows : fillHist/radix/recordSlot) :
+     * 0 H2D, 1 fillHist, 2 radix, 3 recordSlot, 4 search, 5 insert,
      * 6 greedy, 7 D2H. Times accumulate in ms. The events are per slot
      * (G20.0 double-buffered, G26 per depth slot) : with the chunk pipeline
      * the next batch is submitted before the previous batch's events are
@@ -212,15 +214,13 @@ struct ZSTD_GpuMatchFinder_s {
     void* d_keyA;
     void* d_keyB;
     void* d_slot;
-    void* d_rowStart;
-    void* d_rowEnd;
     void* d_posHash;
-    void* d_hist;
-    void* d_rowCounter;
-    void* d_blockTotal;
-    void* d_blockPrefix;
-    void* d_subTotal;
-    void* d_subPrefix;
+    void* d_blockHist;
+    void* d_blockStartLocal;
+    void* d_groupTotal;
+    void* d_groupPrefix;
+    void* d_digitTotal;
+    void* d_digitStart;
     void* d_cand;
     void* d_nbCand;
     void* h_staging[ZSTD_GPU_DEPTH];
