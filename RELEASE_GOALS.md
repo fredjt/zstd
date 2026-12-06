@@ -830,3 +830,51 @@ side floor from G24 stands: scatter+search are 54% of device time (75%
 for rnd) and remain the big lever. Housekeeping: the dmesg Xid 31 (MMU
 fault, `zstd` pids) entries on this host are from Dec 4 - the pre-fix
 stress era; no new faults today (G5 + bench + profiled runs all clean).
+
+**G26 status (2026-12-05, RTX 3060).** 3-deep pipeline implemented
+(candidate 2 above): `ZSTD_GPU_DEPTH` 2 -> 3; all per-batch state tripled
+(d_window/h_staging/d_seq/h_nbSeq/d_blockMeta + per-slot events); the
+ring-window slide source is `(buf+DEPTH-1)%DEPTH` (the batch that appended
+last); the look-ahead gate is `inFlight < DEPTH` and staging looks ahead
+`g + DEPTH*B`. G5 36/36; 256 MB rep/rnd roundtrips byte-exact; no new Xid
+faults with a consistent build. Two significant findings came out of
+validating it:
+
+1. **Build process - partial rebuilds after a header change cause an ABI
+   mismatch.** `libzstd.a` (the C wrapper, which reads `gpuMF->chunkMode`
+   directly) and the `.cu.o` (zstd_gpu_shared) ended up compiled against
+   different versions of `zstd_cuda_matchfinder.h` (arrays went [2] -> [3],
+   shifting field offsets). The wrapper read `chunkMode` from the wrong
+   offset: sometimes 0 -> the sync single-block path ran with stale pipeline
+   state -> `addBlock` on a full batch -> "allocation failed" -> mid-frame
+   fallback **freed the MF while device work was in flight** -> Xid 31 MMU
+   faults (dmesg, `gpu_cpu_bench` pids) and poisoned-context errors. It
+   masqueraded as a flaky race (one build failed 8/8 runs, the next passed
+   10/10). **Lesson: after touching the matchfinder header, always rebuild
+   both `make zstd` and `make zstd_gpu_shared` and relink the bench.** (The
+   18:49 Xid 13/31 entries from llama-server pids are unrelated.)
+
+2. **Pre-existing correctness bug, now root-caused: compressed output is
+   non-deterministic.** 16 MB rep measured 1997-2418 B across runs on G25
+   (consistent G26 build: 2006-2339); 1 MB rep 273-574; the CPU path is
+   stable (1604/164). This supersedes the G25 block's "pre-existing
+   small-input nondeterminism" note - it is not small-input-only, the 16 MB
+   spread is ~20%. Root cause: the search's in-batch predecessor q1 =
+   `d_sorted[j-1]` assumes rows are in position order; G23.2 made within-warp
+   row order exact, but cross-warp slot order (atomicAdd completion) is
+   still scheduling-dependent, so j-1 can be a *farther* same-hash position
+   that still passes the `prevAbs < a` check - a different candidate per run.
+   Verified: a build with q1 disabled is bit-identical across runs (16 MB rep
+   7992880 six runs running; 1 MB rep 639433 four). But q1 cannot simply be
+   dropped: without it, rep data falls back to the table candidate q2, whose
+   age (~one batch = 2 MB) exceeds windowSize at L1, so the age check rejects
+   it and the ratio collapses (7.99 MB vs ~2.2 KB). **q1 is load-bearing for
+   ratio; the fix must make row order deterministic - a stable scatter
+   (per-row rank) or re-introducing a sort - filed as G27.**
+
+**The G26 overlap effect is not cleanly measurable while finding 2 stands**:
+G25 and G26 throughput/csize distributions overlap (rep 616-897 vs
+616-746 MB/s), and every single-sample baseline in these notes (including
+the 011645 reference and the G25 +3.1% claim) is one draw from a flapping
+distribution. The G25 synthetic probe still stands (the platform can
+overlap copies and kernels); re-run the G25-vs-G26 comparison after G27.

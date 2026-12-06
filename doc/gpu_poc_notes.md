@@ -224,3 +224,25 @@ rep/rnd roundtrips byte-exact.
 (the device floor now), recovering H2D/compute overlap lost to the
 correctness wait (a ring window would remove the slide entirely), and a
 larger adaptive B (G11.2).
+
+## G26 : 3-deep pipeline + two findings (2026-12-05)
+
+Implemented the G25 candidate-2 option: `ZSTD_GPU_DEPTH` 2 -> 3 (all
+per-batch state tripled, ring slide source `(buf+DEPTH-1)%DEPTH`, gate
+`inFlight < DEPTH`, look-ahead `g + DEPTH*B`). G5 36/36, 256 MB roundtrips
+byte-exact. Full write-up in RELEASE_GOALS.md (G26 status); the two findings
+worth remembering here:
+
+- **Partial rebuilds after a header change = ABI mismatch.** A stale
+  `libzstd.a` wrapper read `chunkMode` from a shifted struct offset, ran the
+  sync path over stale pipeline state, and the mid-frame fallback freed the
+  MF with device work in flight -> Xid 31 MMU faults. After any matchfinder
+  header change: `make zstd` AND `make zstd_gpu_shared` AND relink the bench.
+- **Output non-determinism root-caused (pre-existing since G6).** The q1
+  in-batch predecessor (`d_sorted[j-1]`) assumes position-ordered rows;
+  cross-warp scatter order is scheduling-dependent, so runs pick different
+  candidates (16 MB rep flaps 1997-2418 B). Disabling q1 is bit-deterministic
+  but collapses the ratio (q2 table candidates are older than windowSize at
+  L1). The fix is a deterministic row order (stable scatter or sort) - G27.
+  All single-sample benchmarks before G27 are one draw from a flapping
+  distribution; compare distributions, not single runs.
