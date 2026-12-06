@@ -30,8 +30,9 @@
  *                    (atomicMax table update for the next batch). The row
  *                    construction is a single counting sort - no radix (G6).
  *      copy stream : wait -> D2H of the per-position candidates
- *    Pinned staging is double-buffered so the H2D of batch k+1 overlaps the
- *    compute of batch k (G10). One sync per batch, not per block (G11).
+ *    Pinned staging has one slot per pipeline depth (ZSTD_GPU_DEPTH, G26) so
+ *    the H2D of batch k+1 overlaps the compute of batch k (G10 intent, first
+ *    actually realized by G26). One sync per batch, not per block (G11).
  *
  *  - The search uses the CPU's exact fingerprint hash (minMatch-dependent),
  *    an 8-byte prefilter and a window-age check before the per-position count
@@ -751,7 +752,7 @@ size_t ZSTD_estimateGpuMatchFinderMemory(
         unsigned const hashLog = cParams->hashLog;
         unsigned const B = 16;   /* default batch size (informational) */
         size_t bytes = 0;
-        bytes += (size_t)2 * (ZSTD_GPU_WINDOW_MAX + (size_t)2 * B * ZSTD_GPU_BLOCKSIZE); /* ring window x2 (G25) */
+        bytes += (size_t)ZSTD_GPU_DEPTH * (ZSTD_GPU_WINDOW_MAX + (size_t)2 * B * ZSTD_GPU_BLOCKSIZE); /* ring window, one buffer per pipeline slot (G26) */
         bytes += (size_t)(1u << hashLog) * 4;                              /* table */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8;                       /* keyA (row array) */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 4;                       /* slot */
@@ -760,7 +761,7 @@ size_t ZSTD_estimateGpuMatchFinderMemory(
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8;                       /* cand */
         bytes += (size_t)B * ZSTD_GPU_MAX_SEQS * 12;                       /* seq */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8 * 2;                   /* pinned cand (x2) */
-        bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 2;                       /* pinned staging (x2) */
+        bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * ZSTD_GPU_DEPTH;           /* pinned staging (x depth) */
         return bytes;
     }
 }
@@ -809,16 +810,16 @@ size_t ZSTD_createGpuMatchFinder(
         if (mf->B > ZSTD_GPU_MAX_BATCH) mf->B = ZSTD_GPU_MAX_BATCH;
 
         /* ---- Device buffers ---- */
-        /* Ring window (G25): one buffer per batch parity. Each must hold the
-         * window (windowSize) plus the bytes of the batches the GPU may still
-         * be computing: the chunk pipeline keeps at most 2 batches in flight
-         * (the double-buffered staging limit), so the headroom is 2 full
-         * batches (G19). Memory is unchanged vs the old d_window +
-         * d_windowTmp pair; the slide no longer needs the temp buffer. */
+        /* Ring window (G25 ring, G26 deepened): one buffer per pipeline slot.
+         * Each must hold the window (windowSize) plus the headroom the shift
+         * logic bounds usage at (windowSize + 2*B*BLOCKSIZE - unchanged by the
+         * depth: the shift bounds winUsed at the cap at any depth). With
+         * ZSTD_GPU_DEPTH=3 the host can submit batch k+1 while the GPU
+         * computes batch k and batch k+2's staging is already under way. */
         {
             size_t const wbuf = (size_t)mf->windowSize + (size_t)2 * mf->B * ZSTD_GPU_BLOCKSIZE;
-            if (cudaMalloc(&mf->d_window[0], wbuf) != cudaSuccess) goto fail;
-            if (cudaMalloc(&mf->d_window[1], wbuf) != cudaSuccess) goto fail;
+            for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++)
+                if (cudaMalloc(&mf->d_window[b], wbuf) != cudaSuccess) goto fail;
         }
         if (cudaMalloc(&mf->d_table, (size_t)(1u << mf->hashLog) * 4) != cudaSuccess) goto fail;
         if (cudaMemset(mf->d_table, 0, (size_t)(1u << mf->hashLog) * 4) != cudaSuccess) goto fail;
@@ -845,25 +846,22 @@ size_t ZSTD_createGpuMatchFinder(
         }
         if (cudaMalloc(&mf->d_cand, (size_t)mf->B * ZSTD_GPU_BLOCKSIZE * 8) != cudaSuccess) goto fail;
         if (cudaMalloc(&mf->d_nbCand, (size_t)mf->B * 4) != cudaSuccess) goto fail;
-        for (int b = 0; b < 2; b++) {
+        for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
             if (cudaMalloc(&mf->d_seq[b], (size_t)mf->B * ZSTD_GPU_MAX_SEQS * 12) != cudaSuccess) goto fail;
             if (cudaMalloc(&mf->d_nbSeq[b], (size_t)mf->B * 4) != cudaSuccess) goto fail;
         }
-        for (int b = 0; b < 2; b++) {
+        for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
             if (cudaMalloc(&mf->d_blockMeta[b], (size_t)mf->B * 8) != cudaSuccess) goto fail;
         }
 
-        /* ---- Host pinned buffers (double-buffered) ---- */
+        /* ---- Host pinned buffers (one slot per pipeline depth, G26) ---- */
         {
             size_t const sbytes = (size_t)mf->B * ZSTD_GPU_BLOCKSIZE;
-            if (cudaMallocHost(&mf->h_staging[0], sbytes) != cudaSuccess) goto fail;
-            if (cudaMallocHost(&mf->h_staging[1], sbytes) != cudaSuccess) goto fail;
-            if (cudaMallocHost(&mf->h_nbSeq[0], (size_t)mf->B * 4) != cudaSuccess) goto fail;
-            if (cudaMallocHost(&mf->h_nbSeq[1], (size_t)mf->B * 4) != cudaSuccess) goto fail;
-            {
-                size_t const qbytes = (size_t)mf->B * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence);
-                if (cudaMallocHost(&mf->h_seq[0], qbytes) != cudaSuccess) goto fail;
-                if (cudaMallocHost(&mf->h_seq[1], qbytes) != cudaSuccess) goto fail;
+            size_t const qbytes = (size_t)mf->B * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence);
+            for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
+                if (cudaMallocHost(&mf->h_staging[b], sbytes) != cudaSuccess) goto fail;
+                if (cudaMallocHost(&mf->h_nbSeq[b], (size_t)mf->B * 4) != cudaSuccess) goto fail;
+                if (cudaMallocHost(&mf->h_seq[b], qbytes) != cudaSuccess) goto fail;
             }
         }
 
@@ -883,7 +881,7 @@ size_t ZSTD_createGpuMatchFinder(
         if (cudaStreamCreateWithFlags(&mf->stream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
         if (cudaStreamCreateWithFlags(&mf->copyStream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
         if (cudaStreamCreateWithFlags(&mf->d2hStream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
-        for (int b = 0; b < 2; b++) {
+        for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
             if (cudaEventCreateWithFlags(&mf->evH2d[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
             if (cudaEventCreateWithFlags(&mf->evCompute[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
             if (cudaEventCreateWithFlags(&mf->evD2H[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
@@ -893,8 +891,8 @@ size_t ZSTD_createGpuMatchFinder(
             const char* const pe = getenv("ZSTD_GPU_PROFILE");
             if (pe && pe[0] && pe[0] != '0') {
                 mf->profile = 1;
-                /* G20.0 : double-buffered by batch parity (2 x 16 events). */
-                for (int b = 0; b < 2; b++) for (int p = 0; p < 8; p++) {
+                /* G20.0 per-parity, G26 per depth slot (ZSTD_GPU_DEPTH x 16 events). */
+                for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) for (int p = 0; p < 8; p++) {
                     if (cudaEventCreate(&mf->profEv[b][2*p]) != cudaSuccess) goto fail;
                     if (cudaEventCreate(&mf->profEv[b][2*p+1]) != cudaSuccess) goto fail;
                 }
@@ -950,7 +948,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->stream) cudaStreamSynchronize(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamSynchronize(gpuMF->copyStream);
     if (gpuMF->d2hStream) cudaStreamSynchronize(gpuMF->d2hStream);
-    for (int b = 0; b < 2; b++) {
+    for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->d_window[b]) cudaFree(gpuMF->d_window[b]);
     }
     if (gpuMF->d_table) cudaFree(gpuMF->d_table);
@@ -967,30 +965,29 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->d_subPrefix) cudaFree(gpuMF->d_subPrefix);
     if (gpuMF->d_cand) cudaFree(gpuMF->d_cand);
     if (gpuMF->d_nbCand) cudaFree(gpuMF->d_nbCand);
-    for (int b = 0; b < 2; b++) {
+    for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->d_seq[b]) cudaFree(gpuMF->d_seq[b]);
         if (gpuMF->d_nbSeq[b]) cudaFree(gpuMF->d_nbSeq[b]);
     }
-    for (int b = 0; b < 2; b++) {
+    for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->d_blockMeta[b]) cudaFree(gpuMF->d_blockMeta[b]);
     }
 
-    if (gpuMF->h_staging[0]) cudaFreeHost(gpuMF->h_staging[0]);
-    if (gpuMF->h_staging[1]) cudaFreeHost(gpuMF->h_staging[1]);
-    if (gpuMF->h_nbSeq[0]) cudaFreeHost(gpuMF->h_nbSeq[0]);
-    if (gpuMF->h_nbSeq[1]) cudaFreeHost(gpuMF->h_nbSeq[1]);
-    if (gpuMF->h_seq[0]) cudaFreeHost(gpuMF->h_seq[0]);
-    if (gpuMF->h_seq[1]) cudaFreeHost(gpuMF->h_seq[1]);
+    for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
+        if (gpuMF->h_staging[b]) cudaFreeHost(gpuMF->h_staging[b]);
+        if (gpuMF->h_nbSeq[b]) cudaFreeHost(gpuMF->h_nbSeq[b]);
+        if (gpuMF->h_seq[b]) cudaFreeHost(gpuMF->h_seq[b]);
+    }
     if (gpuMF->stream) cudaStreamDestroy(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamDestroy(gpuMF->copyStream);
     if (gpuMF->d2hStream) cudaStreamDestroy(gpuMF->d2hStream);
-    for (int b = 0; b < 2; b++) {
+    for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->evH2d[b]) cudaEventDestroy(gpuMF->evH2d[b]);
         if (gpuMF->evCompute[b]) cudaEventDestroy(gpuMF->evCompute[b]);
         if (gpuMF->evD2H[b]) cudaEventDestroy(gpuMF->evD2H[b]);
         if (gpuMF->evNbSeq[b]) cudaEventDestroy(gpuMF->evNbSeq[b]);
     }
-    if (gpuMF->profile) for (int b = 0; b < 2; b++) for (int p = 0; p < 8; p++) {
+    if (gpuMF->profile) for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) for (int p = 0; p < 8; p++) {
         if (gpuMF->profEv[b][2*p]) cudaEventDestroy(gpuMF->profEv[b][2*p]);
         if (gpuMF->profEv[b][2*p+1]) cudaEventDestroy(gpuMF->profEv[b][2*p+1]);
     }
@@ -1018,10 +1015,10 @@ size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->batchBuf = 0;
     gpuMF->batchStagingOffset[0] = 0;
     gpuMF->batchIdx = 0;
-    gpuMF->batchInfo[0].seqsCopied = 0;
-    gpuMF->batchInfo[1].seqsCopied = 0;
-    gpuMF->batchInfo[0].synced = 0;
-    gpuMF->batchInfo[1].synced = 0;
+    for (unsigned i = 0; i < ZSTD_GPU_DEPTH; i++) {
+        gpuMF->batchInfo[i].seqsCopied = 0;
+        gpuMF->batchInfo[i].synced = 0;
+    }
     return 0;
 }
 
@@ -1053,9 +1050,11 @@ size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->nextWait = 0;
     gpuMF->curBatchStart = 0;
     gpuMF->histIdx = 0;
-    gpuMF->histBatchIdx[0] = gpuMF->histBatchIdx[1] = 0;
-    gpuMF->histStart[0] = gpuMF->histStart[1] = 0;
-    gpuMF->histCount[0] = gpuMF->histCount[1] = 0;
+    for (unsigned i = 0; i < ZSTD_GPU_DEPTH; i++) {
+        gpuMF->histBatchIdx[i] = 0;
+        gpuMF->histStart[i] = 0;
+        gpuMF->histCount[i] = 0;
+    }
     gpuMF->inFlight = 0;
     gpuMF->chunkMode = 0;
     return 0;
@@ -1087,12 +1086,13 @@ int ZSTD_gpuBatch_addBlock(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
  *   copy stream  : wait -> D2H of the per-position candidates
  * The batch state is reset so the next batch can be staged. */
 /* G17 per-phase profiling helpers (no-ops unless ZSTD_GPU_PROFILE).
- * G20.0 : the events are double-buffered by batch parity (profEv[buf]) : with
- * the chunk pipeline the next batch is submitted (and records new events)
- * before the previous batch's last block is waited on, so a single event set
- * would be overwritten before gpuProfAccum reads it. At most 2 batches are in
- * flight, so parity is safe : batch k's events are read at the wait of batch
- * k's last block, and batch k+2 is only submitted afterwards. */
+ * G20.0 per parity, G26 per slot (profEv[buf]) : with the chunk pipeline the
+ * next batch is submitted (and records new events) before the previous
+ * batch's last block is waited on, so a single event set would be overwritten
+ * before gpuProfAccum reads it. At most ZSTD_GPU_DEPTH batches are in
+ * flight, so one set per slot is safe : batch k's events are read at the wait
+ * of batch k's last block, and batch k+DEPTH is only submitted after the
+ * host has passed that block. */
 static void gpuProfRec(ZSTD_GpuMatchFinder* mf, int buf, int idx, cudaStream_t st)
 {
     if (mf->profile) (void)cudaEventRecord(mf->profEv[buf][idx], st);
@@ -1121,11 +1121,11 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
 
         /* Build the per-block metadata (absolute start, size) on the host and
          * copy it to the device. */
-        /* Double-buffered per batch parity : the H2D is asynchronous, so the
-         * host must not overwrite a buffer whose copy is still in flight (the
-         * chunk pipeline submits the next batch before this one is consumed).
-         * With at most 2 batches in flight, parity is safe. */
-        static unsigned blockMetaHost[2][ZSTD_GPU_MAX_BATCH * 2];
+        /* One host buffer per pipeline slot (G26) : the H2D is asynchronous,
+         * so the host must not overwrite a buffer whose copy is still in
+         * flight (the chunk pipeline submits ahead). With at most
+         * ZSTD_GPU_DEPTH batches in flight, one buffer per slot is safe. */
+        static unsigned blockMetaHost[ZSTD_GPU_DEPTH][ZSTD_GPU_MAX_BATCH * 2];
         {
             unsigned abs = gpuMF->framePos;
             for (unsigned i = 0; i < count; i++) {
@@ -1135,23 +1135,25 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
             }
         }
         /* Order this batch's device writes (block meta, window slide, H2D)
-         * after the compute of the batch that last used THIS parity slot
-         * (batch k-1 for batch k+1). The compute kernels read
-         * d_blockMeta[buf] and d_window[buf], and nothing ordered the
-         * compute stream against copyStream: with real multi-block batches
-         * the slide/H2D of batch k could rewrite bytes batch k-1's kernels
-         * are still reading (the host used to wait per block, which hid
-         * this; the chunk pipeline submits ahead). G25's ring window narrows
-         * the required wait: batch k+1's copy-stream writes touch only the
-         * parity-slot buffers, which batch k's kernels never touch (they
-         * read the other parity), so waiting on batch k-1 - not batch k -
-         * is sufficient, and batch k+1's slide/H2D can now run WHILE batch
-         * k computes : the H2D/compute overlap G10/G19 wanted, which the
-         * single-window correctness wait had serialized away. The wait binds
-         * to the latest record of evCompute[buf] at call time - batch k-1's,
-         * recorded at its dispatch. Batches 0/1 have no predecessor on their
-         * slot: no wait. */
-        if (gpuMF->batchIdx >= 2) {
+         * after the compute of the batch that last used THIS slot (G26 depth
+         * 3: the predecessor of batch k on slot k%3 is batch k-3). The
+         * compute kernels read d_blockMeta[buf] and d_window[buf], and
+         * nothing ordered the compute stream against copyStream: the
+         * slide/H2D of a later batch could rewrite bytes an earlier batch's
+         * kernels are still reading (the host used to wait per block, which
+         * hid this; the chunk pipeline submits ahead). G25's ring window
+         * narrows the required wait to the slot predecessor (not the batch
+         * being computed now), so a batch's slide/H2D can run WHILE newer
+         * batches compute : the H2D/compute overlap G10/G19 wanted, which
+         * the single-window correctness wait had serialized away. G26's
+         * depth-3 ring is what lets that overlap actually happen - with
+         * depth 2 the staging look-ahead only filled batch k+1 when the
+         * host reached block k.0, after it had already blocked on batch k's
+         * result (nsys: every H2D classified late_issue, 0% overlap). The
+         * wait binds to the latest record of evCompute[buf] at call time -
+         * the slot predecessor's, recorded at its dispatch. The first
+         * ZSTD_GPU_DEPTH batches have no predecessor on their slot: no wait. */
+        if (gpuMF->batchIdx >= ZSTD_GPU_DEPTH) {
             if (cudaStreamWaitEvent(gpuMF->copyStream, gpuMF->evCompute[buf], 0) != cudaSuccess)
                 return ERROR(GPU_cudaMemcpyFailed);
         }
@@ -1159,26 +1161,27 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                             cudaMemcpyHostToDevice, gpuMF->copyStream) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
 
-        /* Window management (G25 ring): the current contents live in
-         * d_window[buf^1] (where the previous batch appended them); this
-         * batch appends to d_window[buf]. Copy the retained tail across
-         * first. If appending this batch would overflow the buffer
-         * (windowSize + the in-flight batch bytes, 2 batches with the chunk
-         * pipeline), the copy starts `shift` bytes in - the slide discards
-         * only history older than the window (the in-flight bytes are always
-         * the newest ones). Src and dst are DISTINCT allocations, so unlike
-         * the old single-buffer slide (which bounced through d_windowTmp
-         * because cudaMemcpyAsync is undefined for overlapping src/dst in
-         * one allocation) this copy is well defined and the retained tail
-         * moves in ONE D2D instead of two. The source buffer is only read
-         * here : batch k's kernels may still be reading it concurrently,
-         * which is harmless. */
+        /* Window management (G25 ring, G26 slots): the current contents live
+         * in the PREVIOUS slot's buffer (where the previous batch appended
+         * them); this batch appends to d_window[buf]. Copy the retained tail
+         * across first. If appending this batch would overflow the buffer
+         * (windowSize + 2*B*BLOCKSIZE of headroom - the cap is unchanged by
+         * the depth; the shift bounds winUsed at it), the copy starts `shift`
+         * bytes in - the slide discards only history older than the window
+         * (the in-flight bytes are always the newest ones). Src and dst are
+         * DISTINCT allocations, so unlike the old single-buffer slide (which
+         * bounced through d_windowTmp because cudaMemcpyAsync is undefined
+         * for overlapping src/dst in one allocation) this copy is well
+         * defined and the retained tail moves in ONE D2D instead of two. The
+         * source buffer is only read here : a live batch's kernels may still
+         * be reading it concurrently, which is harmless. */
         {
             size_t const needed = gpuMF->winUsed + totalBytes;
             size_t const cap = (size_t)gpuMF->windowSize + (size_t)2 * gpuMF->B * ZSTD_GPU_BLOCKSIZE;
             size_t const shift = (needed > cap) ? (needed - cap) : 0;
             if (gpuMF->winUsed > shift) {
-                if (cudaMemcpyAsync(gpuMF->d_window[buf], gpuMF->d_window[buf ^ 1] + shift,
+                if (cudaMemcpyAsync(gpuMF->d_window[buf],
+                                    gpuMF->d_window[(buf + ZSTD_GPU_DEPTH - 1) % ZSTD_GPU_DEPTH] + shift,
                                     gpuMF->winUsed - shift, cudaMemcpyDeviceToDevice,
                                     gpuMF->copyStream) != cudaSuccess)
                     return ERROR(GPU_cudaMemcpyFailed);
@@ -1349,7 +1352,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
         gpuMF->framePos += (unsigned)totalBytes;
         gpuMF->batchCount = 0;
         gpuMF->batchStagingOffset[0] = 0;
-        gpuMF->batchBuf ^= 1;
+        gpuMF->batchBuf = (gpuMF->batchBuf + 1) % ZSTD_GPU_DEPTH;
         gpuMF->batchIdx++;
         return 0;
     }
@@ -1368,7 +1371,7 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
     (void)src; (void)srcSize;   /* the device greedy uses the window, not src */
     if (!gpuMF || !dst) return ERROR(GPU_invalidParameter);
     {
-        unsigned const slot = batchIdx % 2;
+        unsigned const slot = batchIdx % ZSTD_GPU_DEPTH;
         ZSTD_GpuBatchInfo* info = &gpuMF->batchInfo[slot];
         if (blockInBatch >= info->count) return ERROR(GPU_invalidParameter);
 
@@ -1376,9 +1379,9 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
          * for the sequence D2H. Both happen once per batch, on the first block
          * that reads it: the events are recorded per submit, and the slot
          * cannot be re-recorded until the whole batch is consumed (the
-         * inFlight < 2 staging limit), so later blocks of the same batch skip
-         * the EventSynchronize calls instead of spinning on events that are
-         * already complete. */
+         * inFlight < ZSTD_GPU_DEPTH staging limit), so later blocks of the
+         * same batch skip the EventSynchronize calls instead of spinning on
+         * events that are already complete. */
         if (!info->synced) {
             if (cudaEventSynchronize(gpuMF->evNbSeq[slot]) != cudaSuccess)
                 return ERROR(GPU_cudaMemcpyFailed);
@@ -1407,9 +1410,10 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
 
         /* G17: accumulate the per-phase times now that all of this batch's
          * GPU work is complete (the events were recorded during submit). Done
-         * once per batch, on its last block. The events are double-buffered by
-         * batch parity (G20.0), so the next batch's submit cannot overwrite
-         * them before this read. */
+         * once per batch, on its last block. The events live in this batch's
+         * slot (G20.0/G26), and the submit that re-records them (batch
+         * k+DEPTH) happens only after the host has passed this block, so it
+         * cannot overwrite them before this read. */
         if (blockInBatch + 1 >= info->count) gpuProfAccum(gpuMF, (int)slot);
 
         {
@@ -1433,9 +1437,10 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
 
 /* Submit the current (unsubmitted) batch and record it in the 2-slot
  * submitted-batch history (used by ZSTD_gpuChunk_processBlock to map a global
- * block index to its (batchIdx, in-batch index)). The double-buffering allows
- * at most 2 batches in flight, so a 2-slot history is sufficient (the batch
- * being waited on is always one of the last 2 submitted). */
+ * block index to its (batchIdx, in-batch index)). The ZSTD_GPU_DEPTH-deep
+ * pipeline allows at most ZSTD_GPU_DEPTH batches in flight, so a ZSTD_GPU_DEPTH-
+ * slot history is sufficient (the batch being waited on is always one of the
+ * last ZSTD_GPU_DEPTH submitted). */
 static size_t gpuChunk_submitBatch(ZSTD_GpuMatchFinder* gpuMF)
 {
     unsigned const start = gpuMF->curBatchStart;
@@ -1446,7 +1451,7 @@ static size_t gpuChunk_submitBatch(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->histBatchIdx[gpuMF->histIdx] = gpuMF->batchIdx - 1;  /* submit() incremented batchIdx */
     gpuMF->histStart[gpuMF->histIdx] = start;
     gpuMF->histCount[gpuMF->histIdx] = count;
-    gpuMF->histIdx ^= 1;
+    gpuMF->histIdx = (gpuMF->histIdx + 1) % ZSTD_GPU_DEPTH;
     gpuMF->curBatchStart = start + count;
     gpuMF->inFlight++;
     return 0;
@@ -1468,21 +1473,26 @@ size_t ZSTD_gpuChunk_begin(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
 }
 
 /* Stage the look-ahead: blocks from (curBatchStart + batchCount) up to
- * min(globalBlockIdx + 2*B, chunkEndBlock), submitting each batch as it fills.
- * The staging buffer is double-buffered (one unsubmitted batch per buffer),
- * and the host may only write batch k+2's buffer once batch k's H2D has
- * completed - which holds iff at most 2 batches are in flight. So a full batch
- * is submitted only while inFlight < 2; otherwise staging pauses until the
- * host encoder consumes another block (which frees a pipeline slot). The GPU
- * still works on batch k+1 while the host waits for / encodes batch k. */
+ * min(globalBlockIdx + 3*B, chunkEndBlock), submitting each batch as it fills
+ * (G26: the look-ahead went 2*B -> 3*B together with the ring depth - the
+ * depth alone does nothing, because with a 2*B look-ahead batch k+1 only
+ * becomes full when the host reaches block k.0, i.e. after it has already
+ * blocked on batch k's result, so its H2D always issued into an idle GPU).
+ * One staging buffer per slot, and the host may only write batch k+3's buffer
+ * once batch k's H2D has completed - which holds because the host has by then
+ * synced on batch k's compute (its H2D necessarily precedes it). So a full
+ * batch is submitted only while inFlight < ZSTD_GPU_DEPTH; otherwise staging
+ * pauses until the host encoder consumes another block (which frees a
+ * pipeline slot). The GPU works on batch k+1 while the host waits for /
+ * encodes batch k, and batch k+1's H2D runs during batch k's compute. */
 static size_t gpuChunk_stageLookahead(ZSTD_GpuMatchFinder* gpuMF, unsigned globalBlockIdx)
 {
-    unsigned const upTo = (globalBlockIdx + 2 * gpuMF->B < gpuMF->chunkEndBlock)
-                        ? (globalBlockIdx + 2 * gpuMF->B)
+    unsigned const upTo = (globalBlockIdx + ZSTD_GPU_DEPTH * gpuMF->B < gpuMF->chunkEndBlock)
+                        ? (globalBlockIdx + ZSTD_GPU_DEPTH * gpuMF->B)
                         : gpuMF->chunkEndBlock;
     while (gpuMF->curBatchStart + gpuMF->batchCount < upTo) {
         if (gpuMF->batchCount >= gpuMF->B) {
-            if (gpuMF->inFlight >= 2) break;   /* pipeline full; resume on the next block */
+            if (gpuMF->inFlight >= ZSTD_GPU_DEPTH) break;   /* pipeline full; resume on the next block */
             FORWARD_IF_ERROR(gpuChunk_submitBatch(gpuMF), "GPU chunk batch submit failed");
         }
         {
@@ -1518,11 +1528,13 @@ size_t ZSTD_gpuChunk_processBlock(ZSTD_GpuMatchFinder* gpuMF, ZSTD_GpuSequence* 
         ZSTD_gpuHostProfPhase(3, p0, p1);   /* G20.2 : staging */
         ZSTD_gpuHostProfPhase(4, p1, p2);   /* G20.2 : submit */
         /* Map the global block index to (batchIdx, in-batch index) via the
-         * 2-slot submitted-batch history. */
+         * per-depth-slot submitted-batch history (G26: ZSTD_GPU_DEPTH slots;
+         * histIdx stays in sync with batchIdx % ZSTD_GPU_DEPTH, so the hit
+         * index i is also the batch's buffer slot). */
         {
             unsigned batchIdx = 0, blockInBatch = 0, slot = 0;
             int found = 0;
-            for (int i = 0; i < 2; i++) {
+            for (unsigned i = 0; i < ZSTD_GPU_DEPTH; i++) {
                 if (g >= gpuMF->histStart[i] && g < gpuMF->histStart[i] + gpuMF->histCount[i]) {
                     batchIdx = gpuMF->histBatchIdx[i];
                     blockInBatch = g - gpuMF->histStart[i];

@@ -35,6 +35,18 @@ extern "C" {
 
 /* Maximum number of 128 KB blocks processed per GPU batch */
 #define ZSTD_GPU_MAX_BATCH 64u
+/* G26 : pipeline depth. The chunk pipeline keeps this many batches in
+ * flight, and every per-batch resource (window ring, block meta, pinned
+ * staging, sequences, events, submitted-batch history) has one slot per
+ * depth. G25 was depth 2 (parity); G26 went to 3 so the host can submit a
+ * batch while the GPU computes one AND the next batch's staging is already
+ * full - with depth 2 the staging look-ahead (2*B) only fills batch k+1
+ * when the host reaches block k.0, i.e. after it has already blocked on
+ * batch k's result, so the H2D always issued into an idle GPU (nsys:
+ * 0% copy/kernel overlap, every memcpy classified late_issue). Depth 3
+ * with a 3*B look-ahead fills batch k+1 a full batch earlier, and its H2D
+ * runs during batch k's compute. */
+#define ZSTD_GPU_DEPTH 3u
 
 /* Maximum sliding window size (1 MB) */
 #define ZSTD_GPU_WINDOW_MAX (1u << 20)
@@ -103,16 +115,17 @@ struct ZSTD_GpuMatchFinder_s {
 
     /* Batch state */
     unsigned batchCount;             /**< blocks staged in the current batch */
-    unsigned batchBuf;               /**< current staging buffer (0/1) */
+    unsigned batchBuf;               /**< current staging buffer slot (0..ZSTD_GPU_DEPTH-1) */
     unsigned batchStagingOffset[ZSTD_GPU_MAX_BATCH + 1];  /**< per in-batch block, offset in staging (index count = total bytes) */
     unsigned batchSize[ZSTD_GPU_MAX_BATCH];
     unsigned batchSeqsCopied[2];
     unsigned batchIdx;               /**< number of batches submitted so far */
-    ZSTD_GpuBatchInfo batchInfo[2];
+    ZSTD_GpuBatchInfo batchInfo[ZSTD_GPU_DEPTH];
 
-    /* Host-side chunk pipeline (G19): the host stages a look-ahead of up to
-     * 2*B blocks per frame chunk so the GPU batch pipeline runs ahead of the
-     * host encoder (the GPU processes batch k+1 while the host encodes batch k).
+    /* Host-side chunk pipeline (G19, deepened by G26): the host stages a
+     * look-ahead of up to 3*B blocks per frame chunk so the GPU batch pipeline
+     * runs ahead of the host encoder (the GPU processes batch k+1 while the
+     * host encodes batch k, and batch k+2's staging is already under way).
      * Block indices below are global (within the frame). The next block to
      * stage is curBatchStart + batchCount (derived, not stored). */
     const void* chunkSrc;            /**< base of the current frame chunk */
@@ -121,19 +134,20 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned    chunkEndBlock;       /**< global index one past the chunk's last block */
     unsigned    nextWait;            /**< global index of the next block to wait for */
     unsigned    curBatchStart;       /**< global index of the first block in the current (unsubmitted) batch */
-    unsigned    histIdx;             /**< rotating index (0/1) for the submitted-batch history */
-    unsigned    histBatchIdx[2];     /**< batchIdx of the last 2 submitted batches */
-    unsigned    histStart[2];        /**< global index of the first block in the last 2 submitted batches */
-    unsigned    histCount[2];        /**< number of blocks in the last 2 submitted batches */
-    unsigned    inFlight;            /**< submitted batches not yet fully consumed (<= 2: the double-buffered pipeline) */
+    unsigned    histIdx;             /**< rotating index (0..ZSTD_GPU_DEPTH-1) for the submitted-batch history */
+    unsigned    histBatchIdx[ZSTD_GPU_DEPTH]; /**< batchIdx of the last ZSTD_GPU_DEPTH submitted batches */
+    unsigned    histStart[ZSTD_GPU_DEPTH];    /**< global index of the first block in the last ZSTD_GPU_DEPTH submitted batches */
+    unsigned    histCount[ZSTD_GPU_DEPTH];    /**< number of blocks in the last ZSTD_GPU_DEPTH submitted batches */
+    unsigned    inFlight;            /**< submitted batches not yet fully consumed (<= ZSTD_GPU_DEPTH: the G26 pipeline) */
     int         chunkMode;           /**< 1 if the frame chunk loop drives the chunk pipeline */
 
     /* CUDA resources */
 #ifdef ZSTD_CUDA
-    unsigned char* d_window[2];       /**< ring window, one buffer per batch parity (G25): a submit copies the retained tail into the other buffer and appends there, so the next batch's slide/H2D never writes bytes the previous batch's kernels read */
-    /* d_windowTmp removed by G25 : with distinct src/dst parity buffers the
+    unsigned char* d_window[ZSTD_GPU_DEPTH]; /**< ring window, one buffer per batch slot (G25/G26): a submit copies the retained tail from the previous slot's buffer and appends here, so the next batch's slide/H2D never writes bytes a live batch's kernels read */
+    /* d_windowTmp removed by G25 : with distinct src/dst slot buffers the
      * slide no longer overlaps within one allocation, and the bounce buffer
-     * is gone (total window memory unchanged: 2 x wbuf vs wbuf + tmp). */
+     * is gone. Per-buffer capacity is unchanged by the G26 deepening (the
+     * shift logic bounds usage at windowSize + 2*B*BLOCKSIZE at any depth). */
     unsigned*      d_table;           /**< persistent fingerprint -> latest pos+1 */
     unsigned long long* d_keyA;       /**< sort-free: (absPos,hash) words grouped by hash row */
     unsigned long long* d_keyB;       /**< (retained; unused by the sort-free path) */
@@ -159,14 +173,14 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned*      d_subTotal;        /**< row-scan sub-block totals [nSubBlocks] */
     unsigned*      d_subPrefix;       /**< row-scan sub-block exclusive prefix [nSubBlocks] */
     unsigned*      d_cand;            /**< per-position candidates [B][128K] x (off,len) */
-    unsigned*      d_seq[2];          /**< final sequences [B][MAX_SEQS] x 12 B (double-buffered per batch parity: the next batch's greedy must not overwrite a batch whose D2H is still in flight) */
-    unsigned*      d_nbSeq[2];        /**< per-block sequence count [B] (double-buffered, same reason) */
+    unsigned*      d_seq[ZSTD_GPU_DEPTH];          /**< final sequences [B][MAX_SEQS] x 12 B (one slot per pipeline depth: the greedy of a later batch must not overwrite a batch whose D2H is still in flight) */
+    unsigned*      d_nbSeq[ZSTD_GPU_DEPTH];        /**< per-block sequence count [B] (per slot, same reason) */
     unsigned*      d_nbCand;          /**< per-block candidate count [B] (0 => no match) */
-    unsigned*      d_blockMeta[2];    /**< per-block (absStart, size) [B][2], double-buffered per batch parity (G25 : the next batch's meta H2D must not overwrite the one the previous batch's kernels read) */
+    unsigned*      d_blockMeta[ZSTD_GPU_DEPTH];    /**< per-block (absStart, size) [B][2], one slot per pipeline depth (G25/G26 : the next batch's meta H2D must not overwrite the one a live batch's kernels read) */
 
-    unsigned char* h_staging[2];      /**< pinned H2D staging (double-buffered) */
-    unsigned*      h_nbSeq[2];        /**< pinned mirror of d_nbSeq */
-    ZSTD_GpuSequence* h_seq[2];       /**< pinned mirror of d_seq (double-buffered) */
+    unsigned char* h_staging[ZSTD_GPU_DEPTH];      /**< pinned H2D staging (one slot per pipeline depth) */
+    unsigned*      h_nbSeq[ZSTD_GPU_DEPTH];        /**< pinned mirror of d_nbSeq */
+    ZSTD_GpuSequence* h_seq[ZSTD_GPU_DEPTH];       /**< pinned mirror of d_seq (per slot) */
 
     cudaStream_t stream;              /**< compute stream */
     cudaStream_t copyStream;          /**< window slide + H2D stream */
@@ -175,25 +189,26 @@ struct ZSTD_GpuMatchFinder_s {
                                        *  ordered behind the current batch's
                                        *  compute - FIFO would serialise the
                                        *  pipeline and kill the G10 overlap) */
-    cudaEvent_t evH2d[2];
-    cudaEvent_t evCompute[2];
-    cudaEvent_t evD2H[2];
-    cudaEvent_t evNbSeq[2];           /**< nbSeq D2H done (per buffer) */
+    cudaEvent_t evH2d[ZSTD_GPU_DEPTH];
+    cudaEvent_t evCompute[ZSTD_GPU_DEPTH];
+    cudaEvent_t evD2H[ZSTD_GPU_DEPTH];
+    cudaEvent_t evNbSeq[ZSTD_GPU_DEPTH]; /**< nbSeq D2H done (per slot) */
 
     /* G17 per-phase profiling (ZSTD_GPU_PROFILE=1). Eight phases (G6
      * sort-free search replaced fillKeys/radix/recordSlot with
      * fillHist/rowScan/scatter) :
      * 0 H2D, 1 fillHist, 2 rowScan, 3 scatter, 4 search, 5 insert,
-     * 6 greedy, 7 D2H. Times accumulate in ms. The events are double-buffered
-     * by batch parity (G20.0) : with the chunk pipeline the next batch is
-     * submitted before the previous batch's events are read, so a single set
-     * would be overwritten. At most 2 batches are in flight, so parity is safe. */
+     * 6 greedy, 7 D2H. Times accumulate in ms. The events are per slot
+     * (G20.0 double-buffered, G26 per depth slot) : with the chunk pipeline
+     * the next batch is submitted before the previous batch's events are
+     * read, so a single set would be overwritten. At most ZSTD_GPU_DEPTH
+     * batches are in flight, so one set per slot is safe. */
     int         profile;
     double      phaseMs[8];
     unsigned    phaseCount;
-    cudaEvent_t profEv[2][16];
+    cudaEvent_t profEv[ZSTD_GPU_DEPTH][16];
 #else
-    void* d_window[2];
+    void* d_window[ZSTD_GPU_DEPTH];
     void* d_keyA;
     void* d_keyB;
     void* d_slot;
@@ -208,17 +223,17 @@ struct ZSTD_GpuMatchFinder_s {
     void* d_subPrefix;
     void* d_cand;
     void* d_nbCand;
-    void* h_staging[2];
-    void* h_nbSeq[2];
-    void* h_seq[2];
+    void* h_staging[ZSTD_GPU_DEPTH];
+    void* h_nbSeq[ZSTD_GPU_DEPTH];
+    void* h_seq[ZSTD_GPU_DEPTH];
     void* stream;
     void* copyStream;
     void* d2hStream;
-    void* evH2d[2];
-    void* evCompute[2];
-    void* evD2H[2];
-    void* evNbSeq[2];
-    void* profEv[2][16];
+    void* evH2d[ZSTD_GPU_DEPTH];
+    void* evCompute[ZSTD_GPU_DEPTH];
+    void* evD2H[ZSTD_GPU_DEPTH];
+    void* evNbSeq[ZSTD_GPU_DEPTH];
+    void* profEv[ZSTD_GPU_DEPTH][16];
 #endif
 };
 
