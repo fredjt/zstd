@@ -276,6 +276,13 @@ the radix's extra passes cost ~30-45% vs the pre-G25 baseline (16 MB rep
 (profile first: ZSTD_GPU_PROFILE=1, then fuse hist into the previous
 scatter / cut passes).
 
+sm_61 verified (DEVBOX0, GTX 1050 Ti, CUDA 12.9 + g++-13, cmake 4.3.4,
+-DZSTD_BUILD_GPU=ON -DCMAKE_CUDA_ARCHITECTURES=61): G5 36/36, 4 MB rep /
+1 MB rnd bit-identical across runs, roundtrip OK - the pre-Volta quadratic
+rank fallback works. Note: the dev box's cmake places binaries in
+build-gpu/programs/zstd and build-gpu/lib/ (not the studio box's nested
+build-gpu/build/cmake/... layout).
+
 BUG FOUND AND FIXED DURING G27: the first warp-aggregated scatter put
 __ballot_sync(0xFFFFFFFF) inside if (active) - the partially filled last
 block (totalPos % 256 != 0) deadlocked the warp (bench hung > 120 s). The

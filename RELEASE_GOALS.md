@@ -885,7 +885,9 @@ scatter is replaced by the stable LSD radix over the hash bits (warp-
 aggregated local rank, pre-Volta quadratic fallback), so rows come out in
 position order and q1 = d_sorted[j-1] is deterministic. Verified: output
 bit-identical across runs (8/8 bench, 5/5 CLI 16 MB rep, 3/3 rnd, 256 MB
-rep+rnd DET_OK + RT_OK byte-exact), G5 36/36. Ratio recovered and better
+rep+rnd DET_OK + RT_OK byte-exact), G5 36/36 - and sm_61 verified on
+DEVBOX0 (GTX 1050 Ti, CUDA 12.9): G5 36/36, determinism + roundtrip OK
+(pre-Volta quadratic fallback works). Ratio recovered and better
 than the CPU at every size (1 MB rep 423 -> 157 B vs cpu 164; 16 MB rep
 2247 -> 1477 vs 1604; 256 MB rep 30900 -> 22597 vs 24644). Cost: ~30-45%
 throughput (16 MB rep 873 -> 470 MB/s vs the pre-G25 baseline; the radix's
