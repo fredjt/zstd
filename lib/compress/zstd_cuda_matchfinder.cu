@@ -1046,6 +1046,7 @@ size_t ZSTD_createGpuMatchFinder(
             if (pe && pe[0] && pe[0] != '0') {
                 mf->profile = 1;
                 /* G20.0 per-parity, G26 per depth slot (ZSTD_GPU_DEPTH x 16 events). */
+                for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) mf->profMask[b] = 0;
                 for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) for (int p = 0; p < 8; p++) {
                     if (cudaEventCreate(&mf->profEv[b][2*p]) != cudaSuccess) goto fail;
                     if (cudaEventCreate(&mf->profEv[b][2*p+1]) != cudaSuccess) goto fail;
@@ -1248,7 +1249,10 @@ int ZSTD_gpuBatch_addBlock(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
  * host has passed that block. */
 static void gpuProfRec(ZSTD_GpuMatchFinder* mf, int buf, int idx, cudaStream_t st)
 {
-    if (mf->profile) (void)cudaEventRecord(mf->profEv[buf][idx], st);
+    if (mf->profile) {
+        mf->profMask[buf] |= (1u << idx);
+        (void)cudaEventRecord(mf->profEv[buf][idx], st);
+    }
 }
 
 static void gpuProfAccum(ZSTD_GpuMatchFinder* mf, int buf)
@@ -1256,7 +1260,17 @@ static void gpuProfAccum(ZSTD_GpuMatchFinder* mf, int buf)
     if (!mf->profile) return;
     for (int p = 0; p < 8; p++) {
         float ms = 0.f;
-        (void)cudaEventElapsedTime(&ms, mf->profEv[buf][2*p], mf->profEv[buf][2*p+1]);
+        /* Skip phases whose events were never recorded (G28 removed the
+         * standalone recordSlot kernel : pair 3 is dead). ElapsedTime on an
+         * unrecorded event returns cudaErrorInvalidResourceHandle and
+         * LATCHES it into the runtime last-error state, which the next
+         * batch's post-launch cudaGetLastError() check then reports as a
+         * kernel-launch failure - ZSTD_GPU_PROFILE=1 fell back to the CPU
+         * match finder on every run since G28 because of exactly this. */
+        unsigned const need = 3u << (2*p);
+        if ((mf->profMask[buf] & need) == need) {
+            (void)cudaEventElapsedTime(&ms, mf->profEv[buf][2*p], mf->profEv[buf][2*p+1]);
+        }
         mf->phaseMs[p] += ms;
     }
     mf->phaseCount++;

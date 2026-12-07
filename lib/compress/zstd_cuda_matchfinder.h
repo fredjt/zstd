@@ -197,18 +197,26 @@ struct ZSTD_GpuMatchFinder_s {
     cudaEvent_t evD2H[ZSTD_GPU_DEPTH];
     cudaEvent_t evNbSeq[ZSTD_GPU_DEPTH]; /**< nbSeq D2H done (per slot) */
 
-    /* G17 per-phase profiling (ZSTD_GPU_PROFILE=1). Eight phases (G27
-     * restored the radix for deterministic rows : fillHist/radix/recordSlot) :
-     * 0 H2D, 1 fillHist, 2 radix, 3 recordSlot, 4 search, 5 insert,
-     * 6 greedy, 7 D2H. Times accumulate in ms. The events are per slot
-     * (G20.0 double-buffered, G26 per depth slot) : with the chunk pipeline
-     * the next batch is submitted before the previous batch's events are
-     * read, so a single set would be overwritten. At most ZSTD_GPU_DEPTH
-     * batches are in flight, so one set per slot is safe. */
+    /* G17 per-phase profiling (ZSTD_GPU_PROFILE=1). Eight phases :
+     * 0 H2D, 1 fillHist, 2 radix, 3 slot (G28 fused recordSlot into the
+     * last radix pass, so phase 3 records nothing and prints 0), 4 search,
+     * 5 insert, 6 greedy, 7 D2H. Times accumulate in ms. The events are per
+     * slot (G20.0 double-buffered, G26 per depth slot) : with the chunk
+     * pipeline the next batch is submitted before the previous batch's
+     * events are read, so a single set would be overwritten. At most
+     * ZSTD_GPU_DEPTH batches are in flight, so one set per slot is safe.
+     * profMask[buf] bit i = event i was recorded at least once : phases
+     * whose kernel no longer exists (3 since G28) must NOT be fed to
+     * cudaEventElapsedTime - an unrecorded event makes it return
+     * cudaErrorInvalidResourceHandle, which LATCHES into the runtime's
+     * last-error state and makes the next batch's post-launch
+     * cudaGetLastError() check misfire as a kernel-launch failure (that
+     * was ZSTD_GPU_PROFILE=1 falling back to CPU on every run since G28). */
     int         profile;
     double      phaseMs[8];
     unsigned    phaseCount;
     cudaEvent_t profEv[ZSTD_GPU_DEPTH][16];
+    unsigned    profMask[ZSTD_GPU_DEPTH];
 #else
     void* d_window[ZSTD_GPU_DEPTH];
     void* d_keyA;
@@ -234,6 +242,7 @@ struct ZSTD_GpuMatchFinder_s {
     void* evD2H[ZSTD_GPU_DEPTH];
     void* evNbSeq[ZSTD_GPU_DEPTH];
     void* profEv[ZSTD_GPU_DEPTH][16];
+    unsigned profMask[ZSTD_GPU_DEPTH];
 #endif
 };
 
