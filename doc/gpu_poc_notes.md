@@ -566,3 +566,59 @@ cheaper GPU kernels (the 1.54 ms/batch floor: scatter 450 us, search
   calls between batch 3's result and batch 4's submit (pre- and post-G32
   traces alike). Not seq processing (nb=1/block on rep), not staging
   (17.8 us/block measured). One-off per frame.
+
+## G34 (2026-12-07) : staging worker thread - negative, reverted
+
+Goal (G33 follow-up) : move the per-block staging memcpy (chunkSrc ->
+h_staging, 12.7-17.8 us/block, ~200-285 us/batch) off the main thread;
+batch-boundary critical path would then be encode + wait only.
+
+Implementation (two variants, both bit-identical, G5 36/36) :
+- `stageW` in the MF common struct (header layout change -> full rebuild).
+  addBlock enqueues instead of memcpy; ZSTD_gpuBatch_submit barriers on
+  worker completion right before the H2D that reads h_staging.
+- Variant 1 : mutex + cond per job. HOSTPROF showed the enqueue then
+  cost ~14.9 us/block - as much as the 12.7 us copy it replaced (futex
+  handoff dominates). Wall neutral (256 MB min 0.60 vs OFF 0.61).
+- Variant 2 : lock-free SPSC ring, 512 slots (atomic head/tail/doneSeq
+  on plain size_t, __atomic builtins, SEQ_CST Dekker pair between the
+  producer's head-store/sleeping-load and the worker's sleeping-store/
+  head-recheck before cond_wait; worker spins ~30k pauses then parks;
+  barrier = pause-spin on doneSeq with a sched_yield escape). Enqueue
+  became ~2 atomics, but wall got WORSE (256 MB min 0.64 vs OFF 0.60):
+  at ~100 us/block job arrival, worker spin + cache-line ping-pong on
+  head/tail costs more than the copy it replaces.
+- Kill switch ZSTD_GPU_STAGE_THREAD=0 (or pthread_create failure) ->
+  stageW NULL -> inline staging, byte-identical frames either way.
+- Safety argument : jobs are enqueued at exactly the points the inline
+  memcpy ran, under the same inFlight < DEPTH gating, so slot-reuse is
+  untouched (the worker writes strictly LATER than the synchronous copy
+  would have, never earlier); every job is barriered by its batch's
+  submit; the last partial batch of a frame chunk is always submitted by
+  processBlock, so no worker memcpy can reference the caller's input
+  after the call returns; resets drain; free stops the worker after the
+  stream syncs, before freeing h_staging.
+
+Verdict : the premise was wrong. G33's "GPU 1.54 ms/batch" is the
+compute-only kernel floor; event-measured GPU phase total is ~1.78-1.85
+ms/batch (radix 0.83 = 45%, search 0.32, H2D 0.23-0.27, insert 0.19,
+fillHist 0.18, greedy 0.04) and host consumption is ~1.81 ms/batch -
+balanced, not ahead. Removing host staging work widens the host-GPU
+margin but moves no wall time. The 256 MB wall marginal (~2.34 ms/batch)
+is ~1.85 GPU busy + ~0.5 ms/batch of serialization OUTSIDE the MF call
+(wrapper sequence encode / late H2D issue; matches G32's residual 4.3 ms
+gap per 8 batches). 16 MB is init-dominated (~0.30 s fixed; staging is
+~8 batches ~ 2 ms total) and cannot show a staging win at all.
+
+Reverted to 98b0a4d70; rebuilt; baseline md5 re-verified (889d4ac1...).
+Lessons kept : (a) never hand off per-128KB-block work to a thread via
+mutex+cond - ~15 us/handoff; (b) at ~100 us arrival spacing, threading a
+12.7 us copy loses even lock-free; (c) compare against the EVENT-measured
+GPU total (~1.85), not the compute-only floor (1.54), when deciding
+whether the host paces.
+
+Next : G34-alt - nsys on 256 MB to locate the ~0.5 ms/batch boundary
+serialization (what is the GPU idle ON between batches?) + the two
+one-off anomalies (2.96 ms host burst batches 3->4; 1.1 ms batch-1 H2D
+stall). Then G35 : radix kernel (0.83 ms/batch, 45% of GPU busy) is now
+the fattest kernel.

@@ -1049,3 +1049,61 @@ cheaper GPU kernels (the 1.54 ms/batch floor: scatter 450 us, search
   calls between batch 3's result and batch 4's submit (pre- and post-G32
   traces alike). Not seq processing (nb=1/block on rep), not staging
   (17.8 us/block measured). One-off per frame.
+
+## G34 : staging worker thread (negative result, reverted)
+
+Hypothesis (from G33) : the host paces the pipeline at ~1.8 ms/batch vs
+1.54 ms/batch of GPU compute, and the largest removable chunk of
+main-thread work is the per-block staging memcpy (chunkSrc -> h_staging,
+~12.7-17.8 us/block = ~200-285 us/batch). Move those copies onto a
+dedicated worker so the batch-boundary critical path is encode + wait.
+
+Implementation : a `stageW` worker in the match finder (header layout
+change -> full rebuild); addBlock enqueues {src,dst,size} jobs, submit
+barriers before the H2D that reads h_staging. Two variants tested :
+(1) mutex+cond per job, (2) lock-free SPSC ring (atomic head/tail/doneSeq,
+worker spin-then-park, futex only when parking). Kill switch
+ZSTD_GPU_STAGE_THREAD=0 -> inline staging. Safety : enqueue points are
+exactly where the inline memcpy ran, so the slot-reuse invariant is
+unchanged (the worker writes strictly later, never earlier); the last
+partial batch of a chunk is always submitted before the call returns, so
+no job outlives the caller's buffer; resets drain defensively; free stops
+the worker after the stream syncs, before any buffer it writes is freed.
+
+Correctness (both variants) : bit-identical - 16 MB rep md5
+889d4ac1... == baseline, 256 MB c51a6bff... x3 deterministic, rnd
+8c16b120... x2, G5 36/36, roundtrips byte-exact; worker presence
+confirmed (6 vs 5 threads). 
+
+Measured (min-of-5, same session) :
+- 256 MB rep -3 : mutex-ON 0.60 vs OFF 0.61 (neutral); lock-free-ON 0.64
+  vs OFF 0.60 (worse). 16 MB : noise (0.29-0.35 vs 0.31-0.32; 16 MB is
+  init-dominated - its staging is only ~8 batches ~ 2 ms).
+- HOSTPROF : the staging memcpy ~12.7 us/block (OFF); the mutex enqueue
+  ~14.9 us/block - as expensive as the copy it replaced; the lock-free
+  stage phase 13.7 us (it also contains the amortized full-batch submit
+  stageLookahead triggers). Host total/block ON 113.6 vs OFF 108.4 us.
+
+Why negative - the premise was wrong. G33's "1.54 ms/batch GPU compute"
+is the compute-only floor; the event-measured GPU phase total is
+~1.78-1.85 ms/batch (radix 0.83, search 0.32, H2D 0.23-0.27, insert 0.19,
+fillHist 0.18, greedy 0.04 - kernels ~1.56 + H2D/D2H). Host consumption
+(~1.81 ms/batch) is balanced against that, not ahead of it by 285 us, so
+removing host staging work only widens the host-GPU margin. The 256 MB
+wall marginal is ~2.34 ms/batch = ~1.85 GPU busy + ~0.5 ms/batch of
+boundary serialization OUTSIDE the MF call (wrapper sequence encode /
+late H2D issue - matches G32's residual 4.3 ms gap per 8 batches). No
+host-side staging change can touch that term.
+
+Bonus findings : (a) per-job mutex+cond handoff costs ~15 us - any future
+host/worker split here needs a lock-free ring or far more work per
+handoff; (b) even the lock-free spin worker made 256 MB worse (~+40 ms
+min) - at ~100 us/block arrival spacing, spinning + cache-line
+ping-pong costs more than the 12.7 us copy it replaces. At this arrival
+rate the copy is simply not worth threading.
+
+Reverted (tree == 98b0a4d70), rebuilt, baseline md5 re-verified. Next
+lever : the ~0.5 ms/batch boundary gap (G34-alt - nsys on 256 MB to see
+what the GPU idles on between batches, plus the two one-off anomalies :
+2.96 ms host burst between batches 3->4, 1.1 ms batch-1 H2D stall).
+Then the radix kernel floor (G35).
