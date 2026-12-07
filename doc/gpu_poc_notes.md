@@ -382,3 +382,18 @@ output-neutral on real data. Environment note : device 0 (RTX 3070)
 refuses GPU init in fresh worktree builds after the Xid 13/43 storm the
 broken probes caused earlier the same day; all verification ran on
 device 1 (RTX 3060), the reference GPU.
+
+G29 sm_61 verified (DEVBOX0, GTX 1050 Ti, HEAD `628a0205b`) : G5 36/36,
+16 MB rep bit-identical 3/3 + 4 MB rnd 2/2 (one md5 each), roundtrips
+byte-exact (REP_RT_OK / RND_RT_OK), no new Xids. The 16 MB rep frame is
+still the reference frame - md5 889d4ac1..., csize 1483 (cpu 1609) - so
+the fused digit-0 fillHist is architecture-independent, pre-Volta path
+included. Environment note : the dev box arrived broken - a 2026-12-06
+upgrade had replaced the 550 (proprietary) driver with 620.70.10's
+nvidia-kernel-open-dkms, whose open modules need GSP (Turing+) and
+refuse Pascal, and the 2026-12-07 reboot moved to kernel 7.2.15 where
+no module was built. Repaired in place, no reboot : apt pin of all
+*nvidia*/libnv*/libcuda* packages to 580.196.11-1 (the last Pascal
+branch) + `apt-get install --allow-downgrades cuda-drivers-580`; the
+proprietary DKMS built clean for BOTH 6.18.12 and 7.2.15, modprobe +
+nvidia-smi green. See unsloth-tmp/DEV_MACHINE.md for the recipe.

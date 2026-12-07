@@ -918,3 +918,23 @@ sm_61 verified on DEVBOX0 (HEAD `8ae2c4707`): G5 36/36, determinism (rep
 3/3, rnd 2/2) + roundtrip byte-exact, and the RTX 3060 (sm_86) frame is
 bit-identical to the GTX 1050 Ti (sm_61) frame - same md5, csize 1483
 both (gpu 1483 vs cpu 1609).
+
+**G29 status (2026-12-07, RTX 3060 + DEVBOX0).** The digit-0 histogram is
+fused into gpuFillHist (its per-block counts already describe pass 0's
+layout, so the fusion is exactly right there); passes >= 1 keep the
+standalone gpuRadixHist because a scatter's input layout differs from its
+output layout (root cause of G28's "nondeterminism" - see doc/
+gpu_poc_notes.md G29). gpu_sort_test.cu hardened (pattern fill, slot
+inverse check, fused-vs-standalone hist check); 9/9. Net one hist launch
+saved per batch (~0.11 ms at 16 MB), output-neutral: 5/5 runs to the
+reference frame md5 889d4ac1..., csize 1483.
+
+sm_61 verified on DEVBOX0 (HEAD `628a0205b`, driver 580.196.11):
+G5 36/36, determinism (rep 3/3, rnd 2/2) + roundtrip byte-exact, frame
+bit-identical to the sm_86 reference (md5 889d4ac1..., csize 1483 vs
+cpu 1609), no new Xids. The dev box had been broken since 2026-12-06
+(620.70.10 open-kernel-modules upgrade - Pascal-incompatible - plus a
+reboot onto kernel 7.2.15 with no module built); repaired in place by
+pinning the nvidia packages to 580.196.11-1 (last Pascal branch) and
+rebuilding the proprietary DKMS for the running kernel. Recipe in
+unsloth-tmp/DEV_MACHINE.md.
