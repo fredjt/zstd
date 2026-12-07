@@ -159,7 +159,14 @@ struct ZSTD_GpuMatchFinder_s {
                                          rows after a batch depends on the pass-count parity (G30 :
                                          the driver tracks it in sortedRow). */
     unsigned long long* d_keyB;       /**< radix ping-pong partner (G27) */
-    unsigned*      d_slot;            /**< in-batch position -> index in the sorted row array */
+    unsigned*      d_permA;           /**< G31 : pass-0 permutation in INPUT (position) order :
+                                       *   d_permA[t] = intermediate index (or the final j when
+                                       *   nPasses == 1). Stored by the scatter's own threads ->
+                                       *   coalesced. Replaces the scattered d_slot[pos] store. */
+    unsigned*      d_permB;           /**< G31 : pass-1 permutation in INPUT order :
+                                       *   d_permB[s0] = index in pass 1's output. */
+    unsigned*      d_permC;           /**< G31 : pass-2 permutation in INPUT order. The search
+                                       *   composes j = permC[permB[permA[t]]] (nPasses <= 3). */
     /* Device search (G6; G27 : deterministic rows). d_posHash packs
      * (absolute position, fingerprint) into one 64-bit word ((absPos << 32)
      * | hash), filled in position order by gpuFillHist. The stable LSD radix
@@ -224,7 +231,9 @@ struct ZSTD_GpuMatchFinder_s {
     void* d_window[ZSTD_GPU_DEPTH];
     void* d_keyA;
     void* d_keyB;
-    void* d_slot;
+    void* d_permA;
+    void* d_permB;
+    void* d_permC;
     void* d_posHash;
     void* d_blockHist;
     void* d_blockStartLocal;

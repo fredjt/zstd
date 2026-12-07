@@ -242,13 +242,14 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
 /*      array across warps. The pre-G21 code spent an O(blockDim^2) shared   */
 /*      loop here, which was most of the radix's 0.435 ms/batch. Both paths  */
 /*      are deterministic and input-order, so the sort is stable end to end. */
-/*   4. The LAST pass runs gpuRadixScatterSlot, which additionally inverts   */
-/*      the permutation into d_slot : the scatter knows the sorted index     */
-/*      (dst) and derives the position from the word's absPos half via the   */
-/*      block metadata. G28 folded in the gpuRecordSlot kernel this replaces */
-/*      (a separate 16 MB re-read of the sorted array plus, on scattered     */
-/*      slot patterns, a 0.7-0.8 ms/batch inversion store - the microbench   */
-/*      showed the store nearly vanishes inside the scatter's own work).     */
+/*   4. G31 : every pass records its own permutation in INPUT order, so   */
+/*      every store is coalesced : pass p writes d_perm{A,B,C}[inputIdx] = */
+/*      dst. The search composes the chain, j = permC[permB[permA[t]]]     */
+/*      (one random 4-byte read per pass beyond the first). This replaces  */
+/*      G28's gpuRadixScatterSlot d_slot[pos] = dst : position-indexed, so */
+/*      its store scattered ~0.6 ms/batch of DRAM read-modify-write even   */
+/*      fused into the scatter (G30 profile). The chain holds <= 3 levels  */
+/*      (init refuses np > 3 ; hashLog <= 27).                             */
 /*                                                                          */
 /* The ping-pong is seeded so d_posHash is never a scatter target (the      */
 /* search reads it) ; which of d_keyA/d_keyB holds the sorted rows depends   */
@@ -353,7 +354,8 @@ __global__ void gpuRadixScatter(const unsigned long long* __restrict__ d_keys,
                                 const unsigned* __restrict__ d_digitStart,
                                 const unsigned* __restrict__ d_groupPrefix,
                                 const unsigned* __restrict__ d_blockStartLocal,
-                                unsigned long long* __restrict__ d_keysB)
+                                unsigned long long* __restrict__ d_keysB,
+                                unsigned* __restrict__ d_perm)
 {
     unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned const active = (t < totalPos);
@@ -404,144 +406,24 @@ __global__ void gpuRadixScatter(const unsigned long long* __restrict__ d_keys,
         unsigned const dst = d_digitStart[dd] + d_groupPrefix[g * bins + dd]
                            + d_blockStartLocal[blockIdx.x * bins + dd] + localRank;
         d_keysB[dst] = key;
+        /* G31 : record this INPUT slot's sorted destination in input order
+         * (t is the thread's own input index, so this store is coalesced).
+         * The driver passes it only on pass 0 (d_permA) and the last pass
+         * (d_permB) : the search recovers j = d_permB[d_permA[t]] with one
+         * random 4-byte read, replacing the old d_slot[pos] = dst inverse
+         * permutation - position-indexed, so its store scattered ~0.6
+         * ms/batch of DRAM read-modify-write even fused into the scatter
+         * (G28/G30). nullptr on the middle passes. */
+        if (d_perm) d_perm[t] = dst;
     }
-}
-
-/* G28 : the last radix pass, fused with the slot inversion that
- * gpuRecordSlot used to do as a separate kernel. Same stable scatter as
- * gpuRadixScatter; in addition, every scattered element writes
- * d_slot[t] = dst, where t is derived from the word's absPos half via the
- * block metadata (blocks tile [meta[i], meta[i]+n_i) in increasing order,
- * so a binary search finds the block and the shared prefix sum gives the
- * position's batch index - the walk gpuRecordSlot did). The sorted index
- * dst is exactly what the scatter computes anyway, so the inversion rides
- * along for one shared binary search plus the store - and the store, which
- * cost 0.7-0.8 ms/batch as a standalone kernel on scattered slot patterns
- * (on top of a separate 16 MB re-read of the sorted array), nearly
- * vanishes inside the scatter's own memory work. Deterministic : dst is
- * unique per element and the binary search is a pure function of the
- * metadata.
- *
- * The s_meta load is followed by a __syncthreads() before thread 0 walks
- * it (the standalone recordSlot this replaces read shared metadata written
- * by other threads of the same warp without a barrier - harmless in
- * practice under same-warp ordering, UB by the book; fixed here). */
-__global__ void gpuRadixScatterSlot(const unsigned long long* __restrict__ d_keys,
-                                    unsigned bitOffset, unsigned digitMask, unsigned bins,
-                                    unsigned totalPos,
-                                    const unsigned* __restrict__ d_digitStart,
-                                    const unsigned* __restrict__ d_groupPrefix,
-                                    const unsigned* __restrict__ d_blockStartLocal,
-                                    unsigned long long* __restrict__ d_keysB,
-                                    const unsigned* __restrict__ d_blockMeta, unsigned B,
-                                    unsigned* __restrict__ d_slot)
-{
-    unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned const active = (t < totalPos);
-    unsigned long long const key = active ? d_keys[t] : 0ull;
-    unsigned const dd = active ? (unsigned)((key >> bitOffset) & digitMask) : 0u;
-    unsigned const lane = threadIdx.x & 31u;
-    unsigned const warp = threadIdx.x >> 5u;
-    unsigned localRank = 0;
-#if __CUDA_ARCH__ >= 700
-    __shared__ unsigned s_wcnt[8][ZSTD_GPU_MAX_BINS];   /* per-warp digit counts (16 KB) */
-    __shared__ unsigned s_meta[ZSTD_GPU_MAX_BATCH * 2];
-    __shared__ unsigned s_prefix[ZSTD_GPU_MAX_BATCH + 1];
-    for (unsigned w = 0; w < 8u; w++)                   /* zero this pass's bins, per row */
-        for (unsigned e = threadIdx.x; e < bins; e += blockDim.x)
-            s_wcnt[w][e] = 0u;
-    {
-        unsigned const nMeta = B * 2u;
-        for (unsigned e = threadIdx.x; e < nMeta; e += blockDim.x)
-            s_meta[e] = d_blockMeta[e];
-    }
-    __syncthreads();   /* G28 : s_meta fully written before thread 0 reads it
-                        * (the standalone recordSlot this replaces had this
-                        * race latent - racecheck-flagged in G28 profiling). */
-    if (threadIdx.x == 0) {
-        unsigned acc = 0;
-        for (unsigned i = 0; i < B; i++) {
-            s_prefix[i] = acc;
-            unsigned const size = s_meta[i*2 + 1];
-            acc += (size >= 8) ? (size - 7) : 0;
-        }
-        s_prefix[B] = acc;
-    }
-    __syncthreads();
-    /* The ballot is OUTSIDE the active branch (G27 : a full-mask sync
-     * requires every lane; the last CUDA block is partially filled). */
-    unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
-    if (active) {
-        unsigned const mask = __match_any_sync(activeMask, dd);
-        unsigned const leader = (unsigned)__ffs(mask) - 1u;
-        if (lane == leader)
-            s_wcnt[warp][dd] = __popc(mask);
-        localRank = __popc(mask & ((1u << lane) - 1u));
-    }
-    __syncthreads();
-    if (active) {
-        for (unsigned w = 0; w < warp; w++)
-            localRank += s_wcnt[w][dd];
-        unsigned const g = blockIdx.x / 256;
-        unsigned const dst = d_digitStart[dd] + d_groupPrefix[g * bins + dd]
-                           + d_blockStartLocal[blockIdx.x * bins + dd] + localRank;
-        d_keysB[dst] = key;
-        /* Fused inversion : d_slot[t] = dst. */
-        unsigned const a = (unsigned)(key >> 32);
-        unsigned lo = 0, hi = B, found = 0;
-        while (lo < hi) {
-            unsigned const mid = (lo + hi) >> 1;
-            if (s_meta[mid*2] <= a) { found = mid; lo = mid + 1; }
-            else hi = mid;
-        }
-        d_slot[s_prefix[found] + (a - s_meta[found*2])] = dst;
-    }
-#else
-    /* Pre-Volta fallback : O(T^2) rank (G23.2-style gating). */
-    __shared__ unsigned s_digit[ZSTD_GPU_MAX_BINS];
-    __shared__ unsigned s_meta[ZSTD_GPU_MAX_BATCH * 2];
-    __shared__ unsigned s_prefix[ZSTD_GPU_MAX_BATCH + 1];
-    s_digit[threadIdx.x] = dd;
-    {
-        unsigned const nMeta = B * 2u;
-        for (unsigned e = threadIdx.x; e < nMeta; e += blockDim.x)
-            s_meta[e] = d_blockMeta[e];
-    }
-    __syncthreads();   /* G28 : s_meta fully written before thread 0 reads it
-                        * (the standalone recordSlot this replaces had this
-                        * race latent - racecheck-flagged in G28 profiling). */
-    if (threadIdx.x == 0) {
-        unsigned acc = 0;
-        for (unsigned i = 0; i < B; i++) {
-            s_prefix[i] = acc;
-            unsigned const size = s_meta[i*2 + 1];
-            acc += (size >= 8) ? (size - 7) : 0;
-        }
-        s_prefix[B] = acc;
-    }
-    __syncthreads();
-    if (active) {
-        for (unsigned j = 0; j < threadIdx.x; j++)
-            if (s_digit[j] == dd) localRank++;
-        unsigned const g = blockIdx.x / 256;
-        unsigned const dst = d_digitStart[dd] + d_groupPrefix[g * bins + dd]
-                           + d_blockStartLocal[blockIdx.x * bins + dd] + localRank;
-        d_keysB[dst] = key;
-        unsigned const a = (unsigned)(key >> 32);
-        unsigned lo = 0, hi = B, found = 0;
-        while (lo < hi) {
-            unsigned const mid = (lo + hi) >> 1;
-            if (s_meta[mid*2] <= a) { found = mid; lo = mid + 1; }
-            else hi = mid;
-        }
-        d_slot[s_prefix[found] + (a - s_meta[found*2])] = dst;
-    }
-#endif
 }
 
 /* The search (G6; G27 : exact, deterministic rows): for each valid position,
  * the in-batch predecessor is the previous element of its hash row
- * (d_sorted[j-1], where j = d_slot[t]). The stable radix leaves each row in
+ * (d_sorted[j-1]). G31 : j is the composition of the per-pass input-order
+ * permutations (d_permC[d_permB[d_permA[t]]]) - every permutation store
+ * happens inside its own scatter, in input order, so it is coalesced.
+ * The stable radix leaves each row in
  * position order (G27), so that element is exactly the closest previous
  * same-hash position in the batch - the candidate the CPU's hash table
  * yields - and the output is bit-identical across runs. Each row element
@@ -561,7 +443,10 @@ __global__ void gpuRadixScatterSlot(const unsigned long long* __restrict__ d_key
 __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned winBase,
                           const unsigned long long* __restrict__ d_posHash,
                           const unsigned long long* __restrict__ d_sorted,
-                          const unsigned* __restrict__ d_slot,
+                          const unsigned* __restrict__ d_permA,
+                          const unsigned* __restrict__ d_permB,
+                          const unsigned* __restrict__ d_permC,
+                          unsigned nPasses,
                           const unsigned* __restrict__ d_table,
                           unsigned B, unsigned batchStart, unsigned windowSize,
                           unsigned totalPos,
@@ -577,11 +462,13 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
     __shared__ unsigned s_count[ZSTD_GPU_MAX_BATCH];
     if (threadIdx.x < B) s_count[threadIdx.x] = 0;
     __syncthreads();
-    /* The thread index is the in-batch position t, so the d_posHash/d_slot
-     * reads and the d_cand writes are sequential (coalesced). The row
-     * predecessor is a random d_sorted read (j = d_slot[t]); that is the
-     * rnd-data cost, but the coalesced d_cand writes matter more on periodic
-     * data, where every position is a candidate. */
+    /* The thread index is the in-batch position t, so the d_posHash reads
+     * and the d_cand writes are sequential (coalesced). The row predecessor
+     * is a random d_sorted read at j = permC[permB[permA[t]]] (G31 : the
+     * permutation stores happen in input order inside the scatters, so they
+     * are coalesced too); the random perm/sorted reads are the rnd-data
+     * cost, but the coalesced d_cand writes matter more on periodic data,
+     * where every position is a candidate. */
     unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
     int isCand = 0;
     unsigned i = 0;
@@ -598,7 +485,15 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
          * separately. */
         unsigned q1 = 0; int hasQ1 = 0;
         {
-            unsigned const j = d_slot[t];
+            /* G31 : the sorted index = the composition of every pass's
+             * input-order permutation : j = permC[permB[permA[t]]], dropping
+             * the tail for fewer passes (single pass : j = permA[t]). Each
+             * perm array is stored by its own scatter's threads in INPUT
+             * order, so every store is coalesced; only permA[t] is a
+             * sequential read here - the rest are random 4-byte reads. */
+            unsigned j = d_permA[t];
+            if (nPasses > 1) j = d_permB[j];
+            if (nPasses > 2) j = d_permC[j];
             if (j > 0) {
                 unsigned long long const prev = d_sorted[j - 1];
                 unsigned const prevAbs = (unsigned)(prev >> 32);
@@ -948,7 +843,7 @@ size_t ZSTD_estimateGpuMatchFinderMemory(
         bytes += (size_t)ZSTD_GPU_DEPTH * (ZSTD_GPU_WINDOW_MAX + (size_t)2 * B * ZSTD_GPU_BLOCKSIZE); /* ring window, one buffer per pipeline slot (G26) */
         bytes += (size_t)(1u << hashLog) * 4;                              /* table */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8;                       /* keyA (row array) */
-        bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 4;                       /* slot */
+        bytes += (size_t)3 * B * ZSTD_GPU_BLOCKSIZE * 4;                   /* permA/B/C (G31) */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8;                       /* posHash */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8;                       /* keyB (radix ping-pong, G27) */
         {
@@ -1015,6 +910,10 @@ size_t ZSTD_createGpuMatchFinder(
          * B blocks of BLOCKSIZE bytes, one CUDA block per ZSTD_GPU_THREADS
          * positions. */
         mf->nPasses = ZSTD_gpuRadixPlan(mf->hashLog, mf->passBits, &mf->maxBins);
+        /* G31 : the permutation chain holds at most 3 levels (one scatter
+         * store per pass). hashLog <= 27 -> np <= 3 ; a larger hashLog
+         * would need a d_table beyond any sane allocation anyway. */
+        if (mf->nPasses > 3) goto fail;
         mf->nBlocksMax = mf->B * (ZSTD_GPU_BLOCKSIZE / ZSTD_GPU_THREADS);
 
         /* ---- Device buffers ---- */
@@ -1039,7 +938,9 @@ size_t ZSTD_createGpuMatchFinder(
             size_t const npos = (size_t)mf->B * ZSTD_GPU_BLOCKSIZE;   /* max valid positions per batch */
             if (cudaMalloc(&mf->d_keyA, npos * 8) != cudaSuccess) goto fail;
             if (cudaMalloc(&mf->d_keyB, npos * 8) != cudaSuccess) goto fail;
-            if (cudaMalloc(&mf->d_slot, npos * 4) != cudaSuccess) goto fail;
+            if (cudaMalloc(&mf->d_permA, npos * 4) != cudaSuccess) goto fail;
+            if (cudaMalloc(&mf->d_permB, npos * 4) != cudaSuccess) goto fail;
+            if (cudaMalloc(&mf->d_permC, npos * 4) != cudaSuccess) goto fail;
             if (cudaMalloc(&mf->d_posHash, npos * 8) != cudaSuccess) goto fail;
             {
                 /* G30 : scratch rows are maxBins wide (was fixed 256). */
@@ -1164,7 +1065,9 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->d_table) cudaFree(gpuMF->d_table);
     if (gpuMF->d_keyA) cudaFree(gpuMF->d_keyA);
     if (gpuMF->d_keyB) cudaFree(gpuMF->d_keyB);
-    if (gpuMF->d_slot) cudaFree(gpuMF->d_slot);
+    if (gpuMF->d_permA) cudaFree(gpuMF->d_permA);
+    if (gpuMF->d_permB) cudaFree(gpuMF->d_permB);
+    if (gpuMF->d_permC) cudaFree(gpuMF->d_permC);
     if (gpuMF->d_posHash) cudaFree(gpuMF->d_posHash);
     if (gpuMF->d_blockHist) cudaFree(gpuMF->d_blockHist);
     if (gpuMF->d_blockStartLocal) cudaFree(gpuMF->d_blockStartLocal);
@@ -1451,8 +1354,9 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
              * closest previous same-hash position and the compressed output
              * is bit-identical across runs (G26 finding 2 root-caused the
              * counting sort's cross-warp atomicAdd order as the culprit).
-             * G28 : the last pass (gpuRadixScatterSlot) inverts the
-             * permutation into d_slot itself. G29 : the digit-0 histogram
+             * G31 : every pass records its own input-order permutation
+             * (d_permA/B/C) - the scattered d_slot store is gone. G29 :
+             * the digit-0 histogram
              * rides in fillHist (its output is position-ordered, so its
              * per-block counts are exactly what pass 0's scans describe) -
              * one kernel fewer per batch. Later passes keep the standalone
@@ -1497,21 +1401,18 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                         (unsigned*)gpuMF->d_groupTotal, bins, nRG,
                         (unsigned*)gpuMF->d_digitTotal, (unsigned*)gpuMF->d_digitStart,
                         (unsigned*)gpuMF->d_groupPrefix);
-                    if (pass + 1 < gpuMF->nPasses) {
-                        gpuRadixScatter<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
-                            cur, bitOffset, digitMask, bins, totalPos,
-                            (unsigned*)gpuMF->d_digitStart, (unsigned*)gpuMF->d_groupPrefix,
-                            (unsigned*)gpuMF->d_blockStartLocal, nxt);
-                    } else {
-                        /* G28 : the last pass fuses the slot inversion
-                         * (gpuRecordSlot's job) into the scatter. */
-                        gpuRadixScatterSlot<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
-                            cur, bitOffset, digitMask, bins, totalPos,
-                            (unsigned*)gpuMF->d_digitStart, (unsigned*)gpuMF->d_groupPrefix,
-                            (unsigned*)gpuMF->d_blockStartLocal, nxt,
-                            (unsigned*)gpuMF->d_blockMeta[buf], count,
-                            (unsigned*)gpuMF->d_slot);
-                    }
+                    /* G31 : every pass is the plain stable scatter and
+                     * records its own permutation in INPUT order (coalesced
+                     * stores) : pass p writes d_perm{A,B,C}[inputIdx] = dst.
+                     * The search composes them : j = permC[permB[permA[t]]].
+                     * nPasses <= 3 (init refuses more). */
+                    unsigned* const permOut = (pass == 0) ? (unsigned*)gpuMF->d_permA
+                                            : (pass == 1) ? (unsigned*)gpuMF->d_permB
+                                            : (unsigned*)gpuMF->d_permC;
+                    gpuRadixScatter<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
+                        cur, bitOffset, digitMask, bins, totalPos,
+                        (unsigned*)gpuMF->d_digitStart, (unsigned*)gpuMF->d_groupPrefix,
+                        (unsigned*)gpuMF->d_blockStartLocal, nxt, permOut);
                     bitOffset += gpuMF->passBits[pass];
                     /* Swap - but never recycle d_posHash as a scatter target
                      * (the search reads it) : after the first pass the
@@ -1526,10 +1427,10 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 sortedRow = cur;
             }
             gpuProfRec(gpuMF, buf, 5, gpuMF->stream);
-            /* G28 : the recordSlot phase is gone - the last radix pass
-             * (gpuRadixScatterSlot) fused the inversion in, so it is
-             * measured inside the radix bucket. Profile slot 6/7 stays
-             * unrecorded (the report shows 0.0000 for it). */
+            /* G31 : the recordSlot phase and the fused d_slot inversion are
+             * gone - the permutation rides along the plain scatters in input
+             * order (d_permA/B/C, coalesced stores). Profile slot 6/7
+             * stays unrecorded (the report shows 0.0000 for it). */
 
             /* G23.3 : the d_cand clear is fused into gpuSearch (every valid
              * position writes its own slot), so the 16 MB-per-batch memset is
@@ -1543,7 +1444,10 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
                 (unsigned long long*)gpuMF->d_posHash,
                 sortedRow,
-                (unsigned*)gpuMF->d_slot,
+                (unsigned*)gpuMF->d_permA,
+                (unsigned*)gpuMF->d_permB,
+                (unsigned*)gpuMF->d_permC,
+                gpuMF->nPasses,
                 (unsigned*)gpuMF->d_table,
                 count, gpuMF->framePos, gpuMF->windowSize, totalPos,
                 (unsigned*)gpuMF->d_cand, (unsigned*)gpuMF->d_nbCand);

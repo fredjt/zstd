@@ -4,16 +4,18 @@
  * Compiles the CUDA match-finder translation unit directly and exercises the
  * G29/G30 pipeline - gpuFillHist (fusing the digit-0 histogram) +
  * gpuRadixScanL1 / gpuRadixScanL2 / gpuRadixScatter (stable LSD over the
- * hash bits in G30's <= 9-bit passes) + gpuRadixScatterSlot (the last pass,
- * fusing the slot inversion) - against a host reference, for several sizes,
+ * hash bits in G30's <= 9-bit passes; G31 : the plain gpuRadixScatter also
+ * records the permutation in INPUT order - d_permA on pass 0, d_permB on the
+ * last pass) - against a host reference, for several sizes,
  * frame-block layouts (single and multi-block, offset absolute positions)
  * and hashLog values (4/14/17/18/22 - 1, 2 and 3 passes under G30).
  * Verifies :
  *   1. the sorted row array equals the host reference - rows grouped by
  *      hash ascending, each row in absolute-position order (the stability
  *      property q1 = d_sorted[j-1] relies on),
- *   2. d_slot (written by the fused last scatter) is the exact inverse
- *      permutation,
+ *   2. the G31 input-order permutation chain is the exact inverse
+ *      permutation : sorted[permC[permB[permA[t]]]] == key[t] (the chain
+ *      drops its tail for fewer passes),
  *   3. every fused histogram (fillHist's digit-0 and each scatter's
  *      next-digit) equals the standalone gpuRadixHist of the same digit,
  *      and the fused gpuFillHist reproduces d_posHash bit-exactly (G29),
@@ -68,12 +70,15 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
     unsigned* h_meta = (unsigned*) malloc(B * 2 * 4);
     unsigned long long* h_key = (unsigned long long*) malloc((size_t) n * 8);
     unsigned long long* h_sorted = (unsigned long long*) malloc((size_t) n2 * 8);
-    unsigned* h_slot = (unsigned*) malloc((size_t) n2 * 4);
+    unsigned* h_permA = (unsigned*) malloc((size_t) n2 * 4);
+    unsigned* h_permB = (unsigned*) malloc((size_t) n2 * 4);
+    unsigned* h_permC = (unsigned*) malloc((size_t) n2 * 4);
     unsigned* h_bhF = (unsigned*) malloc((size_t) nRB * maxBins * 4);   /* G29 : fused hist copy */
     unsigned* h_bhR = (unsigned*) malloc((size_t) nRB * maxBins * 4);   /* G29 : standalone reference */
     unsigned long long* h_ph = (unsigned long long*) malloc((size_t) n2 * 8);
     unsigned long long *d_posHash, *d_keyA, *d_keyB;
-    unsigned *d_bh, *d_bh_ref, *d_bsl, *d_gt, *d_gp, *d_dt, *d_ds, *d_slot, *d_meta;
+    unsigned *d_bh, *d_bh_ref, *d_bsl, *d_gt, *d_gp, *d_dt, *d_ds,
+             *d_permA, *d_permB, *d_permC, *d_meta;
     unsigned char* d_win;
     cudaMalloc(&d_posHash, (size_t) n2 * 8);
     cudaMalloc(&d_keyA, (size_t) n2 * 8);
@@ -84,7 +89,9 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
     cudaMalloc(&d_gp, (size_t) nRG * maxBins * 4);
     cudaMalloc(&d_dt, (size_t) maxBins * 4);
     cudaMalloc(&d_ds, (size_t) maxBins * 4);
-    cudaMalloc(&d_slot, (size_t) n2 * 4);
+    cudaMalloc(&d_permA, (size_t) n2 * 4);
+    cudaMalloc(&d_permB, (size_t) n2 * 4);
+    cudaMalloc(&d_permC, (size_t) n2 * 4);
     cudaMalloc(&d_meta, B * 2 * 4);
     cudaMalloc(&d_bh_ref, (size_t) nRB * maxBins * 4);
     cudaMalloc(&d_win, (size_t) n + 8);
@@ -162,12 +169,12 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
             gpuRadixHist<<<nRB, 256>>>(cur, bitOffset, digitMask, bins, n, d_bh);
         gpuRadixScanL1<<<nRG, bins>>>(d_bh, bins, nRB, d_bsl, d_gt);
         gpuRadixScanL2<<<1, bins>>>(d_gt, bins, nRG, d_dt, d_ds, d_gp);
-        if (pass + 1 < nPasses) {
-            gpuRadixScatter<<<nRB, 256>>>(cur, bitOffset, digitMask, bins, n, d_ds, d_gp, d_bsl, nxt);
-        } else {
-            gpuRadixScatterSlot<<<nRB, 256>>>(cur, bitOffset, digitMask, bins, n, d_ds, d_gp, d_bsl, nxt,
-                                              d_meta, B, d_slot);
-        }
+        /* G31 : every pass is the plain scatter and records its own
+         * input-order permutation (pass p -> perm{A,B,C}). */
+        unsigned* const permOut = (pass == 0) ? d_permA
+                                : (pass == 1) ? d_permB : d_permC;
+        gpuRadixScatter<<<nRB, 256>>>(cur, bitOffset, digitMask, bins, n, d_ds, d_gp, d_bsl,
+                                      nxt, permOut);
         bitOffset += passBits[pass];
         unsigned long long* const prev = cur;
         cur = nxt;
@@ -177,7 +184,9 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
     cudaDeviceSynchronize();
 
     cudaMemcpy(h_sorted, sorted, (size_t) n * 8, cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_slot, d_slot, (size_t) n * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_permA, d_permA, (size_t) n * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_permB, d_permB, (size_t) n * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_permC, d_permC, (size_t) n * 4, cudaMemcpyDeviceToHost);
     /* 1. host reference : rows by hash ascending, within a row absolute
      * position ascending (input order == position order, sort is stable). */
     {
@@ -202,18 +211,25 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
             }
         free(bucket); free(start); free(fill); free(ref);
     }
-    /* 2. slot inverse : sorted[slot[t]] == key[t] for every position. */
-    for (unsigned i = 0; i < n; i++)
-        if (h_sorted[h_slot[i]] != h_key[i]) {
-            if (fails < 6) printf("FAIL n=%u B=%u: slot[%u]=%u but sorted[slot]=%llu key=%llu\n",
-                                  n, B, i, h_slot[i], h_sorted[h_slot[i]], h_key[i]);
+    /* 2. G31 permutation chain : sorted[j[t]] == key[t] for every position,
+     * where j[t] = permB[permA[t]] (single pass : j[t] = permA[t]). */
+    for (unsigned i = 0; i < n; i++) {
+        unsigned j = h_permA[i];
+        if (nPasses > 1) j = h_permB[j];
+        if (nPasses > 2) j = h_permC[j];
+        if (h_sorted[j] != h_key[i]) {
+            if (fails < 6) printf("FAIL n=%u B=%u: j[%u]=%u but sorted[j]=%llu key=%llu\n",
+                                  n, B, i, j, h_sorted[j], h_key[i]);
             fails++;
         }
-    free(win); free(h_meta); free(h_key); free(h_sorted); free(h_slot);
+    }
+    free(win); free(h_meta); free(h_key); free(h_sorted);
+    free(h_permA); free(h_permB); free(h_permC);
     free(h_bhF); free(h_bhR); free(h_ph);
     cudaFree(d_posHash); cudaFree(d_keyA); cudaFree(d_keyB);
     cudaFree(d_bh); cudaFree(d_bh_ref); cudaFree(d_bsl); cudaFree(d_gt); cudaFree(d_gp);
-    cudaFree(d_dt); cudaFree(d_ds); cudaFree(d_slot); cudaFree(d_meta);
+    cudaFree(d_dt); cudaFree(d_ds); cudaFree(d_permA); cudaFree(d_permB);
+    cudaFree(d_permC); cudaFree(d_meta);
     cudaFree(d_win);
     if (fails) { printf("FAIL n=%u B=%u hashLog=%u: %d failures\n", n, B, hashLog, fails); }
     else printf("PASS n=%u B=%u hashLog=%u\n", n, B, hashLog);
