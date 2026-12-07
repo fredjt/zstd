@@ -487,3 +487,22 @@ Touch points (all in lib/compress/zstd_cuda_matchfinder.cu unless noted) :
      path!) G5 + frame md5.
   10. nsys before/after : scatterSlot unchanged (~784), one hist and one
       scatter instance per batch fewer, ScanL1 pass-0 ~158 us.
+
+G30 result (lever B shipped, 835f51ba8). ZSTD_gpuRadixPlan splits hashLog
+over ceil(hashLog/9) passes (<= 9 bits, widest first): 17 -> {9,8}, 18 ->
+{9,9}, 22 -> {8,8,6}, 24 -> {8,8,8}. Every radix kernel takes digitMask/
+bins; ScanL1/L2 launch with `bins` threads; scratch rows are maxBins wide
+(16 MB x2 at hashLog 17-18). Bit-identical by construction (stable LSD over
+all hash bits, any consecutive partition) and by measurement: frame md5
+889d4ac1... unchanged (3/3), G5 36/36, unit 10/10 on sm_86 AND sm_61.
+nsys per batch (16 MB rep): kernel total 2273 -> 2063 us (-9.2%);
+scatterSlot 784 -> 749 (unchanged within noise - lever A's scattered store
+dominates), scatter(pass 0, 512 bins) 236, ScanL1 172(512)+77(256), hist
+113, fillHist 126 -> 168 (512-bin digit 0), search/insert/greedy unchanged.
+The 3-pass -> 2-pass saving (~380) is partly eaten back (~194) by the
+surviving pass being 512 bins wide - the scan scratch traffic scales with
+bins. Next lever candidates if radix is attacked again: (a) shrink the
+512-bin scan cost via wider CUDA blocks (512 threads -> nBlocksMax halves),
+(b) lever A's side-stream hiding of the d_slot store, (c) B adaptivity
+(G11.2, still unimplemented). DEVBOX0 note: nvcc 12.9 rejects gcc > 14 -
+unit tests there need -ccbin /usr/bin/g++-13.

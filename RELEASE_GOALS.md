@@ -938,3 +938,28 @@ reboot onto kernel 7.2.15 with no module built); repaired in place by
 pinning the nvidia packages to 580.196.11-1 (last Pascal branch) and
 rebuilding the proprietary DKMS for the running kernel. Recipe in
 unsloth-tmp/DEV_MACHINE.md.
+
+**G30 status (2026-12-07, RTX 3060 + DEVBOX0, HEAD `835f51ba8`).** Lever B
+from the G30 profile (doc/gpu_poc_notes.md): the radix now runs
+ceil(hashLog/9) LSD passes of <= 9 bits (ZSTD_gpuRadixPlan, widest first)
+instead of ceil(hashLog/8) 8-bit ones, so hashLog 17-18 - levels 1-5 - sort
+in TWO passes ({9,8} / {9,9}) instead of three. Any stable partition of the
+same bits in consecutive LSB-first groups yields the identical final order,
+so the frame is bit-identical by construction; kernels take digitMask/bins,
+the scans launch with `bins` threads, and the scan scratch rows are maxBins
+wide (16 MB each at hashLog 17-18, was 8). Verified: 16 MB rep --gpu -3
+frame md5 889d4ac1... == the 3-pass reference (3/3 runs, csize 1483),
+roundtrip + rnd 4 MB determinism OK, levels 1/5/9 OK, G5 36/36 (device 1),
+gpu_sort_test 10/10 (adds the {9,9} case; 1-, 2- and 3-pass schemes all
+covered). Measured (nsys, 16 MB rep): kernel time 2273 -> 2063 us/batch
+(-9.2%), radix bucket 1632 -> 1365 (-267): the dropped pass saved hist 114
++ scatter 177 + scans ~89, the surviving 512-bin pass 0 costs back ~194
+(scatter +59, scanL1 +93, fillHist +42); scatterSlot is unchanged within
+noise (749 vs 784 - the scattered d_slot store dominates it, lever A).
+
+sm_61 verified on DEVBOX0 (HEAD `835f51ba8`): gpu_sort_test 10/10 (the
+pre-Volta O(T^2) rank path with the 512-entry s_digit), G5 36/36,
+determinism (rep 3/3, rnd 2/2) + roundtrip byte-exact, frame bit-identical
+to the sm_86 reference (md5 889d4ac1..., csize 1483), no GPU Xids. Note:
+unit tests there need `-ccbin /usr/bin/g++-13` (CUDA 12.9 nvcc rejects
+gcc > 14 headers).
