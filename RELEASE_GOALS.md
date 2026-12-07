@@ -963,3 +963,29 @@ determinism (rep 3/3, rnd 2/2) + roundtrip byte-exact, frame bit-identical
 to the sm_86 reference (md5 889d4ac1..., csize 1483), no GPU Xids. Note:
 unit tests there need `-ccbin /usr/bin/g++-13` (CUDA 12.9 nvcc rejects
 gcc > 14 headers).
+
+**G31 status (2026-12-07, RTX 3060 + DEVBOX0, HEAD `e3a39ab68`).** Lever A
+from the G30 profile - the scattered d_slot store (position-indexed 4-byte
+writes, ~0.6 ms/batch of DRAM read-modify-write even fused into the last
+pass): every pass's scatter now records its OWN permutation in INPUT order
+(`d_perm{A,B,C}[inputIdx] = dst` through the scatter's own threads - fully
+coalesced), and the search composes the chain, `j = permC[permB[permA[t]]]`
+(nPasses <= 3 enforced at init; single pass uses permA alone). Two rejected
+routes, recorded so they are not retried blindly: (1) recomputing j in the
+search from the last pass's scan state - only locally derivable for a
+single-pass radix, because a multi-pass rank runs over the INTERMEDIATE
+layout, not position order (the unit test failed every multi-pass case
+otherwise); (2) a sorted-order search (thread u reads the adjacent
+d_sorted[u-1] as the row predecessor, eliminating the permutation entirely)
+- radix did drop 1.64 -> 0.77 ms, but the search regressed 0.28 -> 1.21 ms
+on row-strided window-prefilter reads and scattered d_cand writes: a net
+LOSS (it stayed bit-identical, so the numbers are trustworthy). Measured
+(nsys, 16 MB rep): kernel time 2063 -> 1546 us/batch (-25.0%); the
+scatter+slot bucket ~950 -> 449 us (2 passes x 225), search 282 -> 316 us
+(+34, the chain reads). Verified: sm_86 - rep frame md5 889d4ac1... == the
+reference (3/3 runs, csize 1483), roundtrip + -t OK, level 9 deterministic
+(2/2), G5 36/36 (device 1), gpu_sort_test 10/10 (check 2 now verifies the
+chain invariant sorted[permC[permB[permA[t]]]] == key[t] across 1-, 2- and
+3-pass cases). sm_61 verified on DEVBOX0 (HEAD `e3a39ab68`):
+gpu_sort_test 10/10 (pre-Volta O(T^2) rank path), G5 36/36, rep 3/3
+bit-identical to the sm_86 reference, roundtrip byte-exact, no GPU Xids.
