@@ -326,3 +326,13 @@ bit-identical and deterministic. G29 candidate: re-attempt hist fusion only
 after the nondeterminism is root-caused (suspect : the fused write-back
 interacting with the next pass's scanL1 read of d_blockHist, or an
 atomic/s_membar subtlety under extreme digit skew).
+
+sm_61 verified (DEVBOX0, GTX 1050 Ti, HEAD `8ae2c4707`): G5 36/36,
+16 MB rep bit-identical across 3/3 runs + 4 MB rnd 2/2 (one md5 each),
+roundtrip byte-exact (REP_RT_OK / RND_RT_OK); GPU csize 1483 vs cpu 1609
+on 16 MB rep. Cross-architecture: the same 16 MB input (md5
+`2abe52b3...`) compressed on the RTX 3060 (sm_86) and on the GTX 1050 Ti
+(sm_61) yields the identical frame (md5 `889d4ac1...`, csize 1483 both) -
+the fused gpuRadixScatterSlot is architecture-independent, pre-Volta path
+included. Wall-clock on the dev box: ~0.21 s per 16 MB rep compress
+(~77 MB/s incl. process start; the +17% figure is the 3060 bench).

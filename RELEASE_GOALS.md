@@ -913,3 +913,8 @@ was implemented and then REVERTED: it introduced output nondeterminism on
 periodic data (compute-sanitizer flags a downstream gpuGreedy race but not
 the radix kernels themselves, so the race is subtle and not yet root-
 caused). The histograms stay standalone. Hist fusion is a G29 candidate.
+
+sm_61 verified on DEVBOX0 (HEAD `8ae2c4707`): G5 36/36, determinism (rep
+3/3, rnd 2/2) + roundtrip byte-exact, and the RTX 3060 (sm_86) frame is
+bit-identical to the GTX 1050 Ti (sm_61) frame - same md5, csize 1483
+both (gpu 1483 vs cpu 1609).
