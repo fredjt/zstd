@@ -197,11 +197,15 @@ struct ZSTD_GpuMatchFinder_s {
 
     cudaStream_t stream;              /**< compute stream */
     cudaStream_t copyStream;          /**< window slide + H2D stream */
-    cudaStream_t d2hStream;           /**< result D2H stream (kept off copyStream
-                                       *  so the next batch's slide/H2D is not
-                                       *  ordered behind the current batch's
-                                       *  compute - FIFO would serialise the
-                                       *  pipeline and kill the G10 overlap) */
+    cudaStream_t d2hStream;           /**< result D2H stream (kept off copyStream so
+                                           the next batch's slide/H2D is not ordered
+                                           behind the current batch's compute - FIFO
+                                           would serialise the pipeline and kill the
+                                           G10 overlap) */
+    cudaStream_t d2hMetaStream;       /**< G32: carries only the per-batch nbSeq D2H;
+                                           kept off d2hStream so a later batch's
+                                           evCompute wait cannot queue ahead of this
+                                           batch's sequence D2Hs (G32). */
     cudaEvent_t evH2d[ZSTD_GPU_DEPTH];
     cudaEvent_t evCompute[ZSTD_GPU_DEPTH];
     cudaEvent_t evD2H[ZSTD_GPU_DEPTH];

@@ -991,6 +991,7 @@ size_t ZSTD_createGpuMatchFinder(
         if (cudaStreamCreateWithFlags(&mf->stream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
         if (cudaStreamCreateWithFlags(&mf->copyStream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
         if (cudaStreamCreateWithFlags(&mf->d2hStream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
+        if (cudaStreamCreateWithFlags(&mf->d2hMetaStream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
         for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
             if (cudaEventCreateWithFlags(&mf->evH2d[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
             if (cudaEventCreateWithFlags(&mf->evCompute[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
@@ -1059,6 +1060,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->stream) cudaStreamSynchronize(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamSynchronize(gpuMF->copyStream);
     if (gpuMF->d2hStream) cudaStreamSynchronize(gpuMF->d2hStream);
+    if (gpuMF->d2hMetaStream) cudaStreamSynchronize(gpuMF->d2hMetaStream);
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->d_window[b]) cudaFree(gpuMF->d_window[b]);
     }
@@ -1093,6 +1095,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->stream) cudaStreamDestroy(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamDestroy(gpuMF->copyStream);
     if (gpuMF->d2hStream) cudaStreamDestroy(gpuMF->d2hStream);
+    if (gpuMF->d2hMetaStream) cudaStreamDestroy(gpuMF->d2hMetaStream);
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->evH2d[b]) cudaEventDestroy(gpuMF->evH2d[b]);
         if (gpuMF->evCompute[b]) cudaEventDestroy(gpuMF->evCompute[b]);
@@ -1491,14 +1494,14 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
          * compute and serialise the pipeline (G10's H2D/compute overlap would
          * be dead). The wait/event chain below only orders the D2H after the
          * compute that produced it. */
-        if (cudaStreamWaitEvent(gpuMF->d2hStream, gpuMF->evCompute[buf], 0) != cudaSuccess)
+        if (cudaStreamWaitEvent(gpuMF->d2hMetaStream, gpuMF->evCompute[buf], 0) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
         gpuProfRec(gpuMF, buf, 14, gpuMF->d2hStream);
         if (cudaMemcpyAsync(gpuMF->h_nbSeq[buf], gpuMF->d_nbSeq[buf],
                             (size_t)count * 4,
-                            cudaMemcpyDeviceToHost, gpuMF->d2hStream) != cudaSuccess)
+                            cudaMemcpyDeviceToHost, gpuMF->d2hMetaStream) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
-        if (cudaEventRecord(gpuMF->evNbSeq[buf], gpuMF->d2hStream) != cudaSuccess)
+        if (cudaEventRecord(gpuMF->evNbSeq[buf], gpuMF->d2hMetaStream) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
         gpuProfRec(gpuMF, buf, 15, gpuMF->d2hStream);
 
