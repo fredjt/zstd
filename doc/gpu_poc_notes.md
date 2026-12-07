@@ -429,3 +429,16 @@ device 0 and lvl_9/19_1mb fail on VRAM (128 MB window init at 289 MiB
 free). Both pass on device 1 - environmental, not code. ZSTD_GPU_PROFILE
 was itself broken since G28 (fixed in f0e9aa04d : unrecorded event pair 3
 latched cudaErrorInvalidResourceHandle into the next batch's launch check).
+
+G30 lever-A diagnostics (both negative, kept as record). (1) Streaming
+stores (__stcs) on the scattered d_slot and d_keysB writes: zero change
+(783.3 vs 783.7 us scatterSlot) - L2 policy is not the cost. (2) Throwaway
+build with the d_slot store guarded off: scatterSlot 784 -> 155 us, so
+~628 us (27.5% of all kernel time) IS the scattered 4 B store alone -
+2M partial-sector writes over an 8 MB array (> 3 MB L2) pay DRAM RMW.
+The inversion is scattered on one side or the other in every formulation
+(tried: input-order writes, gather form, predecessor-in-key, per-warp
+sector staging, smaller-B L2 residency) - none removes it without a
+deeper restructure (e.g. hiding it on a side stream under the next
+batch's radix, which needs the G26 event choreography extended to a
+third stream). Lever B (2-pass radix) is therefore G30.
