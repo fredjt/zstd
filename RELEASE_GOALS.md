@@ -989,3 +989,63 @@ chain invariant sorted[permC[permB[permA[t]]]] == key[t] across 1-, 2- and
 3-pass cases). sm_61 verified on DEVBOX0 (HEAD `e3a39ab68`):
 gpu_sort_test 10/10 (pre-Volta O(T^2) rank path), G5 36/36, rep 3/3
 bit-identical to the sm_86 reference, roundtrip byte-exact, no GPU Xids.
+
+## G32 : the nbSeq D2H was queued behind the NEXT batch's compute wait (committed 177e4a8bf)
+
+nsys on 16 MB rep -3 (RTX 3060, PCIe gen3 x16) root-caused the inter-batch
+GPU idle: submit() ordered the per-batch nbSeq D2H (64 B) on the shared
+d2hStream behind `cudaStreamWaitEvent(d2hStream, evCompute[buf])`. The next
+batch's submit enqueues that wait BEFORE waitBlock issues the batch's
+sequence D2Hs, so batch 0's 12B x16 D2Hs (issued at 1.65 ms) did not run
+until 3.38 ms - after batch 1's compute - and the host's
+EventSynchronize(evD2H) blocked 1.72 ms per batch. The host could not stage
+or submit ahead, and the GPU idled between batches (5.4 ms of gap per 8
+batches, incl. one 3.36 ms starvation gap).
+
+Fix: a dedicated `d2hMetaStream` carries submit's [wait evCompute -> 64 B
+nbSeq D2H -> evNbSeq record]. waitBlock's sequence D2Hs + evD2H stay on
+d2hStream, which is now touched only by waitBlock (host-synced per batch, so
+never queued behind a future wait).
+
+Result: bit-identical output (rep/rnd md5 unchanged), roundtrip OK. 16 MB
+gap total 5.4 -> 4.3 ms; B1-B3 spacing tightened ~0.4 ms each; the host
+unblocks ~1.7 ms/batch earlier (HOSTPROF wait 99 -> 93 us/block, now mostly
+legitimate GPU-bound waiting). End-to-end unchanged (16 MB 0.31-0.33 s,
+256 MB 0.62-0.64 s): the pacer is host per-batch work balanced against GPU
+compute, not D2H ordering alone.
+
+## G33 : pipeline depth 3 -> 4 (negative result, reverted)
+
+Hypothesis: the inFlight < DEPTH gate delays each submit so the batch's
+2 MB H2D (224 us pinned; ~9.4 GB/s is near the gen3 x16 limit) sits on the
+critical path at every boundary (gaps 135-384 us). DEPTH=4 verified live
+(buf cycles 0-3), bit-identical - but end-to-end unchanged (256 MB
+0.64-0.66 s vs 0.62-0.64 s, noise). Reverted.
+
+Refined root cause: slot count is not the pacing constraint. The host
+consumes one batch per ~1.8 ms (staging 17.8 us/block + legitimate GPU
+wait + encode) while GPU compute is 1.54 ms/batch; the host paces the
+system, and extra slots add latency buffering without raising the consume
+rate. Closing the remaining gap needs cheaper host per-batch work or
+cheaper GPU kernels (the 1.54 ms/batch floor: scatter 450 us, search
+316 us, scanL1 235 us, insert 189 us, fillHist 167 us, radixHist 114 us).
+
+## G32 investigation: profile findings worth keeping
+
+- Fixed cost ~0.30 s/process: 207 ms CUDA context init (the first
+  cudaMalloc) + ~12 ms cudaHostAlloc x9 + teardown. Irreducible in POC
+  scope; dominates files up to ~64 MB (16 MB wall 0.31 s vs ~40 ms
+  marginal).
+- Marginal throughput (rep -3): ~790-800 MiB/s vs CPU ~1830 MiB/s (256 MB:
+  GPU 0.63 s vs CPU 0.14 s). CPU wins on rep data at -3; GPU wins on rnd
+  (G19: 1197 vs ~497 MiB/s).
+- Per-batch GPU busy (2 MB): kernels 1541 us + H2D 226 us + D2D slide
+  ~25 us + memset ~1 us.
+- Unexplained anomaly 1: batch 1's copyStream ops enqueue at 0.49 ms but
+  run at 1.56 ms - idle copy engine, no pending wait, 1057 us
+  enqueue->start (all other H2Ds ~30 us); recurs post-G32 (1106 us).
+  One-off ~1 ms/frame; looks driver-level.
+- Unexplained anomaly 2: ~2.96 ms of pure host CPU work with zero CUDA API
+  calls between batch 3's result and batch 4's submit (pre- and post-G32
+  traces alike). Not seq processing (nb=1/block on rep), not staging
+  (17.8 us/block measured). One-off per frame.
