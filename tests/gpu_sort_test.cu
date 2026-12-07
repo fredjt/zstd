@@ -2,8 +2,9 @@
  * GPU stable-radix row-construction unit test (G27).
  *
  * Compiles the CUDA match-finder translation unit directly and exercises the
- * G28 pipeline - gpuRadixScanL1 / gpuRadixScanL2 / gpuRadixScatter (stable
- * LSD over the hash bits, each scatter fusing the NEXT pass's histogram) +
+ * G29 pipeline - gpuFillHist (fusing the digit-0 histogram) +
+ * gpuRadixScanL1 / gpuRadixScanL2 / gpuRadixScatter (stable LSD over the
+ * hash bits, each scatter fusing the NEXT pass's histogram) +
  * gpuRadixScatterSlot (the last pass, fusing the slot inversion) - against
  * a host reference, for several sizes, frame-block layouts (single and
  * multi-block, offset absolute positions) and hashLog values (4/14/17/22).
@@ -13,8 +14,9 @@
  *      property q1 = d_sorted[j-1] relies on),
  *   2. d_slot (written by the fused last scatter) is the exact inverse
  *      permutation,
- *   3. each scatter's fused histogram equals a standalone gpuRadixHist of
- *      the same digit (the G28 fusion is count-exact),
+ *   3. every fused histogram (fillHist's digit-0 and each scatter's
+ *      next-digit) equals the standalone gpuRadixHist of the same digit,
+ *      and the fused gpuFillHist reproduces d_posHash bit-exactly (G29),
  *   4. partially filled last CUDA blocks (totalPos % 256 != 0) behave -
  *     the deadlock class G27 hit when the full-mask __ballot_sync was
  *     placed inside if (active) instead of outside it.
@@ -55,12 +57,20 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
     unsigned const nRB = (n + 255) / 256;           /* CUDA blocks */
     unsigned const nRG = (nRB + 255) / 256;         /* groups of 256 blocks */
     unsigned char* win = (unsigned char*) calloc(n + 8, 1);   /* +8 : hash reads 4 */
+    /* G29 : fill with a pattern - all-zero content hashes every position
+     * to the same value (one degenerate row, blind to digit bugs); a
+     * varying pattern gives multi-digit histograms to the checks below. */
+    for (unsigned i = 0; i < n + 8; i++) win[i] = (unsigned char)(i * 31u + (i >> 5));
     unsigned* h_meta = (unsigned*) malloc(B * 2 * 4);
     unsigned long long* h_key = (unsigned long long*) malloc((size_t) n * 8);
     unsigned long long* h_sorted = (unsigned long long*) malloc((size_t) n2 * 8);
     unsigned* h_slot = (unsigned*) malloc((size_t) n2 * 4);
+    unsigned* h_bhF = (unsigned*) malloc((size_t) nRB * 256 * 4);   /* G29 : fused hist copy */
+    unsigned* h_bhR = (unsigned*) malloc((size_t) nRB * 256 * 4);   /* G29 : standalone reference */
+    unsigned long long* h_ph = (unsigned long long*) malloc((size_t) n2 * 8);
     unsigned long long *d_posHash, *d_keyA, *d_keyB;
-    unsigned *d_bh, *d_bsl, *d_gt, *d_gp, *d_dt, *d_ds, *d_slot, *d_meta;
+    unsigned *d_bh, *d_bh_ref, *d_bsl, *d_gt, *d_gp, *d_dt, *d_ds, *d_slot, *d_meta;
+    unsigned char* d_win;
     cudaMalloc(&d_posHash, (size_t) n2 * 8);
     cudaMalloc(&d_keyA, (size_t) n2 * 8);
     cudaMalloc(&d_keyB, (size_t) n2 * 8);
@@ -72,6 +82,8 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
     cudaMalloc(&d_ds, 256 * 4);
     cudaMalloc(&d_slot, (size_t) n2 * 4);
     cudaMalloc(&d_meta, B * 2 * 4);
+    cudaMalloc(&d_bh_ref, (size_t) nRB * 256 * 4);
+    cudaMalloc(&d_win, (size_t) n + 8);
 
     /* Frame-block layout : B blocks, block i contributes n_i = size_i - 7
      * positions at absolute bases meta[i] = FAKE_BASE + cum. */
@@ -90,19 +102,52 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
     for (unsigned i = 0; i < n; i++)
         h_key[i] = ((unsigned long long)(FAKE_BASE + i) << 32)
                  | (unsigned long long) test_hash(win + i, hashLog);
-    cudaMemcpy(d_posHash, h_key, (size_t) n * 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_win, win, (size_t) n + 8, cudaMemcpyHostToDevice);
 
-    /* G28 pipeline, ping-pong seeded exactly like
-     * ZSTD_gpuMatchFinder_nextBatch : the standalone gpuRadixHist per pass
-     * (the library's fillHist no longer fuses the digit-0 histogram), and
-     * the last pass is gpuRadixScatterSlot, which inverts into d_slot
-     * itself (the library's fused gpuRecordSlot replacement). */
+    /* G29 pipeline, mirroring ZSTD_gpuMatchFinder_nextBatch : the fused
+     * gpuFillHist (writes d_posHash AND the digit-0 histogram), then per
+     * pass ScanL1/ScanL2 + a scatter that fuses the NEXT digit's histogram
+     * into d_bh, and the fused last pass gpuRadixScatterSlot. The
+     * ping-pong is seeded exactly like the driver (d_posHash is never a
+     * scatter target). */
     int fails = 0;
+
+    /* 0a. the fused gpuFillHist must reproduce d_posHash bit-exactly
+     * (winBase = FAKE_BASE maps absolute positions onto win[]; mls = 4
+     * makes the library's gpuHash the same 32-bit multiply-shift as
+     * test_hash) and its fused digit-0 histogram must equal the
+     * standalone gpuRadixHist of digit 0. */
+    gpuFillHist<<<nRB, 256>>>(d_win, FAKE_BASE, d_meta, B, hashLog, 4,
+                              d_posHash, n, d_bh);
+    cudaMemcpy(h_ph, d_posHash, (size_t) n * 8, cudaMemcpyDeviceToHost);
+    for (unsigned i = 0; i < n; i++)
+        if (h_ph[i] != h_key[i]) {
+            if (fails < 3) printf("FAIL fillHist n=%u B=%u hashLog=%u: posHash[%u]=%llu ref=%llu\n",
+                                  n, B, hashLog, i, h_ph[i], h_key[i]);
+            fails++;
+        }
+    gpuRadixHist<<<nRB, 256>>>(d_posHash, 0, n, d_bh_ref);
+    cudaMemcpy(h_bhF, d_bh, (size_t) nRB * 256 * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_bhR, d_bh_ref, (size_t) nRB * 256 * 4, cudaMemcpyDeviceToHost);
+    for (unsigned i = 0; i < nRB * 256; i++)
+        if (h_bhF[i] != h_bhR[i]) {
+            if (fails < 6) printf("FAIL fillHist-hist n=%u B=%u hashLog=%u: digit0 hist[%u]=%u ref=%u\n",
+                                  n, B, hashLog, i, h_bhF[i], h_bhR[i]);
+            fails++;
+        }
+
     unsigned long long* cur = d_posHash;
     unsigned long long* nxt = d_keyB;
     for (unsigned pass = 0; pass < nPasses; pass++) {
         unsigned const bitOffset = pass * 8;
-        gpuRadixHist<<<nRB, 256>>>(cur, bitOffset, n, d_bh);
+        /* G29 : digit 0's histogram is fused into fillHist (checked above).
+         * Passes >= 1 histogram the PREVIOUS scatter's OUTPUT here - the
+         * layout this pass's scans describe. Fusing the next digit into the
+         * scatter itself would count the INPUT layout : same digit totals,
+         * wrong per-block split, and pass >= 1 scatters into holes (the
+         * bug this test caught - see the note above the radix kernels). */
+        if (pass > 0)
+            gpuRadixHist<<<nRB, 256>>>(cur, bitOffset, n, d_bh);
         gpuRadixScanL1<<<nRG, 256>>>(d_bh, nRB, d_bsl, d_gt);
         gpuRadixScanL2<<<1, 256>>>(d_gt, nRG, d_dt, d_ds, d_gp);
         if (pass + 1 < nPasses) {
@@ -152,9 +197,11 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
             fails++;
         }
     free(win); free(h_meta); free(h_key); free(h_sorted); free(h_slot);
+    free(h_bhF); free(h_bhR); free(h_ph);
     cudaFree(d_posHash); cudaFree(d_keyA); cudaFree(d_keyB);
-    cudaFree(d_bh); cudaFree(d_bsl); cudaFree(d_gt); cudaFree(d_gp);
+    cudaFree(d_bh); cudaFree(d_bh_ref); cudaFree(d_bsl); cudaFree(d_gt); cudaFree(d_gp);
     cudaFree(d_dt); cudaFree(d_ds); cudaFree(d_slot); cudaFree(d_meta);
+    cudaFree(d_win);
     if (fails) { printf("FAIL n=%u B=%u hashLog=%u: %d failures\n", n, B, hashLog, fails); }
     else printf("PASS n=%u B=%u hashLog=%u\n", n, B, hashLog);
     return fails;

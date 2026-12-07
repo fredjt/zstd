@@ -146,18 +146,24 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
                             const unsigned* __restrict__ d_blockMeta, unsigned B,
                             unsigned hashLog, unsigned mls,
                             unsigned long long* __restrict__ d_posHash,
-                            unsigned totalPos)
+                            unsigned totalPos,
+                            unsigned* __restrict__ d_blockHist)
 {
     /* G23.1 : the per-block metadata is cached in shared memory once per CUDA
      * block. The per-thread gpuBatchLocate walk over d_blockMeta was a chain
      * of dependent global loads (up to B iterations) executed by every thread;
      * the shared copy turns it into cheap shared-memory reads. */
     __shared__ unsigned s_meta[ZSTD_GPU_MAX_BATCH * 2];
+    /* G29 : digit-0 histogram, fused (design rules in the note above the
+     * radix kernels : zeroed by all threads, sync, guarded atomicAdd,
+     * sync, full-coverage unconditional write-back). */
+    __shared__ unsigned s_hist[256];
     {
         unsigned const nMeta = B * 2u;
         for (unsigned e = threadIdx.x; e < nMeta; e += blockDim.x)
             s_meta[e] = d_blockMeta[e];
     }
+    if (threadIdx.x < 256) s_hist[threadIdx.x] = 0u;
     __syncthreads();
 
     unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -169,7 +175,13 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
         gpuBatchLocate(s_meta, B, t, i, a, pib);
         h = gpuHash(d_window + (a - winBase), hashLog, mls);
         d_posHash[t] = ((unsigned long long)a << 32) | (unsigned long long)h;
+        /* G29 : digit 0 of the hash is its low 8 bits - counted right
+         * here, where the hash is in registers, so pass 0 needs no
+         * standalone gpuRadixHist re-read of the array this just wrote. */
+        atomicAdd(&s_hist[h & 255u], 1u);
     }
+    __syncthreads();
+    if (threadIdx.x < 256) d_blockHist[blockIdx.x * 256 + threadIdx.x] = s_hist[threadIdx.x];
 }
 
 /* ======================================================================== */
@@ -183,7 +195,7 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
 /* csize - flapped run to run on high-hit content).                         */
 /*                                                                          */
 /* The construction is the pre-G21 LSD radix over the hash bits, rebuilt on  */
-/* the G23.2 warp-aggregation technique, with the G28 fusions :              */
+/* the G23.2 warp-aggregation technique, with the G28/G29 fusions :          */
 /*   1. gpuFillHist packs (absPos,hash) per position into d_posHash, in      */
 /*      position order (thread t writes d_posHash[t]) AND fuses the first    */
 /*      pass's histogram (digit 0) into the same kernel - the G28 profile    */
@@ -194,16 +206,28 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
 /*      packed word. The absPos half is never touched : the input is already */
 /*      in position order and every pass is stable, so within a hash row the */
 /*      elements keep their input (position) order.                         */
-/*   3. Each pass is {gpuRadixHist, gpuRadixScanL1, gpuRadixScanL2,          */
-/*      scatter}. The scatter's local rank - the number of earlier input     */
+/*   3. Each pass is {gpuRadixHist?, gpuRadixScanL1, gpuRadixScanL2,         */
+/*      scatter}. G29 fuses ONLY the digit-0 histogram into gpuFillHist :    */
+/*      fillHist writes d_posHash in position order, so its per-CUDA-block   */
+/*      digit counts already describe the layout pass 0's scans need. The    */
+/*      scatter must NOT fuse the next digit's histogram (G29 first landed   */
+/*      exactly that; tests/gpu_sort_test.cu caught it pre-commit) : the     */
+/*      scatter permutes, so its input's per-block counts differ from its    */
+/*      output's. The digit TOTALS are identical - which is why a fused-vs-  */
+/*      standalone histogram check still passes - but blockStartLocal is a   */
+/*      prefix ACROSS blocks and must describe the OUTPUT layout the next    */
+/*      pass scatters from. Feeding it the input layout scatters pass >= 1   */
+/*      into holes and wild d_slot indices (an Xid 31 fault on DEVBOX0's     */
+/*      CLI run before the fix). Passes >= 1 keep the standalone             */
+/*      gpuRadixHist. G28's earlier "fuse each pass's histogram into the     */
+/*      previous scatter" attempt - the same input-vs-output layout bug -    */
+/*      is very likely the run-to-run nondeterminism logged and reverted     */
+/*      back then. The scatter's local rank - the number of earlier input    */
 /*      elements of the same CUDA block carrying the same digit - is         */
 /*      computed with __match_any_sync inside the warp and a per-warp count  */
 /*      array across warps. The pre-G21 code spent an O(blockDim^2) shared   */
 /*      loop here, which was most of the radix's 0.435 ms/batch. Both paths  */
 /*      are deterministic and input-order, so the sort is stable end to end. */
-/*      (G28 tried fusing each pass's histogram into the previous kernel's   */
-/*      scatter; that reintroduced a cross-run nondeterminism on periodic    */
-/*      data - see the G28 note below - so the histograms stay standalone.)  */
 /*   4. The LAST pass runs gpuRadixScatterSlot, which additionally inverts   */
 /*      the permutation into d_slot : the scatter knows the sorted index     */
 /*      (dst) and derives the position from the word's absPos half via the   */
@@ -219,7 +243,11 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
 /* ======================================================================== */
 
 /* Per-CUDA-block histogram of the current digit (8 bits). The counts are
- * order-insensitive, so this pass is deterministic by construction. */
+ * order-insensitive, so this pass is deterministic by construction.
+ * G29 : the driver skips this for pass 0 (gpuFillHist fuses digit 0) and
+ * launches it before every later pass's scans. It also remains the
+ * reference implementation : tests/gpu_sort_test.cu checks fillHist's
+ * fused digit-0 histogram against it, digit for digit. */
 __global__ void gpuRadixHist(const unsigned long long* __restrict__ d_keys,
                              unsigned bitOffset, unsigned totalPos,
                              unsigned* __restrict__ d_blockHist)
@@ -1354,16 +1382,20 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
              * closest previous same-hash position and the compressed output
              * is bit-identical across runs (G26 finding 2 root-caused the
              * counting sort's cross-warp atomicAdd order as the culprit).
-             * G28 : the digit-0 histogram rides in fillHist, each pass's
-             * histogram rides in the previous pass's scatter, and the last
-             * pass (gpuRadixScatterSlot) inverts the permutation into
-             * d_slot itself - three kernels fewer per batch. */
+             * G28 : the last pass (gpuRadixScatterSlot) inverts the
+             * permutation into d_slot itself. G29 : the digit-0 histogram
+             * rides in fillHist (its output is position-ordered, so its
+             * per-block counts are exactly what pass 0's scans describe) -
+             * one kernel fewer per batch. Later passes keep the standalone
+             * gpuRadixHist : the scatter's output layout differs from its
+             * input's, so only a post-scatter histogram describes it. */
             gpuProfRec(gpuMF, buf, 2, gpuMF->stream);
             gpuFillHist<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
                 (unsigned*)gpuMF->d_blockMeta[buf], count,
                 gpuMF->hashLog, gpuMF->mls,
-                (unsigned long long*)gpuMF->d_posHash, totalPos);
+                (unsigned long long*)gpuMF->d_posHash, totalPos,
+                (unsigned*)gpuMF->d_blockHist);   /* G29 : fused digit-0 hist */
             gpuProfRec(gpuMF, buf, 3, gpuMF->stream);
 
             gpuProfRec(gpuMF, buf, 4, gpuMF->stream);
@@ -1374,8 +1406,18 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 unsigned long long* nxt = (unsigned long long*)gpuMF->d_keyB;
                 for (unsigned pass = 0; pass < gpuMF->nPasses; pass++) {
                     unsigned const bitOffset = pass * 8;
-                    gpuRadixHist<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
-                        cur, bitOffset, totalPos, (unsigned*)gpuMF->d_blockHist);
+                    /* G29 : pass 0's digit-0 histogram is fused into
+                     * fillHist ; passes >= 1 re-histogram the previous
+                     * scatter's OUTPUT here. (Fusing the next digit into
+                     * the scatter itself counts the INPUT layout - the
+                     * totals match but the per-block split does not, and
+                     * blockStartLocal must describe the OUTPUT layout the
+                     * next pass scatters from. The unit test caught this
+                     * pre-commit : pass >= 1 scattered into holes.) */
+                    if (pass > 0)
+                        gpuRadixHist<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
+                            cur, bitOffset, totalPos,
+                            (unsigned*)gpuMF->d_blockHist);
                     gpuRadixScanL1<<<nRG, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                         (unsigned*)gpuMF->d_blockHist, grid,
                         (unsigned*)gpuMF->d_blockStartLocal, (unsigned*)gpuMF->d_groupTotal);

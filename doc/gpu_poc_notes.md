@@ -336,3 +336,49 @@ on 16 MB rep. Cross-architecture: the same 16 MB input (md5
 the fused gpuRadixScatterSlot is architecture-independent, pre-Volta path
 included. Wall-clock on the dev box: ~0.21 s per 16 MB rep compress
 (~77 MB/s incl. process start; the +17% figure is the 3060 bench).
+
+G29 : hist fusion re-attempted - fillHist digit-0 fusion LANDS, scatter
+fusion does not (and now we know why). The G28 note above logged a
+nondeterminism mystery; this session root-caused it. The unit test was
+hardened first: the old zero-filled window was degenerate (every position
+hashed identically, so multi-digit sorting was NEVER exercised), it now
+fills a pattern, checks the slot inverse permutation for every case, and
+verifies fillHist's fused digit-0 histogram against standalone
+gpuRadixHist. On that test the first G29 landing (BOTH fusions : fillHist
+digit-0 + scatter next-digit) failed loudly : pass >= 1 scattered into
+holes, wild d_slot indices (memcheck : invalid 4-byte write in
+gpuRadixScatterSlot; CLI : Xid 31 fault + 5 different md5s on periodic
+input).
+
+Root cause - semantic, not a race : a scatter permutes elements ACROSS
+CUDA blocks, so the per-block digit counts of its INPUT differ from those
+of its OUTPUT (the per-digit totals are identical). The next pass's
+blockStartLocal is a prefix ACROSS blocks and must describe the layout
+the next pass scatters FROM - i.e. the scatter's output. Fusing the
+next-digit histogram into the scatter counts the input layout: same
+totals, wrong per-block split, corrupted scans from pass 1 on. (The
+fused-vs-standalone histogram check passed because its reference read the
+same input array - it validated the wrong pair.) This is also G28's
+mystery : the OOB d_slot writes landed in adjacent VALID allocations
+(invisible to memcheck) whose contents varied run to run - "nondeterminism
+on periodic data", no race racecheck could see.
+
+Fix shipped : gpuRadixScatter reverts to the G28 7-arg form; passes >= 1
+keep the standalone gpuRadixHist (launched on the previous scatter's
+output). fillHist KEEPS the digit-0 fusion - it writes d_posHash in
+position order, so its per-block counts already describe pass 0's layout,
+and the fusion is exactly right there. Net : one standalone hist launch
+saved per batch (~0.11 ms at 16 MB), plus the hardening above. Unit
+test 9/9 including the 1M x B=5 multi-group case. The kernel-header note
+now documents the input-vs-output layout rule so the fusion is not
+re-attempted blindly.
+
+Verified (studio RTX 3060, worktree build of the G29 commit and of the
+G28 control fdbb37388, 16 MB rep input md5 2abe52b3...) : G29 compresses
+5/5 to a single frame md5 889d4ac1..., csize 1483 - bit-identical to the
+G28 reference frame; rep and 16 MB rnd roundtrips byte-exact; no new
+Xids. The G28 control build yields the same frame, so the fusion is
+output-neutral on real data. Environment note : device 0 (RTX 3070)
+refuses GPU init in fresh worktree builds after the Xid 13/43 storm the
+broken probes caused earlier the same day; all verification ran on
+device 1 (RTX 3060), the reference GPU.
