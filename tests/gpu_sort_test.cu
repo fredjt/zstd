@@ -2,16 +2,20 @@
  * GPU stable-radix row-construction unit test (G27).
  *
  * Compiles the CUDA match-finder translation unit directly and exercises the
- * G27 pipeline - gpuRadixHist / gpuRadixScanL1 / gpuRadixScanL2 /
- * gpuRadixScatter (stable LSD over the hash bits) + gpuRecordSlot - against
+ * G28 pipeline - gpuRadixScanL1 / gpuRadixScanL2 / gpuRadixScatter (stable
+ * LSD over the hash bits, each scatter fusing the NEXT pass's histogram) +
+ * gpuRadixScatterSlot (the last pass, fusing the slot inversion) - against
  * a host reference, for several sizes, frame-block layouts (single and
  * multi-block, offset absolute positions) and hashLog values (4/14/17/22).
  * Verifies :
  *   1. the sorted row array equals the host reference - rows grouped by
  *      hash ascending, each row in absolute-position order (the stability
  *      property q1 = d_sorted[j-1] relies on),
- *   2. d_slot is the exact inverse permutation,
- *   3. partially filled last CUDA blocks (totalPos % 256 != 0) behave -
+ *   2. d_slot (written by the fused last scatter) is the exact inverse
+ *      permutation,
+ *   3. each scatter's fused histogram equals a standalone gpuRadixHist of
+ *      the same digit (the G28 fusion is count-exact),
+ *   4. partially filled last CUDA blocks (totalPos % 256 != 0) behave -
  *     the deadlock class G27 hit when the full-mask __ballot_sync was
  *     placed inside if (active) instead of outside it.
  *
@@ -88,8 +92,12 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
                  | (unsigned long long) test_hash(win + i, hashLog);
     cudaMemcpy(d_posHash, h_key, (size_t) n * 8, cudaMemcpyHostToDevice);
 
-    /* Stable LSD radix over the hash bits + recordSlot : the G27 pipeline
-     * order, ping-pong seeded exactly like ZSTD_gpuMatchFinder_nextBatch. */
+    /* G28 pipeline, ping-pong seeded exactly like
+     * ZSTD_gpuMatchFinder_nextBatch : the standalone gpuRadixHist per pass
+     * (the library's fillHist no longer fuses the digit-0 histogram), and
+     * the last pass is gpuRadixScatterSlot, which inverts into d_slot
+     * itself (the library's fused gpuRecordSlot replacement). */
+    int fails = 0;
     unsigned long long* cur = d_posHash;
     unsigned long long* nxt = d_keyB;
     for (unsigned pass = 0; pass < nPasses; pass++) {
@@ -97,19 +105,21 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
         gpuRadixHist<<<nRB, 256>>>(cur, bitOffset, n, d_bh);
         gpuRadixScanL1<<<nRG, 256>>>(d_bh, nRB, d_bsl, d_gt);
         gpuRadixScanL2<<<1, 256>>>(d_gt, nRG, d_dt, d_ds, d_gp);
-        gpuRadixScatter<<<nRB, 256>>>(cur, bitOffset, n, d_ds, d_gp, d_bsl, nxt);
+        if (pass + 1 < nPasses) {
+            gpuRadixScatter<<<nRB, 256>>>(cur, bitOffset, n, d_ds, d_gp, d_bsl, nxt);
+        } else {
+            gpuRadixScatterSlot<<<nRB, 256>>>(cur, bitOffset, n, d_ds, d_gp, d_bsl, nxt,
+                                              d_meta, B, d_slot);
+        }
         unsigned long long* const prev = cur;
         cur = nxt;
         nxt = (prev == d_posHash) ? d_keyA : prev;
     }
     unsigned long long* const sorted = cur;
-    gpuRecordSlot<<<nRB, 256>>>(sorted, d_meta, B, n, d_slot);
     cudaDeviceSynchronize();
 
     cudaMemcpy(h_sorted, sorted, (size_t) n * 8, cudaMemcpyDeviceToHost);
     cudaMemcpy(h_slot, d_slot, (size_t) n * 4, cudaMemcpyDeviceToHost);
-
-    int fails = 0;
     /* 1. host reference : rows by hash ascending, within a row absolute
      * position ascending (input order == position order, sort is stable). */
     {

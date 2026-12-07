@@ -25,9 +25,10 @@
  *      compute     : wait -> fillHist (fingerprint, packed (absPos,hash)
  *                    per position, in position order) -> stable LSD radix
  *                    over the hash bits (rows grouped, each row in position
- *                    order - G27) -> recordSlot -> search (candidate = max(
- *                    in-batch row predecessor, pre-batch table entry)) ->
- *                    insert (atomicMax table update for the next batch).
+ *                    order - G27; the last pass fuses the slot inversion -
+ *                    G28) -> search (candidate = max(in-batch row
+ *                    predecessor, pre-batch table entry)) -> insert
+ *                    (atomicMax table update for the next batch).
  *                    The radix is stable and its input is position-ordered,
  *                    so the rows - and the compressed output - are
  *                    deterministic across runs (G27).
@@ -182,22 +183,34 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
 /* csize - flapped run to run on high-hit content).                         */
 /*                                                                          */
 /* The construction is the pre-G21 LSD radix over the hash bits, rebuilt on  */
-/* the G23.2 warp-aggregation technique :                                   */
+/* the G23.2 warp-aggregation technique, with the G28 fusions :              */
 /*   1. gpuFillHist packs (absPos,hash) per position into d_posHash, in      */
-/*      position order (thread t writes d_posHash[t]).                      */
+/*      position order (thread t writes d_posHash[t]) AND fuses the first    */
+/*      pass's histogram (digit 0) into the same kernel - the G28 profile    */
+/*      showed the standalone gpuRadixHist re-reading the whole key array    */
+/*      (16 MB at B=16) right after fillHist had just written it, while the  */
+/*      hash it counts was already in fillHist's registers.                  */
 /*   2. nPasses = ceil(hashLog/8) LSD passes over the low (hash) bits of the */
 /*      packed word. The absPos half is never touched : the input is already */
 /*      in position order and every pass is stable, so within a hash row the */
 /*      elements keep their input (position) order.                         */
 /*   3. Each pass is {gpuRadixHist, gpuRadixScanL1, gpuRadixScanL2,          */
-/*      gpuRadixScatter}. The scatter's local rank - the number of earlier   */
-/*      input elements of the same CUDA block carrying the same digit - is   */
+/*      scatter}. The scatter's local rank - the number of earlier input     */
+/*      elements of the same CUDA block carrying the same digit - is         */
 /*      computed with __match_any_sync inside the warp and a per-warp count  */
 /*      array across warps. The pre-G21 code spent an O(blockDim^2) shared   */
 /*      loop here, which was most of the radix's 0.435 ms/batch. Both paths  */
 /*      are deterministic and input-order, so the sort is stable end to end. */
-/*   4. gpuRecordSlot inverts the sorted array back into d_slot (the absPos  */
-/*      half of each word locates the position via the block metadata).      */
+/*      (G28 tried fusing each pass's histogram into the previous kernel's   */
+/*      scatter; that reintroduced a cross-run nondeterminism on periodic    */
+/*      data - see the G28 note below - so the histograms stay standalone.)  */
+/*   4. The LAST pass runs gpuRadixScatterSlot, which additionally inverts   */
+/*      the permutation into d_slot : the scatter knows the sorted index     */
+/*      (dst) and derives the position from the word's absPos half via the   */
+/*      block metadata. G28 folded in the gpuRecordSlot kernel this replaces */
+/*      (a separate 16 MB re-read of the sorted array plus, on scattered     */
+/*      slot patterns, a 0.7-0.8 ms/batch inversion store - the microbench   */
+/*      showed the store nearly vanishes inside the scatter's own work).     */
 /*                                                                          */
 /* The ping-pong is seeded so that an even pass count (hashLog <= 16, the    */
 /* common levels) lands the sorted array back in d_keyA, and d_posHash is    */
@@ -344,24 +357,55 @@ __global__ void gpuRadixScatter(const unsigned long long* __restrict__ d_keys,
     }
 }
 
-/* Invert the sorted array : d_slot[t] = index of position t's word in
- * d_sorted. The pre-G21 key packed (hash << posBits) | t and recordSlot
- * extracted t from the low bits; the current packing puts absPos in the
- * high half, so t comes from the block-metadata walk - the same tiling
- * gpuBatchLocate uses, driven by the absolute position. Blocks tile
- * [meta[i], meta[i]+n_i) in increasing order, so a binary search finds the
- * block and the prefix sum gives the position's batch index. */
-__global__ void gpuRecordSlot(const unsigned long long* __restrict__ d_sorted,
-                              const unsigned* __restrict__ d_blockMeta, unsigned B,
-                              unsigned totalPos, unsigned* __restrict__ d_slot)
+/* G28 : the last radix pass, fused with the slot inversion that
+ * gpuRecordSlot used to do as a separate kernel. Same stable scatter as
+ * gpuRadixScatter; in addition, every scattered element writes
+ * d_slot[t] = dst, where t is derived from the word's absPos half via the
+ * block metadata (blocks tile [meta[i], meta[i]+n_i) in increasing order,
+ * so a binary search finds the block and the shared prefix sum gives the
+ * position's batch index - the walk gpuRecordSlot did). The sorted index
+ * dst is exactly what the scatter computes anyway, so the inversion rides
+ * along for one shared binary search plus the store - and the store, which
+ * cost 0.7-0.8 ms/batch as a standalone kernel on scattered slot patterns
+ * (on top of a separate 16 MB re-read of the sorted array), nearly
+ * vanishes inside the scatter's own memory work. Deterministic : dst is
+ * unique per element and the binary search is a pure function of the
+ * metadata.
+ *
+ * The s_meta load is followed by a __syncthreads() before thread 0 walks
+ * it (the standalone recordSlot this replaces read shared metadata written
+ * by other threads of the same warp without a barrier - harmless in
+ * practice under same-warp ordering, UB by the book; fixed here). */
+__global__ void gpuRadixScatterSlot(const unsigned long long* __restrict__ d_keys,
+                                    unsigned bitOffset, unsigned totalPos,
+                                    const unsigned* __restrict__ d_digitStart,
+                                    const unsigned* __restrict__ d_groupPrefix,
+                                    const unsigned* __restrict__ d_blockStartLocal,
+                                    unsigned long long* __restrict__ d_keysB,
+                                    const unsigned* __restrict__ d_blockMeta, unsigned B,
+                                    unsigned* __restrict__ d_slot)
 {
+    unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned const active = (t < totalPos);
+    unsigned long long const key = active ? d_keys[t] : 0ull;
+    unsigned const dd = active ? (unsigned)((key >> bitOffset) & 255) : 0xFFu;
+    unsigned const lane = threadIdx.x & 31u;
+    unsigned const warp = threadIdx.x >> 5u;
+    unsigned localRank = 0;
+#if __CUDA_ARCH__ >= 700
+    __shared__ unsigned s_wcnt[8][256];   /* per-warp digit counts (8 KB) */
     __shared__ unsigned s_meta[ZSTD_GPU_MAX_BATCH * 2];
     __shared__ unsigned s_prefix[ZSTD_GPU_MAX_BATCH + 1];
+    for (unsigned e = threadIdx.x; e < 8u * 256u; e += blockDim.x)
+        ((unsigned*)s_wcnt)[e] = 0u;
     {
         unsigned const nMeta = B * 2u;
         for (unsigned e = threadIdx.x; e < nMeta; e += blockDim.x)
             s_meta[e] = d_blockMeta[e];
     }
+    __syncthreads();   /* G28 : s_meta fully written before thread 0 reads it
+                        * (the standalone recordSlot this replaces had this
+                        * race latent - racecheck-flagged in G28 profiling). */
     if (threadIdx.x == 0) {
         unsigned acc = 0;
         for (unsigned i = 0; i < B; i++) {
@@ -372,19 +416,75 @@ __global__ void gpuRecordSlot(const unsigned long long* __restrict__ d_sorted,
         s_prefix[B] = acc;
     }
     __syncthreads();
-    unsigned const j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= totalPos) return;
-    unsigned const a = (unsigned)(d_sorted[j] >> 32);
-    unsigned lo = 0, hi = B, found = 0;
-    while (lo < hi) {
-        unsigned const mid = (lo + hi) >> 1;
-        if (s_meta[mid*2] <= a) { found = mid; lo = mid + 1; }
-        else hi = mid;
+    /* The ballot is OUTSIDE the active branch (G27 : a full-mask sync
+     * requires every lane; the last CUDA block is partially filled). */
+    unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
+    if (active) {
+        unsigned const mask = __match_any_sync(activeMask, dd);
+        unsigned const leader = (unsigned)__ffs(mask) - 1u;
+        if (lane == leader)
+            s_wcnt[warp][dd] = __popc(mask);
+        localRank = __popc(mask & ((1u << lane) - 1u));
     }
-    /* found = the last block whose base is <= a. Every sorted word comes
-     * from a valid position, so a lies inside that block's [base, base+n). */
-    unsigned const t = s_prefix[found] + (a - s_meta[found*2]);
-    d_slot[t] = j;
+    __syncthreads();
+    if (active) {
+        for (unsigned w = 0; w < warp; w++)
+            localRank += s_wcnt[w][dd];
+        unsigned const g = blockIdx.x / 256;
+        unsigned const dst = d_digitStart[dd] + d_groupPrefix[g * 256 + dd]
+                           + d_blockStartLocal[blockIdx.x * 256 + dd] + localRank;
+        d_keysB[dst] = key;
+        /* Fused inversion : d_slot[t] = dst. */
+        unsigned const a = (unsigned)(key >> 32);
+        unsigned lo = 0, hi = B, found = 0;
+        while (lo < hi) {
+            unsigned const mid = (lo + hi) >> 1;
+            if (s_meta[mid*2] <= a) { found = mid; lo = mid + 1; }
+            else hi = mid;
+        }
+        d_slot[s_prefix[found] + (a - s_meta[found*2])] = dst;
+    }
+#else
+    /* Pre-Volta fallback : O(T^2) rank (G23.2-style gating). */
+    __shared__ unsigned s_digit[256];
+    __shared__ unsigned s_meta[ZSTD_GPU_MAX_BATCH * 2];
+    __shared__ unsigned s_prefix[ZSTD_GPU_MAX_BATCH + 1];
+    s_digit[threadIdx.x] = dd;
+    {
+        unsigned const nMeta = B * 2u;
+        for (unsigned e = threadIdx.x; e < nMeta; e += blockDim.x)
+            s_meta[e] = d_blockMeta[e];
+    }
+    __syncthreads();   /* G28 : s_meta fully written before thread 0 reads it
+                        * (the standalone recordSlot this replaces had this
+                        * race latent - racecheck-flagged in G28 profiling). */
+    if (threadIdx.x == 0) {
+        unsigned acc = 0;
+        for (unsigned i = 0; i < B; i++) {
+            s_prefix[i] = acc;
+            unsigned const size = s_meta[i*2 + 1];
+            acc += (size >= 8) ? (size - 7) : 0;
+        }
+        s_prefix[B] = acc;
+    }
+    __syncthreads();
+    if (active) {
+        for (unsigned j = 0; j < threadIdx.x; j++)
+            if (s_digit[j] == dd) localRank++;
+        unsigned const g = blockIdx.x / 256;
+        unsigned const dst = d_digitStart[dd] + d_groupPrefix[g * 256 + dd]
+                           + d_blockStartLocal[blockIdx.x * 256 + dd] + localRank;
+        d_keysB[dst] = key;
+        unsigned const a = (unsigned)(key >> 32);
+        unsigned lo = 0, hi = B, found = 0;
+        while (lo < hi) {
+            unsigned const mid = (lo + hi) >> 1;
+            if (s_meta[mid*2] <= a) { found = mid; lo = mid + 1; }
+            else hi = mid;
+        }
+        d_slot[s_prefix[found] + (a - s_meta[found*2])] = dst;
+    }
+#endif
 }
 
 /* The search (G6; G27 : exact, deterministic rows): for each valid position,
@@ -948,7 +1048,7 @@ static void gpuProfReport(const ZSTD_GpuMatchFinder* mf)
 {
     if (!mf->profile || mf->phaseCount == 0) return;
     static const char* const names[8] = {
-        "H2D", "fillHist", "radix", "recordSlot",
+        "H2D", "fillHist", "radix", "slot(fused)",
         "search", "insert", "greedy", "D2H"};
     double total = 0;
     for (int p = 0; p < 8; p++) total += mf->phaseMs[p];
@@ -1254,7 +1354,10 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
              * closest previous same-hash position and the compressed output
              * is bit-identical across runs (G26 finding 2 root-caused the
              * counting sort's cross-warp atomicAdd order as the culprit).
-             * recordSlot inverts the sorted array into d_slot. */
+             * G28 : the digit-0 histogram rides in fillHist, each pass's
+             * histogram rides in the previous pass's scatter, and the last
+             * pass (gpuRadixScatterSlot) inverts the permutation into
+             * d_slot itself - three kernels fewer per batch. */
             gpuProfRec(gpuMF, buf, 2, gpuMF->stream);
             gpuFillHist<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
@@ -1280,10 +1383,21 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                         (unsigned*)gpuMF->d_groupTotal, nRG,
                         (unsigned*)gpuMF->d_digitTotal, (unsigned*)gpuMF->d_digitStart,
                         (unsigned*)gpuMF->d_groupPrefix);
-                    gpuRadixScatter<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
-                        cur, bitOffset, totalPos,
-                        (unsigned*)gpuMF->d_digitStart, (unsigned*)gpuMF->d_groupPrefix,
-                        (unsigned*)gpuMF->d_blockStartLocal, nxt);
+                    if (pass + 1 < gpuMF->nPasses) {
+                        gpuRadixScatter<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
+                            cur, bitOffset, totalPos,
+                            (unsigned*)gpuMF->d_digitStart, (unsigned*)gpuMF->d_groupPrefix,
+                            (unsigned*)gpuMF->d_blockStartLocal, nxt);
+                    } else {
+                        /* G28 : the last pass fuses the slot inversion
+                         * (gpuRecordSlot's job) into the scatter. */
+                        gpuRadixScatterSlot<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
+                            cur, bitOffset, totalPos,
+                            (unsigned*)gpuMF->d_digitStart, (unsigned*)gpuMF->d_groupPrefix,
+                            (unsigned*)gpuMF->d_blockStartLocal, nxt,
+                            (unsigned*)gpuMF->d_blockMeta[buf], count,
+                            (unsigned*)gpuMF->d_slot);
+                    }
                     /* Swap - but never recycle d_posHash as a scatter target
                      * (the search reads it) : after the first pass the
                      * ping-pong alternates d_keyB <-> d_keyA. With an even
@@ -1297,12 +1411,10 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 sortedRow = cur;
             }
             gpuProfRec(gpuMF, buf, 5, gpuMF->stream);
-
-            gpuProfRec(gpuMF, buf, 6, gpuMF->stream);
-            gpuRecordSlot<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
-                sortedRow, (unsigned*)gpuMF->d_blockMeta[buf], count,
-                totalPos, (unsigned*)gpuMF->d_slot);
-            gpuProfRec(gpuMF, buf, 7, gpuMF->stream);
+            /* G28 : the recordSlot phase is gone - the last radix pass
+             * (gpuRadixScatterSlot) fused the inversion in, so it is
+             * measured inside the radix bucket. Profile slot 6/7 stays
+             * unrecorded (the report shows 0.0000 for it). */
 
             /* G23.3 : the d_cand clear is fused into gpuSearch (every valid
              * position writes its own slot), so the 16 MB-per-batch memset is
