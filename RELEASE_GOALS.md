@@ -895,3 +895,21 @@ extra passes). G28 candidate: profile (ZSTD_GPU_PROFILE=1) and cut radix
 cost (fuse hist into the previous scatter; fewer passes). The G25-vs-G26
 overlap comparison can now be re-run cleanly (the flapping distribution is
 gone): see doc/gpu_poc_notes.md G27.
+
+**G28 status (2026-12-06, RTX 3060, HEAD `4e2e0f3ca`).** Profiling the G27
+radix (ZSTD_GPU_PROFILE=1, 16 MB rep) put gpuRecordSlot on top: 0.76 ms/batch
+(0.83 ms rnd) - a separate full re-read of the sorted array plus an expensive
+inversion store on scattered slot patterns. G28 folds that inversion into the
+last pass's scatter as gpuRadixScatterSlot: the scatter already knows each
+element's sorted index (dst) and derives the position from the word's absPos
+half via the block metadata (binary search + prefix, the same walk
+gpuRecordSlot did), writing d_slot[t] = dst on the way out. The standalone
+gpuRecordSlot kernel is gone. Verified bit-identical to the separate path
+(microbench key diffs=0 slot diffs=0, rep and rnd), output bit-identical to
+G27 (16 MB rep csize 1477, 3/3 runs), round-trips OK, G5 36/36, unit test
+9/9. rep throughput ~470 -> ~550 MB/s. A second idea - fusing each pass's
+histogram into the previous kernel (fillHist digit-0, scatter next-digit) -
+was implemented and then REVERTED: it introduced output nondeterminism on
+periodic data (compute-sanitizer flags a downstream gpuGreedy race but not
+the radix kernels themselves, so the race is subtle and not yet root-
+caused). The histograms stay standalone. Hist fusion is a G29 candidate.

@@ -288,3 +288,41 @@ __ballot_sync(0xFFFFFFFF) inside if (active) - the partially filled last
 block (totalPos % 256 != 0) deadlocked the warp (bench hung > 120 s). The
 ballot must stay outside the branch; only __match_any_sync takes the
 subset mask. G23.1's fillHist had it right; the rewrite did not.
+
+## G28 (2026-12-06) : fuse the slot inversion into the last radix scatter
+
+ZSTD_GPU_PROFILE=1 on the G27 radix (16 MB rep, 2M positions, hashLog 14,
+2 passes) ranked the kernels: recordSlot 0.76 ms (rnd 0.83) was the single
+biggest radix cost - it re-read the whole sorted array (16 MB) and, because
+the slot pattern is scattered on real data, its d_slot store was the
+expensive part. The last radix pass already computes each element's sorted
+index (dst) and has the word's absPos half in registers, so G28 adds
+gpuRadixScatterSlot : identical scatter + a per-element inversion (binary
+search the block metadata for the batch index, prefix-sum the position,
+write d_slot[t] = dst). gpuRecordSlot is removed.
+
+Verification: the microbench (/tmp/radix_micro.cu pattern) ran the fused
+final pass against the separate scatter+recordSlot path on rep and rnd
+inputs - key diffs=0, slot diffs=0 (bit-identical). CLI: 16 MB rep csize
+1477 (== G27), 3/3 runs identical; rnd csize 16777610, 3/3. Round-trips
+byte-exact. G5 suite 36/36. Unit test (tests/gpu_sort_test.cu, now driving
+gpuRadixScatterSlot) 9/9. Throughput ~470 -> ~550 MB/s rep.
+
+REVERTED sub-experiment : fusing each pass's histogram into the previous
+kernel. fillHist gained a digit-0 atomic histogram + write-back, and
+gpuRadixScatter gained a next-digit (bitNext) atomic histogram + write-back,
+so no standalone gpuRadixHist launch was needed (~0.11 ms/pass x2 saved).
+The counts are order-insensitive so in theory deterministic - but the CLI
+went nondeterministic on periodic data (5 runs, 5 md5s; rnd stayed
+deterministic). compute-sanitizer racecheck flagged a Write/Read race
+INSIDE gpuGreedy (2 errors, thousands of hazards) but nothing in the radix
+kernels - i.e. the radix nondeterminism is not a conventional memory race
+racecheck sees; a standalone radix determinism probe (8 runs, synthetic
+2-hash rep-like input) reproduced it (sorted run0 != run4/run7). Root cause
+not found within the session; both hist fusions were reverted (fillHist and
+gpuRadixScatter restored to G27, driver back to a standalone gpuRadixHist
+per pass) and the committed G28 keeps only the scatterSlot fusion, which is
+bit-identical and deterministic. G29 candidate: re-attempt hist fusion only
+after the nondeterminism is root-caused (suspect : the fused write-back
+interacting with the next pass's scanL1 read of d_blockHist, or an
+atomic/s_membar subtlety under extreme digit skew).
