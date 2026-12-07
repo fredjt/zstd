@@ -442,3 +442,48 @@ sector staging, smaller-B L2 residency) - none removes it without a
 deeper restructure (e.g. hiding it on a side stream under the next
 batch's radix, which needs the G26 event choreography extended to a
 third stream). Lever B (2-pass radix) is therefore G30.
+
+G30 design (lever B, 2-pass radix via <=9-bit digits) - inventory done,
+implementation is mechanical. Scheme : nPasses = ceil(hashLog/9); first
+(hashLog % nPasses) passes get base+1 bits, rest base (base = hashLog /
+nPasses <= 9, so bins <= 512 always). Effects : hashLog 17 -> {9,8} and
+18 -> {9,9} = TWO passes instead of three (levels 1-5); 19-24 keep three
+passes but with <=7-bit digits (cheaper scans); <=16 unchanged (2x8).
+Output is BIT-IDENTICAL : a stable LSD sort covering all hashLog bits in
+consecutive LSB-first groups yields the same final order for any width
+partition - the frame md5 (889d4ac1... at 16 MB rep) and G5 must not
+move. Expected saving ~300 us/batch at hashLog 17 (one hist 114 + one
+scatter 177 + one scanL2 10, minus the 512-bin pass-0 scan costing +79).
+Touch points (all in lib/compress/zstd_cuda_matchfinder.cu unless noted) :
+  1. struct (.h) : unsigned passBits[4] (or maxPasses), keep nPasses;
+     buffers d_blockHist/d_blockStartLocal nBlocksMax*512*4 (16 MB each,
+     was 8), d_groupTotal/d_groupPrefix groups*512*4, d_digitTotal/Start
+     512*4. nBlocksMax unchanged (npos/256 CUDA blocks; groups stay 256
+     CUDA blocks - bin count does not change group geometry).
+  2. gpuFillHist : digit-0 mask (1<<passBits[0])-1, s_hist[512],
+     d_blockHist stride bins0. (G29 fusion keeps working - digit 0 is
+     just wider.)
+  3. gpuRadixHist : same parameterisation (bitOffset + bins args).
+  4. gpuRadixScanL1/L2 : take `bins`; launch with bins threads instead
+     of 256 (<=512 fine); strides cb*bins+d / g*bins+d; ScanL2's serial
+     prefix loop to `bins`.
+  5. gpuRadixScatter / gpuRadixScatterSlot : dd = (key>>bitOffset)&
+     (bins-1); s_wcnt[8][512] (16 KB static shared - OK <48 KB, watch
+     occupancy on the 3060); digitStart[dd], groupPrefix[g*bins+dd],
+     blockStartLocal[cb*bins+dd] strides; BOTH the __CUDA_ARCH__>=700
+     path and the pre-Volta O(T^2) path (DEVBOX0 sm_61 exercises the
+     latter - s_digit[512], rank loop unchanged).
+  6. init : passBits computation above; keep the "even pass count lands
+     in d_keyA" seeding comment honest (sortedRow = cur after the loop
+     already handles parity - verified line ~1467).
+  7. launch loop : bitOffset = cumulative passBits, not pass*8; per-pass
+     bins for hist/scan/scatter args; scan launches use bins threads.
+  8. tests/gpu_sort_test.cu : its host reference mirrors the scheme
+     (line ~56 nPasses=(hashLog+7)/8, 256-bin arrays, fused-vs-
+     standalone hist check) - update to the same passBits computation.
+  9. Verify : 16 MB rep frame md5 unchanged (levels 1/3/5), rnd
+     roundtrip, G5 36/36 (studio device 1 - device 0 is VRAM-starved by
+     llama-server), gpu_sort_test 9/9, then DEVBOX0 sm_61 (pre-Volta
+     path!) G5 + frame md5.
+  10. nsys before/after : scatterSlot unchanged (~784), one hist and one
+      scatter instance per batch fewer, ScanL1 pass-0 ~158 us.
