@@ -397,3 +397,35 @@ no module was built. Repaired in place, no reboot : apt pin of all
 branch) + `apt-get install --allow-downgrades cuda-drivers-580`; the
 proprietary DKMS built clean for BOTH 6.18.12 and 7.2.15, modprobe +
 nvidia-smi green. See unsloth-tmp/DEV_MACHINE.md for the recipe.
+
+G30 profile (RTX 3060, 16 MB rep, nsys + ZSTD_GPU_PROFILE, post-G29). Per
+batch of 16 blocks (2 MB): gpuRadixScatterSlot 784 us (34.5% of ALL kernel
+time - 4.4x a plain gpuRadixScatter at 177 us), gpuSearch 279 us (12.3%),
+gpuRadixScanL1 3x79 us (10.4%), gpuRadixHist 2x114 us (10.0%), gpuInsert
+189 us (8.3%), gpuFillHist 126 us (5.6%), gpuGreedy 47 us, gpuRadixScanL2
+3x9.6 us. rnd shifts the balance: search 1.33 ms (35.5%) vs radix 1.87 ms.
+Two levers, both measured against the kernel table above :
+  A. scatterSlot's fused inversion writes d_slot[s_prefix[found] +
+     (a - s_meta[found*2])] - a SCATTERED 4 B store (the pass reads in
+     sorted order, so the frame-space index jumps); with the key scatter's
+     scattered 8 B stores that is ~48 MB of partial-sector writes per
+     batch (RMW amplification). Experiment first : streaming stores
+     (__stwt) on both scattered writes. The inversion itself is
+     structural (search reads d_slot[t], t = in-batch position - already
+     the coalesced side), so no write pattern removes it; only store
+     hints or elimination can.
+  B. 3 radix passes because nPasses = ceil(hashLog/8) with 8-bit digits
+     (hashLog 17-18 at levels 1-5). Mixed digit widths (8+9 bits = 17,
+     or 9+8) give 2 passes at ≤512 bins - s_wcnt[8][512] = 16 KB shared,
+     fits. A stable LSD sort covering ALL hash bits yields the identical
+     final order -> BIT-IDENTICAL output, and drops one whole pass
+     (hist 114 + scanL1 79 + scanL2 10 + scatter 177 ~= 380 us/batch,
+     ~17% of kernel time; ScanL1 for the 512-bin pass costs ~2x, so net
+     ~300 us). 11-bit uniform digits would need s_wcnt[8][2048] = 64 KB
+     (dynamic shared opt-in) - mixed 8+9 avoids that.
+Environment note : G5 on this host probes device 0 (RTX 3070) with a 64 KB
+input, which fits even at 96% llama-server occupancy, so the suite runs on
+device 0 and lvl_9/19_1mb fail on VRAM (128 MB window init at 289 MiB
+free). Both pass on device 1 - environmental, not code. ZSTD_GPU_PROFILE
+was itself broken since G28 (fixed in f0e9aa04d : unrecorded event pair 3
+latched cudaErrorInvalidResourceHandle into the next batch's launch check).
