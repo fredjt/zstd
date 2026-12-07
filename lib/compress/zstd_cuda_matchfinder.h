@@ -107,7 +107,9 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned minMatch;
     unsigned mls;          /**< fingerprint length (== minMatch, clamped 4..8) */
     unsigned B;            /**< blocks per batch */
-    unsigned nPasses;      /**< G27 radix : ceil(hashLog/8) LSD passes over the hash bits */
+    unsigned nPasses;      /**< G30 radix : ceil(hashLog/9) LSD passes over the hash bits, <= 9 bits each (ZSTD_gpuRadixPlan) */
+    unsigned passBits[8];  /**< G30 radix : bits per pass (passBits[0..nPasses-1], sum = hashLog) */
+    unsigned maxBins;      /**< G30 radix : 1 << max(passBits) - scan-scratch row width (<= 512) */
     unsigned nBlocksMax;   /**< G27 radix : max CUDA blocks per batch (scan-scratch sizing) */
 
     /* Window / frame state (host-authoritative) */
@@ -153,8 +155,9 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned*      d_table;           /**< persistent fingerprint -> latest pos+1 */
     unsigned long long* d_keyA;       /**< sorted row array (d_sorted): (absPos,hash) words grouped
                                          by hash row, each row in position order (G27 stable radix).
-                                         After an even radix pass count (hashLog <= 16) this is the
-                                         sorted array; d_keyB is the ping-pong partner. */
+                                         The ping-pong partner of d_keyB; which one holds the sorted
+                                         rows after a batch depends on the pass-count parity (G30 :
+                                         the driver tracks it in sortedRow). */
     unsigned long long* d_keyB;       /**< radix ping-pong partner (G27) */
     unsigned*      d_slot;            /**< in-batch position -> index in the sorted row array */
     /* Device search (G6; G27 : deterministic rows). d_posHash packs
@@ -165,16 +168,16 @@ struct ZSTD_GpuMatchFinder_s {
      * a single 8-byte load and neither the search nor the insert re-hashes
      * the window or re-runs the block-locate loop (the frame-block index is
      * derived from the absolute position). d_blockHist/d_blockStartLocal are
-     * the radix's per-CUDA-block digit scratch [nBlocksMax][256];
-     * d_groupTotal/d_groupPrefix the per-group scans; d_digitTotal/d_digitStart
-     * the digit scans. */
+     * the radix's per-CUDA-block digit scratch [nBlocksMax][maxBins] (G30 :
+     * rows are maxBins wide, was fixed 256); d_groupTotal/d_groupPrefix the
+     * per-group scans; d_digitTotal/d_digitStart the digit scans. */
     unsigned long long* d_posHash;    /**< per-position (absPos<<32)|hash [totalPos] */
-    unsigned*      d_blockHist;       /**< radix per-CUDA-block digit counts [nBlocksMax][256] */
-    unsigned*      d_blockStartLocal; /**< radix within-group exclusive prefix [nBlocksMax][256] */
-    unsigned*      d_groupTotal;      /**< radix per-group digit totals [nGroups][256] */
-    unsigned*      d_groupPrefix;     /**< radix per-group digit exclusive prefix [nGroups][256] */
-    unsigned*      d_digitTotal;      /**< radix digit totals [256] */
-    unsigned*      d_digitStart;      /**< radix digit exclusive prefix [256] */
+    unsigned*      d_blockHist;       /**< radix per-CUDA-block digit counts [nBlocksMax][maxBins] */
+    unsigned*      d_blockStartLocal; /**< radix within-group exclusive prefix [nBlocksMax][maxBins] */
+    unsigned*      d_groupTotal;      /**< radix per-group digit totals [nGroups][maxBins] */
+    unsigned*      d_groupPrefix;     /**< radix per-group digit exclusive prefix [nGroups][maxBins] */
+    unsigned*      d_digitTotal;      /**< radix digit totals [maxBins] */
+    unsigned*      d_digitStart;      /**< radix digit exclusive prefix [maxBins] */
     unsigned*      d_cand;            /**< per-position candidates [B][128K] x (off,len) */
     unsigned*      d_seq[ZSTD_GPU_DEPTH];          /**< final sequences [B][MAX_SEQS] x 12 B (one slot per pipeline depth: the greedy of a later batch must not overwrite a batch whose D2H is still in flight) */
     unsigned*      d_nbSeq[ZSTD_GPU_DEPTH];        /**< per-block sequence count [B] (per slot, same reason) */

@@ -2,12 +2,12 @@
  * GPU stable-radix row-construction unit test (G27).
  *
  * Compiles the CUDA match-finder translation unit directly and exercises the
- * G29 pipeline - gpuFillHist (fusing the digit-0 histogram) +
+ * G29/G30 pipeline - gpuFillHist (fusing the digit-0 histogram) +
  * gpuRadixScanL1 / gpuRadixScanL2 / gpuRadixScatter (stable LSD over the
- * hash bits, each scatter fusing the NEXT pass's histogram) +
- * gpuRadixScatterSlot (the last pass, fusing the slot inversion) - against
- * a host reference, for several sizes, frame-block layouts (single and
- * multi-block, offset absolute positions) and hashLog values (4/14/17/22).
+ * hash bits in G30's <= 9-bit passes) + gpuRadixScatterSlot (the last pass,
+ * fusing the slot inversion) - against a host reference, for several sizes,
+ * frame-block layouts (single and multi-block, offset absolute positions)
+ * and hashLog values (4/14/17/18/22 - 1, 2 and 3 passes under G30).
  * Verifies :
  *   1. the sorted row array equals the host reference - rows grouped by
  *      hash ascending, each row in absolute-position order (the stability
@@ -53,7 +53,11 @@ static unsigned test_hash(const unsigned char* p, unsigned hashLog)
 static int run_case(unsigned n, unsigned hashLog, unsigned B)
 {
     unsigned const n2 = (n + 255) & ~255u;          /* buffer sizing */
-    unsigned const nPasses = (hashLog + 7) / 8;
+    /* G30 : the same pass plan the driver computes (ceil(hashLog/9) passes,
+     * <= 9 bits each, widest first). */
+    unsigned passBits[8];
+    unsigned maxBins = 0;
+    unsigned const nPasses = ZSTD_gpuRadixPlan(hashLog, passBits, &maxBins);
     unsigned const nRB = (n + 255) / 256;           /* CUDA blocks */
     unsigned const nRG = (nRB + 255) / 256;         /* groups of 256 blocks */
     unsigned char* win = (unsigned char*) calloc(n + 8, 1);   /* +8 : hash reads 4 */
@@ -65,8 +69,8 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
     unsigned long long* h_key = (unsigned long long*) malloc((size_t) n * 8);
     unsigned long long* h_sorted = (unsigned long long*) malloc((size_t) n2 * 8);
     unsigned* h_slot = (unsigned*) malloc((size_t) n2 * 4);
-    unsigned* h_bhF = (unsigned*) malloc((size_t) nRB * 256 * 4);   /* G29 : fused hist copy */
-    unsigned* h_bhR = (unsigned*) malloc((size_t) nRB * 256 * 4);   /* G29 : standalone reference */
+    unsigned* h_bhF = (unsigned*) malloc((size_t) nRB * maxBins * 4);   /* G29 : fused hist copy */
+    unsigned* h_bhR = (unsigned*) malloc((size_t) nRB * maxBins * 4);   /* G29 : standalone reference */
     unsigned long long* h_ph = (unsigned long long*) malloc((size_t) n2 * 8);
     unsigned long long *d_posHash, *d_keyA, *d_keyB;
     unsigned *d_bh, *d_bh_ref, *d_bsl, *d_gt, *d_gp, *d_dt, *d_ds, *d_slot, *d_meta;
@@ -74,15 +78,15 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
     cudaMalloc(&d_posHash, (size_t) n2 * 8);
     cudaMalloc(&d_keyA, (size_t) n2 * 8);
     cudaMalloc(&d_keyB, (size_t) n2 * 8);
-    cudaMalloc(&d_bh, (size_t) nRB * 256 * 4);
-    cudaMalloc(&d_bsl, (size_t) nRB * 256 * 4);
-    cudaMalloc(&d_gt, (size_t) nRG * 256 * 4);
-    cudaMalloc(&d_gp, (size_t) nRG * 256 * 4);
-    cudaMalloc(&d_dt, 256 * 4);
-    cudaMalloc(&d_ds, 256 * 4);
+    cudaMalloc(&d_bh, (size_t) nRB * maxBins * 4);
+    cudaMalloc(&d_bsl, (size_t) nRB * maxBins * 4);
+    cudaMalloc(&d_gt, (size_t) nRG * maxBins * 4);
+    cudaMalloc(&d_gp, (size_t) nRG * maxBins * 4);
+    cudaMalloc(&d_dt, (size_t) maxBins * 4);
+    cudaMalloc(&d_ds, (size_t) maxBins * 4);
     cudaMalloc(&d_slot, (size_t) n2 * 4);
     cudaMalloc(&d_meta, B * 2 * 4);
-    cudaMalloc(&d_bh_ref, (size_t) nRB * 256 * 4);
+    cudaMalloc(&d_bh_ref, (size_t) nRB * maxBins * 4);
     cudaMalloc(&d_win, (size_t) n + 8);
 
     /* Frame-block layout : B blocks, block i contributes n_i = size_i - 7
@@ -117,8 +121,9 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
      * makes the library's gpuHash the same 32-bit multiply-shift as
      * test_hash) and its fused digit-0 histogram must equal the
      * standalone gpuRadixHist of digit 0. */
+    unsigned const bins0 = 1u << passBits[0];
     gpuFillHist<<<nRB, 256>>>(d_win, FAKE_BASE, d_meta, B, hashLog, 4,
-                              d_posHash, n, d_bh);
+                              d_posHash, n, d_bh, bins0 - 1u, bins0);
     cudaMemcpy(h_ph, d_posHash, (size_t) n * 8, cudaMemcpyDeviceToHost);
     for (unsigned i = 0; i < n; i++)
         if (h_ph[i] != h_key[i]) {
@@ -126,20 +131,27 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
                                   n, B, hashLog, i, h_ph[i], h_key[i]);
             fails++;
         }
-    gpuRadixHist<<<nRB, 256>>>(d_posHash, 0, n, d_bh_ref);
-    cudaMemcpy(h_bhF, d_bh, (size_t) nRB * 256 * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_bhR, d_bh_ref, (size_t) nRB * 256 * 4, cudaMemcpyDeviceToHost);
-    for (unsigned i = 0; i < nRB * 256; i++)
-        if (h_bhF[i] != h_bhR[i]) {
-            if (fails < 6) printf("FAIL fillHist-hist n=%u B=%u hashLog=%u: digit0 hist[%u]=%u ref=%u\n",
-                                  n, B, hashLog, i, h_bhF[i], h_bhR[i]);
-            fails++;
+    gpuRadixHist<<<nRB, 256>>>(d_posHash, 0, bins0 - 1u, bins0, n, d_bh_ref);
+    cudaMemcpy(h_bhF, d_bh, (size_t) nRB * maxBins * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_bhR, d_bh_ref, (size_t) nRB * maxBins * 4, cudaMemcpyDeviceToHost);
+    /* G30 : hist rows are maxBins wide but only bins0 entries per row are
+     * written - compare digit for digit within each row. */
+    for (unsigned r = 0; r < nRB; r++)
+        for (unsigned e = 0; e < bins0; e++) {
+            unsigned const i = r * maxBins + e;
+            if (h_bhF[i] != h_bhR[i]) {
+                if (fails < 6) printf("FAIL fillHist-hist n=%u B=%u hashLog=%u: digit0 hist[%u]=%u ref=%u\n",
+                                      n, B, hashLog, i, h_bhF[i], h_bhR[i]);
+                fails++;
+            }
         }
 
     unsigned long long* cur = d_posHash;
     unsigned long long* nxt = d_keyB;
+    unsigned bitOffset = 0;
     for (unsigned pass = 0; pass < nPasses; pass++) {
-        unsigned const bitOffset = pass * 8;
+        unsigned const bins = 1u << passBits[pass];
+        unsigned const digitMask = bins - 1u;
         /* G29 : digit 0's histogram is fused into fillHist (checked above).
          * Passes >= 1 histogram the PREVIOUS scatter's OUTPUT here - the
          * layout this pass's scans describe. Fusing the next digit into the
@@ -147,15 +159,16 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
          * wrong per-block split, and pass >= 1 scatters into holes (the
          * bug this test caught - see the note above the radix kernels). */
         if (pass > 0)
-            gpuRadixHist<<<nRB, 256>>>(cur, bitOffset, n, d_bh);
-        gpuRadixScanL1<<<nRG, 256>>>(d_bh, nRB, d_bsl, d_gt);
-        gpuRadixScanL2<<<1, 256>>>(d_gt, nRG, d_dt, d_ds, d_gp);
+            gpuRadixHist<<<nRB, 256>>>(cur, bitOffset, digitMask, bins, n, d_bh);
+        gpuRadixScanL1<<<nRG, bins>>>(d_bh, bins, nRB, d_bsl, d_gt);
+        gpuRadixScanL2<<<1, bins>>>(d_gt, bins, nRG, d_dt, d_ds, d_gp);
         if (pass + 1 < nPasses) {
-            gpuRadixScatter<<<nRB, 256>>>(cur, bitOffset, n, d_ds, d_gp, d_bsl, nxt);
+            gpuRadixScatter<<<nRB, 256>>>(cur, bitOffset, digitMask, bins, n, d_ds, d_gp, d_bsl, nxt);
         } else {
-            gpuRadixScatterSlot<<<nRB, 256>>>(cur, bitOffset, n, d_ds, d_gp, d_bsl, nxt,
+            gpuRadixScatterSlot<<<nRB, 256>>>(cur, bitOffset, digitMask, bins, n, d_ds, d_gp, d_bsl, nxt,
                                               d_meta, B, d_slot);
         }
+        bitOffset += passBits[pass];
         unsigned long long* const prev = cur;
         cur = nxt;
         nxt = (prev == d_posHash) ? d_keyA : prev;
@@ -216,6 +229,7 @@ int main(void)
     fails += run_case(4095, 14, 1);
     fails += run_case(131069, 14, 1);
     fails += run_case(131069, 17, 1);
+    fails += run_case(131069, 18, 1);   /* G30 : two 9-bit passes {9,9} */
     fails += run_case(131069, 22, 1);
     fails += run_case(131069, 14, 3);      /* multi frame-block layout */
     fails += run_case(4095, 22, 2);
