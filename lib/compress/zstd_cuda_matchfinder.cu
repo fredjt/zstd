@@ -527,8 +527,8 @@ __global__ void gpuRadixScatter(const unsigned long long* __restrict__ d_keys,
  * 8-byte prefilter before the (capped) count. The frame-block index and
  * position-within-block are derived from the absolute position (the batch
  * starts at batchStart and the blocks are BLOCKSIZE apart). The result is
- * written directly to d_cand[block][posInBlock] = (offset, len); offset == 0
- * means no candidate. The hash and absolute position come from the
+ * written directly to d_cand[block][posInBlock] = offset (one 4-byte word,
+ * G37); offset == 0 means no candidate. The hash and absolute position come from the
  * gpuFillHist cache (d_posHash), so the search neither re-hashes the window
  * nor re-runs the block-locate loop. */
 __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned winBase,
@@ -620,12 +620,19 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
              * ZSTD_GPU_MATCH_CAP and the greedy extends it. */
             pass = (gpuRead64(d_window + (a - winBase)) == gpuRead64(qp));
         }
-        /* G23.3 : the candidate-slot clear is fused into the search : every
-         * valid position writes its own 8-byte slot unconditionally (the
-         * candidate writes (offset, CAP), a non-candidate writes (0, 0)).
-         * This removes the per-batch full d_cand memset that used to run
-         * before the search (B * 128 KB * 8 B = up to 16 MB per batch, in a
-         * pass of its own). Slots past a block's valid positions (the last 7
+        /* G37 : one word (the offset) per position, not the old (offset, cap)
+         * pair. The cap word was write-only : the greedy's match length
+         * starts at the compile-time ZSTD_GPU_MATCH_CAP and never reads it
+         * back, so storing it only doubled the slot (8 B -> 4 B halves the
+         * per-batch d_cand write traffic, 16 MB -> 8 MB, and the read side
+         * with it). A valid candidate always has offset >= 1 (qc < a), so
+         * offset == 0 keeps working as the no-candidate sentinel.
+         * G23.3 : the candidate-slot clear is fused into the search : every
+         * valid position writes its own slot unconditionally (the candidate
+         * writes its offset, a non-candidate writes 0). This removes the
+         * per-batch full d_cand memset that used to run before the search
+         * (B * 128 KB * 4 B = up to 8 MB per batch, in a pass of its own).
+         * Slots past a block's valid positions (the last 7
          * bytes of a partial block) are never read : the prefilter only
          * produces candidates where 8 bytes fit, and the greedy walk stops
          * at pib + ZSTD_GPU_MATCH_CAP <= size. Frame-block index and
@@ -635,14 +642,12 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
             unsigned const off = a - batchStart;
             i = off >> 17;
             unsigned const pib = off & (ZSTD_GPU_BLOCKSIZE - 1);
-            unsigned* const c = d_cand + (i * ZSTD_GPU_BLOCKSIZE + pib) * 2;
+            unsigned* const c = d_cand + (i * ZSTD_GPU_BLOCKSIZE + pib);
             if (pass) {
-                c[0] = a - qc;                    /* offset */
-                c[1] = ZSTD_GPU_MATCH_CAP;        /* capped length (the greedy extends it) */
+                *c = a - qc;                      /* offset (>= 1) */
                 isCand = 1;
             } else {
-                c[0] = 0;
-                c[1] = 0;
+                *c = 0;                           /* no candidate */
             }
         }
     }
@@ -766,7 +771,7 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
             unsigned pib = s_pib;
             unsigned off = 0;
             while (pib + ZSTD_GPU_MATCH_CAP <= size) {
-                off = d_cand[(i * ZSTD_GPU_BLOCKSIZE + pib) * 2];
+                off = d_cand[i * ZSTD_GPU_BLOCKSIZE + pib];   /* G37 : one word per slot */
                 if (off != 0) break;
                 pib++;
             }
@@ -944,7 +949,7 @@ size_t ZSTD_estimateGpuMatchFinderMemory(
             bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE / ZSTD_GPU_THREADS * 2 * maxBins * 4;
         }
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE / 16;                      /* group scan scratch (G27, approx) */
-        bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8;                       /* cand */
+        bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 4;                       /* cand (G37 : offset only) */
         bytes += (size_t)B * ZSTD_GPU_MAX_SEQS * 12;                       /* seq */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8 * 2;                   /* pinned cand (x2) */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * ZSTD_GPU_DEPTH;           /* pinned staging (x depth) */
@@ -1045,7 +1050,7 @@ size_t ZSTD_createGpuMatchFinder(
                 if (cudaMalloc(&mf->d_digitStart, (size_t)mf->maxBins * 4) != cudaSuccess) goto fail;
             }
         }
-        if (cudaMalloc(&mf->d_cand, (size_t)mf->B * ZSTD_GPU_BLOCKSIZE * 8) != cudaSuccess) goto fail;
+        if (cudaMalloc(&mf->d_cand, (size_t)mf->B * ZSTD_GPU_BLOCKSIZE * 4) != cudaSuccess) goto fail;   /* G37 : one word (offset) per position */
         if (cudaMalloc(&mf->d_nbCand, (size_t)mf->B * 4) != cudaSuccess) goto fail;
         for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
             if (cudaMalloc(&mf->d_seq[b], (size_t)mf->B * ZSTD_GPU_MAX_SEQS * 12) != cudaSuccess) goto fail;

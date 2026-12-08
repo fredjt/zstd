@@ -198,7 +198,7 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned*      d_groupPrefix;     /**< radix per-group digit exclusive prefix [nGroups][maxBins] */
     unsigned*      d_digitTotal;      /**< radix digit totals [maxBins] */
     unsigned*      d_digitStart;      /**< radix digit exclusive prefix [maxBins] */
-    unsigned*      d_cand;            /**< per-position candidates [B][128K] x (off,len) */
+    unsigned*      d_cand;            /**< per-position candidate offsets [B][128K] x 4 B (G37 : the cap is a compile-time constant, never stored) */
     unsigned*      d_seq[ZSTD_GPU_DEPTH];          /**< final sequences [B][MAX_SEQS] x 12 B (one slot per pipeline depth: the greedy of a later batch must not overwrite a batch whose D2H is still in flight) */
     unsigned*      d_nbSeq[ZSTD_GPU_DEPTH];        /**< per-block sequence count [B] (per slot, same reason) */
     unsigned*      d_nbCand;          /**< per-block candidate count [B] (0 => no match) */
