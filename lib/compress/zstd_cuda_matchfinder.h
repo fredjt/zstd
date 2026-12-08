@@ -191,7 +191,7 @@ struct ZSTD_GpuMatchFinder_s {
      * the radix's per-CUDA-block digit scratch [nBlocksMax][maxBins] (G30 :
      * rows are maxBins wide, was fixed 256); d_groupTotal/d_groupPrefix the
      * per-group scans; d_digitTotal/d_digitStart the digit scans. */
-    unsigned long long* d_posHash;    /**< per-position (absPos<<32)|hash [totalPos] */
+    unsigned long long* d_posHash[ZSTD_GPU_DEPTH]; /**< per-position (absPos<<32)|hash [totalPos], ONE ARRAY PER PIPELINE SLOT (G38 : the side-stream insert of batch k reads posHash[k's slot] while fillHist of a later batch rewrites it) */
     unsigned*      d_blockHist;       /**< radix per-CUDA-block digit counts [nBlocksMax][maxBins] */
     unsigned*      d_blockStartLocal; /**< radix within-group exclusive prefix [nBlocksMax][maxBins] */
     unsigned*      d_groupTotal;      /**< radix per-group digit totals [nGroups][maxBins] */
@@ -219,10 +219,28 @@ struct ZSTD_GpuMatchFinder_s {
                                            kept off d2hStream so a later batch's
                                            evCompute wait cannot queue ahead of this
                                            batch's sequence D2Hs (G32). */
+    cudaStream_t insStream;           /**< G38: carries ONLY gpuInsert, overlapped with the
+                                           next batch's fillHist/radix. Insert of batch k is
+                                           ordered after search k (evInsTrig) and before the
+                                           next search (evIns[k's slot]) - the table snapshot
+                                           semantics are unchanged, the kernel just left the
+                                           compute stream's critical path. */
     cudaEvent_t evH2d[ZSTD_GPU_DEPTH];
     cudaEvent_t evCompute[ZSTD_GPU_DEPTH];
     cudaEvent_t evD2H[ZSTD_GPU_DEPTH];
     cudaEvent_t evNbSeq[ZSTD_GPU_DEPTH]; /**< nbSeq D2H done (per slot) */
+    cudaEvent_t evInsTrig;          /**< G38: search k done on the compute stream; insStream
+                                         waits on it before launching insert k (the search must
+                                         read the PRE-batch table). Re-recorded every batch;
+                                         each wait captures the record that existed at call time. */
+    cudaEvent_t evIns[ZSTD_GPU_DEPTH];   /**< G38: insert k done (per slot). The compute stream
+                                         waits on evIns[(buf-1)%DEPTH] before launching the next
+                                         batch's search. initialised with an empty record at
+                                         creation so the very first wait is a no-op. */
+    cudaEvent_t evTableReset;        /**< G38: recorded on insStream by the frame/job reset so
+                                         the d_table memset (compute stream) is ordered after
+                                         every insert enqueued so far - without it a reset would
+                                         race the previous frame's in-flight insert. */
 
     /* G17 per-phase profiling (ZSTD_GPU_PROFILE=1). Eight phases :
      * 0 H2D, 1 fillHist, 2 radix, 3 slot (G28 fused recordSlot into the
@@ -251,7 +269,7 @@ struct ZSTD_GpuMatchFinder_s {
     void* d_permA;
     void* d_permB;
     void* d_permC;
-    void* d_posHash;
+    void* d_posHash[ZSTD_GPU_DEPTH];   /* G38 : per slot, mirrors the CUDA branch */
     void* d_blockHist;
     void* d_blockStartLocal;
     void* d_groupTotal;
@@ -266,10 +284,14 @@ struct ZSTD_GpuMatchFinder_s {
     void* stream;
     void* copyStream;
     void* d2hStream;
+    void* insStream;                  /* G38 */
     void* evH2d[ZSTD_GPU_DEPTH];
     void* evCompute[ZSTD_GPU_DEPTH];
     void* evD2H[ZSTD_GPU_DEPTH];
     void* evNbSeq[ZSTD_GPU_DEPTH];
+    void* evInsTrig;                  /* G38 */
+    void* evIns[ZSTD_GPU_DEPTH];      /* G38 */
+    void* evTableReset;               /* G38 */
     void* profEv[ZSTD_GPU_DEPTH][16];
     unsigned profMask[ZSTD_GPU_DEPTH];
 #endif

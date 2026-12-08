@@ -661,7 +661,9 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
 /* Insert: update the persistent table with the batch's positions (the latest
  * position per fingerprint). Uses the gpuFillHist cache (d_posHash) - no
  * re-hashing, no block-locate. Runs after the search so the search saw the
- * pre-batch table. */
+ * pre-batch table (G38 : on insStream, ordered after the search by evInsTrig
+ * and before the next search by evIns - the snapshot semantics are the old
+ * on-stream ones, the kernel just left the critical path). */
 __global__ void gpuInsert(unsigned totalPos,
                           const unsigned long long* __restrict__ d_posHash,
                           unsigned* __restrict__ d_table)
@@ -940,7 +942,7 @@ size_t ZSTD_estimateGpuMatchFinderMemory(
         bytes += (size_t)(1u << hashLog) * 4;                              /* table */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8;                       /* keyA (row array) */
         bytes += (size_t)3 * B * ZSTD_GPU_BLOCKSIZE * 4;                   /* permA/B/C (G31) */
-        bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8;                       /* posHash */
+        bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8 * ZSTD_GPU_DEPTH;      /* posHash (G38 : per slot) */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 8;                       /* keyB (radix ping-pong, G27) */
         {
             /* blockHist + blockStartLocal : [nBlocksMax][maxBins] each (G30). */
@@ -1037,7 +1039,11 @@ size_t ZSTD_createGpuMatchFinder(
             if (cudaMalloc(&mf->d_permA, npos * 4) != cudaSuccess) goto fail;
             if (cudaMalloc(&mf->d_permB, npos * 4) != cudaSuccess) goto fail;
             if (cudaMalloc(&mf->d_permC, npos * 4) != cudaSuccess) goto fail;
-            if (cudaMalloc(&mf->d_posHash, npos * 8) != cudaSuccess) goto fail;
+            /* G38 : ONE posHash array per pipeline slot. The side-stream insert
+             * of batch k reads posHash[k's slot] while fillHist rewrites the
+             * slot of a later batch - a single shared array would race. */
+            for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++)
+                if (cudaMalloc(&mf->d_posHash[b], npos * 8) != cudaSuccess) goto fail;
             {
                 /* G30 : scratch rows are maxBins wide (was fixed 256). */
                 size_t const hbytes = (size_t)mf->nBlocksMax * mf->maxBins * 4;
@@ -1088,12 +1094,34 @@ size_t ZSTD_createGpuMatchFinder(
         if (cudaStreamCreateWithFlags(&mf->copyStream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
         if (cudaStreamCreateWithFlags(&mf->d2hStream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
         if (cudaStreamCreateWithFlags(&mf->d2hMetaStream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
+        /* G38 : insert runs on its own stream at the LOWEST priority. A plain
+         * NonBlocking stream let the concurrent insert steal issue slots from
+         * the compute stream's greedy : greedy inflated 43.7 -> 100.7 us/batch
+         * (nsys, rep 256 MB) and ate the overlap gain. Lowest priority yields
+         * to every compute kernel : insert stretches instead (it has ~540 us
+         * of slack before the next batch's search needs the table). Devices
+         * without a priority range get 0 (harmless); fallback create keeps
+         * the MF usable if the priority API fails. */
+        {
+            int loPrio = 0, hiPrio = 0;
+            (void)cudaDeviceGetStreamPriorityRange(&loPrio, &hiPrio);
+            if (cudaStreamCreateWithPriority(&mf->insStream, cudaStreamNonBlocking, loPrio) != cudaSuccess)
+                if (cudaStreamCreateWithFlags(&mf->insStream, cudaStreamNonBlocking) != cudaSuccess) goto fail;
+        }
         for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
             if (cudaEventCreateWithFlags(&mf->evH2d[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
             if (cudaEventCreateWithFlags(&mf->evCompute[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
             if (cudaEventCreateWithFlags(&mf->evD2H[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
             if (cudaEventCreateWithFlags(&mf->evNbSeq[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
+            if (cudaEventCreateWithFlags(&mf->evIns[b], cudaEventDisableTiming) != cudaSuccess) goto fail;
         }
+        if (cudaEventCreateWithFlags(&mf->evInsTrig, cudaEventDisableTiming) != cudaSuccess) goto fail;
+        if (cudaEventCreateWithFlags(&mf->evTableReset, cudaEventDisableTiming) != cudaSuccess) goto fail;
+        /* G38 : empty-record every evIns slot on insStream so the first batch's
+         * pre-search wait (slot (0-1)%DEPTH) is satisfied immediately instead of
+         * waiting on a never-recorded event. */
+        for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++)
+            if (cudaEventRecord(mf->evIns[b], mf->insStream) != cudaSuccess) goto fail;
         {
             const char* const pe = getenv("ZSTD_GPU_PROFILE");
             if (pe && pe[0] && pe[0] != '0') {
@@ -1157,6 +1185,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->copyStream) cudaStreamSynchronize(gpuMF->copyStream);
     if (gpuMF->d2hStream) cudaStreamSynchronize(gpuMF->d2hStream);
     if (gpuMF->d2hMetaStream) cudaStreamSynchronize(gpuMF->d2hMetaStream);
+    if (gpuMF->insStream) cudaStreamSynchronize(gpuMF->insStream);   /* G38 : drain the side-stream inserts */
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->d_window[b]) cudaFree(gpuMF->d_window[b]);
     }
@@ -1166,7 +1195,8 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->d_permA) cudaFree(gpuMF->d_permA);
     if (gpuMF->d_permB) cudaFree(gpuMF->d_permB);
     if (gpuMF->d_permC) cudaFree(gpuMF->d_permC);
-    if (gpuMF->d_posHash) cudaFree(gpuMF->d_posHash);
+    for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++)
+        if (gpuMF->d_posHash[b]) cudaFree(gpuMF->d_posHash[b]);   /* G38 : per slot */
     if (gpuMF->d_blockHist) cudaFree(gpuMF->d_blockHist);
     if (gpuMF->d_blockStartLocal) cudaFree(gpuMF->d_blockStartLocal);
     if (gpuMF->d_groupTotal) cudaFree(gpuMF->d_groupTotal);
@@ -1192,12 +1222,16 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->copyStream) cudaStreamDestroy(gpuMF->copyStream);
     if (gpuMF->d2hStream) cudaStreamDestroy(gpuMF->d2hStream);
     if (gpuMF->d2hMetaStream) cudaStreamDestroy(gpuMF->d2hMetaStream);
+    if (gpuMF->insStream) cudaStreamDestroy(gpuMF->insStream);   /* G38 */
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->evH2d[b]) cudaEventDestroy(gpuMF->evH2d[b]);
         if (gpuMF->evCompute[b]) cudaEventDestroy(gpuMF->evCompute[b]);
         if (gpuMF->evD2H[b]) cudaEventDestroy(gpuMF->evD2H[b]);
         if (gpuMF->evNbSeq[b]) cudaEventDestroy(gpuMF->evNbSeq[b]);
+        if (gpuMF->evIns[b]) cudaEventDestroy(gpuMF->evIns[b]);   /* G38 */
     }
+    if (gpuMF->evInsTrig) cudaEventDestroy(gpuMF->evInsTrig);     /* G38 */
+    if (gpuMF->evTableReset) cudaEventDestroy(gpuMF->evTableReset); /* G38 */
     if (gpuMF->profile) for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) for (int p = 0; p < 8; p++) {
         if (gpuMF->profEv[b][2*p]) cudaEventDestroy(gpuMF->profEv[b][2*p]);
         if (gpuMF->profEv[b][2*p+1]) cudaEventDestroy(gpuMF->profEv[b][2*p+1]);
@@ -1217,6 +1251,14 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
 size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
 {
     if (!gpuMF) return 0;
+    /* G38 : order the table clear after every insert enqueued so far. The
+     * side-stream inserts of the previous job may still be in flight; an
+     * unordered memset would race them (a stale atomicMax landing on the
+     * zeroed table = invalid offsets = corrupted frames). */
+    if (cudaEventRecord(gpuMF->evTableReset, gpuMF->insStream) != cudaSuccess)
+        return ERROR(GPU_cudaMemcpyFailed);
+    if (cudaStreamWaitEvent(gpuMF->stream, gpuMF->evTableReset, 0) != cudaSuccess)
+        return ERROR(GPU_cudaMemcpyFailed);
     if (cudaMemsetAsync(gpuMF->d_table, 0, (size_t)(1u << gpuMF->hashLog) * 4, gpuMF->stream) != cudaSuccess)
         return ERROR(GPU_cudaMemcpyFailed);
     gpuMF->winBase = 0;
@@ -1249,6 +1291,12 @@ size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
 size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF)
 {
     if (!gpuMF) return 0;
+    /* G38 : same ordering as ZSTD_resetGpuMatchFinder - the table memset must
+     * land after the previous frame's in-flight side-stream inserts. */
+    if (cudaEventRecord(gpuMF->evTableReset, gpuMF->insStream) != cudaSuccess)
+        return ERROR(GPU_cudaMemcpyFailed);
+    if (cudaStreamWaitEvent(gpuMF->stream, gpuMF->evTableReset, 0) != cudaSuccess)
+        return ERROR(GPU_cudaMemcpyFailed);
     if (cudaMemsetAsync(gpuMF->d_table, 0, (size_t)(1u << gpuMF->hashLog) * 4, gpuMF->stream) != cudaSuccess)
         return ERROR(GPU_cudaMemcpyFailed);
     gpuMF->winBase = 0;
@@ -1305,8 +1353,12 @@ int ZSTD_gpuBatch_addBlock(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
 
 /* Submit the current batch to the GPU (asynchronous). Issues:
  *   copy stream  : [window memmove] + H2D append
- *   compute      : wait -> fillHist -> rowScan -> scatter -> search -> insert
- *   copy stream  : wait -> D2H of the per-position candidates
+ *   compute      : wait(evIns of the previous batch's insert) -> fillHist ->
+ *                  radix -> search -> greedy
+ *   insert stream: wait(search done) -> insert -> record evIns   (G38 : off the
+ *                  compute stream, overlapped with the NEXT batch's fillHist/
+ *                  radix; the table-snapshot ordering is event-based now)
+ *   d2h streams  : nbSeq (+ seq data in waitBlock)
  * The batch state is reset so the next batch can be staged. */
 /* G17 per-phase profiling helpers (no-ops unless ZSTD_GPU_PROFILE).
  * G20.0 per parity, G26 per slot (profEv[buf]) : with the chunk pipeline the
@@ -1338,6 +1390,20 @@ static void gpuProfAccum(ZSTD_GpuMatchFinder* mf, int buf)
          * match finder on every run since G28 because of exactly this. */
         unsigned const need = 3u << (2*p);
         if ((mf->profMask[buf] & need) == need) {
+            /* G38 : phase 5 (insert) runs on insStream - the evCompute wait
+             * that precedes this read does NOT cover it. ElapsedTime on a
+             * recorded-but-INCOMPLETE event returns cudaErrorNotReady and
+             * LATCHES it into the runtime last-error state (the G28 failure
+             * mode : the next submit's launch check would misfire), so make
+             * the end event complete first, then clear what the query latched.
+             * Profile-only path; the default build never gets here. */
+            if (p == 5) {
+                cudaEvent_t const eEnd = mf->profEv[buf][2*p+1];
+                if (cudaEventQuery(eEnd) != cudaSuccess) {
+                    (void)cudaEventSynchronize(eEnd);
+                    (void)cudaGetLastError();
+                }
+            }
             (void)cudaEventElapsedTime(&ms, mf->profEv[buf][2*p], mf->profEv[buf][2*p+1]);
         }
         mf->phaseMs[p] += ms;
@@ -1482,16 +1548,16 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
                 (unsigned*)gpuMF->d_blockMeta[buf], count,
                 gpuMF->hashLog, gpuMF->mls,
-                (unsigned long long*)gpuMF->d_posHash, totalPos,
+                (unsigned long long*)gpuMF->d_posHash[buf], totalPos,
                 (unsigned*)gpuMF->d_blockHist,   /* G29 : fused digit-0 hist */
                 (1u << gpuMF->passBits[0]) - 1u, 1u << gpuMF->passBits[0]);
             gpuProfRec(gpuMF, buf, 3, gpuMF->stream);
 
             gpuProfRec(gpuMF, buf, 4, gpuMF->stream);
-            unsigned long long* sortedRow = (unsigned long long*)gpuMF->d_posHash;
+            unsigned long long* sortedRow = (unsigned long long*)gpuMF->d_posHash[buf];
             {
                 unsigned const nRG = (gridR + 255u) / 256u;
-                unsigned long long* cur = (unsigned long long*)gpuMF->d_posHash;
+                unsigned long long* cur = (unsigned long long*)gpuMF->d_posHash[buf];
                 unsigned long long* nxt = (unsigned long long*)gpuMF->d_keyB;
                 unsigned bitOffset = 0;   /* G30 : cumulative pass widths */
                 for (unsigned pass = 0; pass < gpuMF->nPasses; pass++) {
@@ -1536,7 +1602,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                      * tracked by sortedRow = cur below. */
                     unsigned long long* const prev = cur;
                     cur = nxt;
-                    nxt = (prev == (unsigned long long*)gpuMF->d_posHash)
+                    nxt = (prev == (unsigned long long*)gpuMF->d_posHash[buf])
                         ? (unsigned long long*)gpuMF->d_keyA : prev;
                 }
                 sortedRow = cur;
@@ -1551,13 +1617,28 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
              * position writes its own slot), so the 16 MB-per-batch memset is
              * gone. Only the tiny per-block candidate counts still need
              * clearing (the search accumulates into them with atomics). */
+            /* G38 : the previous batch's insert runs on insStream, overlapped
+             * with this batch's fillHist/radix. Its table writes must be
+             * complete before this batch's search reads d_table - one wait per
+             * batch, placed as late as possible (the first kernel that touches
+             * the table), and BEFORE the search's start event so a stall (there
+             * should be none : insert has >= 445 us of slack against the next
+             * search) is not charged to the search phase. Slot (buf-1)%DEPTH is
+             * the previous submit's slot; every evIns was empty-recorded at
+             * creation, so the very first wait is a no-op, and after a frame/
+             * job reset the stale (already-complete) record is likewise a
+             * no-op - the reset's evTableReset ordering covers it. */
+            if (cudaStreamWaitEvent(gpuMF->stream,
+                                    gpuMF->evIns[(buf + ZSTD_GPU_DEPTH - 1u) % ZSTD_GPU_DEPTH],
+                                    0) != cudaSuccess)
+                return ERROR(GPU_cudaMemcpyFailed);
             if (cudaMemsetAsync(gpuMF->d_nbCand, 0, (size_t)count * 4, gpuMF->stream) != cudaSuccess)
                 return ERROR(GPU_cudaMemcpyFailed);
 
             gpuProfRec(gpuMF, buf, 8, gpuMF->stream);
             gpuSearch<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
-                (unsigned long long*)gpuMF->d_posHash,
+                (unsigned long long*)gpuMF->d_posHash[buf],
                 sortedRow,
                 (unsigned*)gpuMF->d_permA,
                 (unsigned*)gpuMF->d_permB,
@@ -1568,13 +1649,6 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 (unsigned*)gpuMF->d_cand, (unsigned*)gpuMF->d_nbCand);
             gpuProfRec(gpuMF, buf, 9, gpuMF->stream);   /* search end */
 
-            gpuProfRec(gpuMF, buf, 10, gpuMF->stream);   /* insert start */
-            gpuInsert<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
-                totalPos,
-                (unsigned long long*)gpuMF->d_posHash,
-                (unsigned*)gpuMF->d_table);
-            gpuProfRec(gpuMF, buf, 11, gpuMF->stream);   /* insert end */
-
             gpuProfRec(gpuMF, buf, 12, gpuMF->stream);
             gpuGreedy<<<count, ZSTD_GPU_GREEDY_THREADS, 0, gpuMF->stream>>>(
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
@@ -1584,6 +1658,39 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 (ZSTD_GpuSequence*)gpuMF->d_seq[buf],
                 (unsigned*)gpuMF->d_nbSeq[buf]);
             gpuProfRec(gpuMF, buf, 13, gpuMF->stream);
+
+            /* G38 : launch point - AFTER greedy on the host. evInsTrig is
+             * recorded here, i.e. after search AND greedy on the compute
+             * stream, so the insert still sees (and updates) the table in the
+             * old order; but greedy now runs ALONE first: with the insert
+             * overlapping greedy instead, greedy's 16 tiny blocks waited on
+             * the insert's 8192 blocks for SM slots and inflated
+             * 43.7 -> 92-101 us/batch even at lowest stream priority (nsys,
+             * rep 256 MB). Starting the insert at greedy's end parks it under
+             * the next batch's fillHist+radix (~440 us of slack before that
+             * batch's search needs the table via evIns). */
+            /* G38 : insert leaves the compute stream (launched after greedy). It is ordered after this
+             * batch's search via evInsTrig (the search must read the PRE-batch
+             * table) and the NEXT batch's search waits for it via evIns[buf],
+             * so the table-snapshot semantics are exactly the old on-stream
+             * ones - but insert's ~109 us/batch now overlap the next batch's
+             * fillHist/radix (>= 445 us of slack) instead of extending the
+             * critical path. It shares no buffer with the greedy that follows
+             * on the compute stream (greedy : window/cand/seq ; insert :
+             * posHash/table), and posHash is per-slot (G38). */
+            if (cudaEventRecord(gpuMF->evInsTrig, gpuMF->stream) != cudaSuccess)
+                return ERROR(GPU_cudaMemcpyFailed);
+            if (cudaStreamWaitEvent(gpuMF->insStream, gpuMF->evInsTrig, 0) != cudaSuccess)
+                return ERROR(GPU_cudaMemcpyFailed);
+            gpuProfRec(gpuMF, buf, 10, gpuMF->insStream);   /* insert start (on insStream) */
+            gpuInsert<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->insStream>>>(
+                totalPos,
+                (unsigned long long*)gpuMF->d_posHash[buf],
+                (unsigned*)gpuMF->d_table);
+            gpuProfRec(gpuMF, buf, 11, gpuMF->insStream);   /* insert end */
+            if (cudaEventRecord(gpuMF->evIns[buf], gpuMF->insStream) != cudaSuccess)
+                return ERROR(GPU_cudaMemcpyFailed);
+
         }
         /* Catch kernel-launch failures (e.g. "no kernel image is available" when
          * the binary was built without this GPU's architecture). Without this
