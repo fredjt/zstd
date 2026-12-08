@@ -1007,3 +1007,57 @@ exits 1) - a "rebuilt" profile ran stale code. (3) One `edit_file` call wrote
 its own elision placeholder into a source line instead of the new text; the
 build then *skipped* (see 2) and a profile measured the stale binary - always
 grep for the new text after editing, and rebuild with `;` separators.
+
+## G39 (2026-12-08): CUDA_DEVICE_MAX_CONNECTIONS=1 by default - context init 200 -> 95 ms, 256 MB wall 0.40 -> 0.29 s
+
+**Finding: the wall was never the kernels.** HOSTPROF (total 0.0454 ms/block =
+93 ms in-MF over 2048 blocks) could not explain wall 0.43-0.49 s against a
+128.7 ms kernel span. Two probes isolated the gap: (1) a 1 MB random file takes
+0.30-0.33 s with --gpu vs 0.01 s on the CPU - ~0.3 s is a FIXED per-process
+cost; (2) a standalone alloc bench (context + the MF's exact 29 device /
+9 pinned allocation sizes) showed the breakdown: **context creation ~200 ms**
+(the first cudaFree(0)/cudaMalloc absorbs it), 29 cudaMalloc 1.4-6.9 ms,
+9 cudaHostAlloc ~15 ms, frees ~5 ms. The 256 MB wall = ~0.22 s init + ~0.13 s
+kernel span + ~0.09 s host tail. cudaMalloc/cudaHostAlloc are NOT the problem;
+bringing up the context is.
+
+**Lever.** The CUDA runtime reads CUDA_DEVICE_MAX_CONNECTIONS while
+initialising its per-process driver state - and **the first CUDA call in the
+process locks it in**: a probe with setenv before any CUDA call gives context
+init 96 ms; setenv after a bare cudaGetDeviceCount gives 186 ms (no effect).
+Default context creation brings up one hardware channel per connection (~32 on
+this driver) = ~200 ms; with 1 connection it costs ~95 ms on both GPUs.
+
+**Change.** One line at the top of `ZSTD_cudaAvailable()` - the single CUDA
+entry chokepoint (every cuda* caller in lib/ and programs/ reaches CUDA
+through it, or through the MF APIs that call it first):
+`setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1", 0)`. overwrite=0: an explicit user
+setting always wins (verified: MC=8 -> 0.466 s, md5 identical). An embedding
+app that already made CUDA calls before zstd simply does not get the saving
+(harmless no-op).
+
+**Cost check (nsys, 256 MB rep, MC=1 vs default).** All 8 kernels within
+noise: search 154.8 -> 153.8, greedy 44.0 -> 44.1, insert 111.2 -> 111.0,
+scatter 127.2 -> 126.5 us; busy 96.5 -> 95.4 ms. Span 128.7 -> 137.5 ms (+7%:
+wider inter-kernel gaps on the single hardware queue) - immaterial next to the
+~105 ms init saving, and chunk-boundary gaps >0.5 ms actually DROPPED (15,
+23.1 ms -> 6, 6.0 ms). G38's SM-occupancy fear does not resurface: greedy is
+unchanged at 44 us.
+
+**Numbers** (min-of-3, --gpu -3, 256 MB rep): dev0 (3070) 0.402 -> 0.290 s,
+dev1 (3060) 0.470 -> 0.370 s. 1 MB rnd 0.30-0.33 -> 0.194 s. 16 MB rep
+0.163 s. MC=1 env from the shell matches the in-process default exactly.
+
+**Verified**: 256 MB `c51a6bff...` + 16 MB `889d4ac1...` identical (default,
+MC=8 override, device 1); round-trip 256 MB; determinism 2x + cross-device;
+`-T4` MT round-trip; G5 36/36 (8 s); sort unit test rebuilt from
+tests/gpu_sort_test.cu, exit 0 incl. n=1e6 B=5; profiler smoke (1.57 ms/batch
+total, no CPU fallback). NOTE: a stale `unsloth-tmp/gpu_sort_test` binary
+(pre-G36 source) FAILS its n=1e6 case - always rebuild with the nvcc command
+in the test's header comment before trusting it.
+
+**Remaining wall structure** (256 MB, MC=1, ~0.29 s): ~0.10 s context-init
+floor (driver-side; only a persistent-GPU-server design would remove it),
+~0.14 s kernel span, ~0.05 s host tail. Next candidates: the span itself
+(scatter 2x127 us near its BW floor, search 154 us) or the 6 ms of residual
+chunk-boundary gaps.
