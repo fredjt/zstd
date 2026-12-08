@@ -771,3 +771,58 @@ ZSTD_compressStream2 calls (no per-chunk reset; stage chunk k+1 during chunk
 k's compute). Expected : wall ~0.51 s, cadence -> ~1.84 ms/batch ~= GPU busy
 floor, busy -> ~92%. After that the radix kernels (0.83 ms/batch, ~45% of
 GPU busy) are the next kernel-side target.
+
+## G35b (2026-12-07) : primed next-input look-ahead - positive, 256 MB 545 -> 505 ms
+
+G34-alt attributed the residual boundary cost to the synchronous 8 MB feed ;
+G35 hid the fread behind compute, but the ~1.3 ms/chunk of host work at
+every ZSTD_compressStream2 boundary (chunk begin + first-batch staging +
+tail handling, with the GPU draining meanwhile) remained. G35b keeps the
+chunk pipeline warm across calls.
+
+- Library : new ZSTD_CCtx_setGpuNextInput() (zstd.h ; defined
+  unconditionally, stores pointers only) hands the GPU match finder the
+  buffer the caller is filling for the NEXT frame chunk, with an
+  acquire/release `ready` flag and a stable `loaded` byte count.
+  ZSTD_compress_frameChunk() copies it to the match finder at each
+  ZSTD_gpuChunk_begin() via ZSTD_gpuMatchFinder_setPrime() ; both MF resets
+  and the CCtx reinit path clear it.
+- gpuChunk_stageLookahead() (zstd_cuda_matchfinder.cu) : when the 3*B
+  window reaches the chunk end, it extends into the primed input - blocks
+  b >= chunkEndBlock are staged from primeSrc at (b - chunkEndBlock)*BS,
+  gated on ready==1 and within *primeLoaded bytes (a partial tail block is
+  the stream's last one). Batches spanning the boundary mix both sources ;
+  the GPU sees one continuous byte stream, so the output is unchanged.
+  ZSTD_gpuChunk_begin() anchors chunkStartBlock at
+  min(stagedUpTo, previous chunkEndBlock) : identical without priming
+  (stagedUpTo == chunkEnd then), correct when primed blocks were staged
+  early.
+- CLI : the G35 prefetcher's reader thread publishes loaded/ready with
+  release stores ; _next() reports which buffer is being filled (*nextIdx)
+  and resets its ready flag before the re-kick ; the feed loop primes with
+  that buffer, or clears the prime at EOF / when the prefetcher is off (the
+  context is reused across files). ZSTD_GPU_PRIME=0 disables just the
+  priming (exact G35 behaviour).
+
+Correctness (--gpu -3) : bit-exact ON vs ZSTD_GPU_PRIME=0 vs
+ZSTD_GPU_FEED_PREFETCH=0 on 256 MB rep + roundtrip ; 16 MB rep, 16 MB rnd,
+20 MB (partial final chunk : prime across the boundary, then the EOF probe
+clear), 8 MB single chunk (no prefetcher -> prime-clear path), stdin pipe :
+all ON==OFF + RT. G5 36/36 with the new binary.
+
+Measured (RTX 3060, CUDA_VISIBLE_DEVICES=1, --gpu -3, min-of-5, one session) :
+- 256 MB rep : prime ON 505 ms, prime OFF 545 ms (-40 ms, -7.3%), feed
+  prefetch OFF 598 ms. The OFF arms reproduce the G35 baselines (549/608)
+  within noise. The -40 ms is 31 boundaries x ~1.3 ms : G34-alt's residual
+  host work, removed almost exactly. Prediction was ~510 ms ; cumulative
+  608 -> 505 ms = -17.0% vs the G34 baseline.
+- nsys trace (prime ON, cuda trace, union-of-kernel-intervals method as
+  G34-alt/G35) : GPU span 230.2 ms (was 262.2), union-busy 208.3 ms =
+  90.5% (was 82.3% ; prediction ~92%), idle 21.9 ms (was 46.4). The
+  boundary drains are gone.
+- 16 MB : below the noise floor (one boundary inside an init-dominated
+  run), as for G35.
+
+Next : the radix kernel floor (0.83 ms/batch, ~45% of GPU busy) is the
+remaining kernel-side target ; on the host side the feed and the chunk
+boundaries are now both hidden.

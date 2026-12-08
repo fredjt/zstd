@@ -1203,3 +1203,26 @@ across ZSTD_compressStream2 calls (G34-alt lever 2) targets exactly that :
 expected wall ~0.51 s, cadence -> ~1.84 ms/batch, GPU busy -> ~92%.
 After that, the radix kernels (0.83 ms/batch, ~45% of GPU busy) remain the
 fattest kernel target.
+
+## G35b (2026-12-07) : primed next-input look-ahead - DONE, positive
+
+G35's feed prefetch hid the fread, but the GPU still drained at every 8 MB
+boundary (~1.3 ms/chunk of host work : chunk begin + first-batch staging +
+tail handling). G35b hands the prefetcher's filling buffer to the library
+(new ZSTD_CCtx_setGpuNextInput ; acquire/release ready + loaded-byte flags)
+so the chunk pipeline's look-ahead stages the coming chunk's batches across
+the current chunk's end - race-free and bit-exact, and ZSTD_gpuChunk_begin()
+anchors chunkStartBlock correctly when blocks were staged early.
+
+Measured (RTX 3060, --gpu -3, min-of-5, 256 MB rep) : prime ON 505 ms vs
+prime OFF 545 ms (= G35 control ; 549 baseline) vs prefetch OFF 598 ms (=
+G34 control ; 608 baseline). The -40 ms is 31 x ~1.3 ms : the predicted
+boundary residual, removed. nsys : GPU busy 82.3% -> 90.5% (prediction
+~92%), span 262 -> 230 ms, idle 46 -> 22 ms. Cumulative 608 -> 505 ms
+(-17.0%). G5 36/36 ; bit-exact across all env toggles incl. the 20 MB
+partial-final-chunk and stdin paths ; ZSTD_GPU_PRIME=0 is the exact G35
+behaviour.
+
+The ~0.51 s wall prediction : met (0.505). The feed and the chunk
+boundaries are now both hidden ; the radix kernel floor (0.83 ms/batch,
+~45% of GPU busy) is the next kernel-side target.
