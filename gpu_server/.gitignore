@@ -1,0 +1,3 @@
+# Compiled PoC binaries (rebuild with ./build.sh)
+zstd_gpu_server
+gpu_server_probe

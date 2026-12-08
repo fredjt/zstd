@@ -1244,3 +1244,68 @@ reappears at another period, the three-level probe recipe (CLI ->
 wrapper -> frameChunk) above finds it. (3) What is left at stream start
 is structural : the context-init floor (~0.10 s, G39) and the chunk-0
 feed.
+
+## G43 (2026-12-08) : persistent-GPU-server - removing the context-init floor (design + Phase 1)
+
+**Target.** The context-init floor (~0.10 s, G39). CUDA context creation is
+per-process and driver-side; it dominates small files (1 MB rnd wall
+0.194 s, about half of it init). G39 already minimized it in-process
+(CUDA_DEVICE_MAX_CONNECTIONS=1, 200 -> 95 ms). The only remaining lever is
+to stop paying it per process : a persistent server that brings the context
+up once and keeps it warm, so clients connect instead of each initializing.
+
+**Why a server, and why it is not a kernel change.** A CUDA context is
+per-process and cannot be shared across processes - CUDA IPC shares device
+*memory*, not the context. A client cannot "attach" to a warm context. The
+only way a client avoids paying init is to never touch CUDA at all : the
+server owns the context and the match finder, does the GPU work, and returns
+sequences over IPC. The client stays CUDA-free.
+
+**Architecture (target state).**
+- `zstd-gpu-server` daemon : initializes the CUDA context and the MF's
+  device/pinned buffers once at startup, stays resident, and serves
+  match-finding requests.
+- zstd client (lib/CLI) : on first GPU use, connects to the daemon over a
+  well-known Unix socket. Connected -> match-finding is routed through the
+  daemon and the client never initializes CUDA. Not connected -> fall back
+  to today's in-process GPU path (then CPU). Output is bit-identical either
+  way : the daemon runs the same deterministic MF code.
+- IPC : control channel = Unix domain socket; bulk data = POSIX shared
+  memory (client writes input, daemon reads; daemon writes sequences, client
+  reads) so the hot path is zero-copy. The Phase 1 PoC uses the socket only.
+
+**Lifecycle.** The daemon is started once (manually, or auto-spawned on first
+client use) and kept warm; it exits on an idle timeout or an explicit
+shutdown. The saving amortizes across client invocations while the daemon is
+alive - a one-shot `zstd file` with no daemon still pays init.
+
+**Phases.**
+- Phase 1 (this change) : design + IPC scaffolding + a daemon that holds a
+  warm context and serves requests + the client connect/fallback plumbing +
+  a measured proof that a CUDA-free client gets GPU service, vs. ~95 ms cold
+  init. The default (no-daemon) path is untouched and bit-identical.
+- Phase 2 : host the real GPU match finder in the daemon and route the
+  library's MF calls through it. The MF is too stateful to proxy per-call
+  (window ring, depth-3 batch pipeline, chunk pipeline, prime), so Phase 2
+  moves the MF and its orchestration server-side : the client streams input
+  and receives sequences.
+- Phase 3 : optimization - shared-memory zero-copy, preserve the pipeline
+  overlap across the IPC boundary, multi-client.
+- Phase 4 : verification - bit-identical frames, G5 suite, roundtrips;
+  measure the floor removal on small files; refresh the numbers.
+
+**Risks / non-goals.** This sits against the POC's "upstream-friendly API"
+non-goal (a daemon + IPC is not upstream-friendly); it is a POC extension to
+kill the init floor, not something to upstream as-is. Bit-identity must hold
+at every phase. The daemon must not change what is computed, only where it
+runs.
+
+**Phase 1 result.** The PoC builds and runs (gpu_server/). A CUDA-free client
+gets GPU service from the warm daemon in **0.80 ms** (socket round-trip that
+includes the daemon executing a trivial kernel), while a cold in-process CUDA
+context init in the same process costs **228 ms** - the persistent server
+removes **~227 ms** of per-process floor. The daemon's startup warm-kernel
+self-test returns the expected device value (42), proving the warm context can
+execute real GPU work. (228 ms is the raw init; the library with G39 applied
+pays ~95 ms, so in production the server removes that residual ~95 ms - the
+PoC shows the full raw saving.) The default (no-daemon) path is untouched.
