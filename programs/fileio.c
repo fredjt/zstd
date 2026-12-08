@@ -411,32 +411,47 @@ static void FIO_SyncCompressIO_finish(FIO_SyncCompressIO* io)
 
 #ifdef FIO_GPU_FEED_PREFETCH
 /* *************************************
-*  FIO_FeedPrefetcher : double-buffered input feed (G35)
+*  FIO_FeedPrefetcher : ring-buffered input feed (G35, ring in G42)
 ***************************************/
 /* The --gpu driver feeds FIO_GPU_FEED_SIZE bytes per ZSTD_compressStream2
  * call; without prefetch each feed is preceded by a synchronous fread
  * (~2 ms even from tmpfs), which starves the GPU at every chunk boundary
  * (G34-alt : GPU 65% busy, ~3.2 ms stalls once per 8 MB chunk). A reader
- * thread fills the alternate buffer while the main thread compresses the
+ * thread fills the upcoming buffers while the main thread compresses the
  * current chunk, hiding the read completely. One mutex+cond handoff per
  * chunk (~15 us, measured in G34) is negligible against the ~7 ms of
  * per-chunk work. If the thread cannot be created, the caller falls back
  * to the synchronous feed path. ZSTD_GPU_FEED_PREFETCH=0 forces the
- * synchronous path (A/B switch). */
+ * synchronous path (A/B switch).
+ *
+ * G42 : G35's two buffers become a ring of ZSTD_GPU_PF_DEPTH buffers
+ * (default 3; 2 restores the G35 timing). With two buffers the reader is
+ * authorized on chunk k+1 only when chunk k is handed over, so chunk k+1's
+ * fread (~3 ms on a busy machine) must fit inside chunk k's own duration :
+ * when it does not, every other chunk begins with a cold batch 0 and the
+ * GPU stalls ~2 ms at a block boundary, in self-sustaining alternation
+ * (G42 trace : big gaps on a 16 MB period, chunk times alternating
+ * 2.0 / 5.1 ms). With three buffers the reader runs two chunks ahead, the
+ * prime for chunk k+1 is filled a full chunk before the look-ahead needs
+ * it, and the alternation disappears. */
+#define FIO_PF_MAXBUF 4
 typedef struct {
-    U8*      buf[2];      /* the two feed buffers */
+    U8*      buf[FIO_PF_MAXBUF]; /* the ring of feed buffers */
     size_t   cap;         /* capacity of each buffer */
+    int      depth;       /* ring depth, 2..FIO_PF_MAXBUF */
     FILE*    src;
     pthread_t th;
     int      thStarted;
     pthread_mutex_t mx;
-    pthread_cond_t  cvKick;    /* main -> reader : fill buffer index `target` */
-    pthread_cond_t  cvReady;   /* reader -> main : buffer `doneIdx` is filled */
+    pthread_cond_t  cvKick;    /* main -> reader : further chunks authorized */
+    pthread_cond_t  cvReady;   /* reader -> main : a chunk has been filled */
     int      stop;
-    int      target;          /* buffer the reader must fill, -1 : none */
-    size_t   loaded[2];       /* bytes read into each buffer */
-    int      ready[2];        /* G35b : 1 once loaded[i] is final and the bytes are stable (atomic) */
-    int      doneIdx;         /* buffer filled and awaiting main, -1 : none */
+    long long seq;             /* chunk index _next() hands over next */
+    long long fillNext;        /* next chunk index the reader picks up */
+    long long kickTo;          /* last chunk index the reader may fill */
+    long long doneSeq;         /* last chunk index filled by the reader, -1 : none */
+    size_t   loaded[FIO_PF_MAXBUF]; /* bytes read into each buffer */
+    int      ready[FIO_PF_MAXBUF];  /* G35b : 1 once loaded[i] is final and the bytes are stable (atomic) */
     int      eof;             /* reader saw a short read / EOF */
     int      readErr;         /* reader saw ferror() */
 } FIO_FeedPrefetcher;
@@ -445,17 +460,20 @@ static void* FIO_FeedPrefetcher_thread(void* arg)
 {
     FIO_FeedPrefetcher* const pf = (FIO_FeedPrefetcher*)arg;
     for (;;) {
+        long long c;
         int i;
         size_t n;
         pthread_mutex_lock(&(pf->mx));
-        while ((pf->target < 0) && !(pf->stop))
+        while ((pf->fillNext > pf->kickTo) && !(pf->stop))
             pthread_cond_wait(&(pf->cvKick), &(pf->mx));
         if (pf->stop) {
             pthread_mutex_unlock(&(pf->mx));
             break;
         }
-        i = pf->target;
-        pf->target = -1;
+        c = pf->fillNext++;
+        i = (int)(c % pf->depth);
+        /* G35b : this buffer is being refilled - not stable yet */
+        __atomic_store_n(&(pf->ready[i]), 0, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&(pf->mx));
 
         /* fread() loops internally; a short return means EOF or error.
@@ -465,39 +483,51 @@ static void* FIO_FeedPrefetcher_thread(void* arg)
         pthread_mutex_lock(&(pf->mx));
         /* G35b : publish the fill for the library's lock-free look-ahead :
          * loaded (release) then ready (release). The library reads the bytes only
-         * after observing ready==1 (acquire), and _next() resets ready before
-         * re-kicking this buffer - which the single-threaded caller issues only
-         * after the library is done staging from it. */
+         * after observing ready==1 (acquire). */
         __atomic_store_n(&(pf->loaded[i]), n, __ATOMIC_RELEASE);
-        __atomic_store_n(&(pf->ready[i]), 1, __ATOMIC_RELEASE);
         if (n < pf->cap) {
             pf->eof = 1;
             if (ferror(pf->src))
                 pf->readErr = 1;
         }
-        pf->doneIdx = i;
+        __atomic_store_n(&(pf->ready[i]), 1, __ATOMIC_RELEASE);
+        pf->doneSeq = c;   /* under the lock : _next() waits on this */
         pthread_cond_signal(&(pf->cvReady));
         pthread_mutex_unlock(&(pf->mx));
     }
     return NULL;
 }
 
-/* Start prefetching `cap`-byte chunks from `src` into freshly allocated
- * double buffers, and kick the reader on buffer 0 immediately (the first
- * _next() then waits on it exactly like a synchronous fread would have).
- * @return : 1 on success (the caller must call _stop() once done),
- *           0 on any failure (caller keeps the synchronous feed path). */
+/* Start prefetching `cap`-byte chunks from `src` into a ring of freshly
+ * allocated buffers, and authorize the reader on the first `depth` chunks
+ * immediately (the first _next() then waits on chunk 0 exactly like a
+ * synchronous fread would have). ZSTD_GPU_PF_DEPTH selects the ring depth
+ * (2..4, default 3). @return : 1 on success (the caller must call _stop()
+ * once done), 0 on any failure (caller keeps the synchronous feed path). */
 static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t cap)
 {
+    int d = 3;
+    int j;
+    {   const char* const dEnv = getenv("ZSTD_GPU_PF_DEPTH");
+        if (dEnv != NULL) {
+            int const dd = atoi(dEnv);
+            if ((dd >= 2) && (dd <= FIO_PF_MAXBUF))
+                d = dd;
+        }
+    }
     memset(pf, 0, sizeof(*pf));
+    pf->depth = d;
     pf->cap = cap;
     pf->src = src;
-    pf->target = -1;
-    pf->doneIdx = -1;
-    pf->buf[0] = (U8*)malloc(cap);
-    pf->buf[1] = (U8*)malloc(cap);
-    if ((pf->buf[0] == NULL) || (pf->buf[1] == NULL))
-        goto _end;
+    pf->seq = 0;
+    pf->fillNext = 0;
+    pf->kickTo = (long long)d - 1;
+    pf->doneSeq = -1;
+    for (j = 0; j < d; j++) {
+        pf->buf[j] = (U8*)malloc(cap);
+        if (pf->buf[j] == NULL)
+            goto _end;
+    }
     if (pthread_mutex_init(&(pf->mx), NULL) != 0)
         goto _end;
     if (pthread_cond_init(&(pf->cvKick), NULL) != 0)
@@ -508,7 +538,6 @@ static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t ca
         goto _end_cond2;   /* not fatal : degrade to the synchronous feed */
     pf->thStarted = 1;
     pthread_mutex_lock(&(pf->mx));
-    pf->target = 0;
     pthread_cond_signal(&(pf->cvKick));
     pthread_mutex_unlock(&(pf->mx));
     return 1;
@@ -519,40 +548,52 @@ _end_cond1:
 _end_mutex:
     pthread_mutex_destroy(&(pf->mx));
 _end:
-    free(pf->buf[0]);
-    free(pf->buf[1]);
-    pf->buf[0] = NULL;
-    pf->buf[1] = NULL;
+    for (j = 0; j < pf->depth; j++) {
+        free(pf->buf[j]);
+        pf->buf[j] = NULL;
+    }
     return 0;
 }
 
 /* Wait for the next prefetched chunk and hand it over. The caller must have
- * fully consumed the previous chunk before calling : this hands that buffer
- * back to the reader for the chunk after next. Returns a zero-size probe at
- * EOF (same shape as FIO_SyncCompressIO_fillBuffer()'s EOF iteration), and
- * EXM_THROW(37) on a read error, from the calling thread. */
+ * fully consumed the previous chunk before calling : that frees the ring
+ * slot this chunk last occupied, so the reader may then be authorized
+ * `depth - 1` chunks further ahead (this is the prefetch). Returns a
+ * zero-size probe at EOF (same shape as FIO_SyncCompressIO_fillBuffer()'s
+ * EOF iteration), and EXM_THROW(37) on a read error, from the calling
+ * thread. *nextIdx : ring index of the buffer holding - or being filled
+ * with - the NEXT chunk (the GPU look-ahead's prime), or -1 at EOF. */
 static void FIO_FeedPrefetcher_next(FIO_FeedPrefetcher* pf,
                                   const U8** buffer, size_t* size, int* nextIdx)
 {
     *nextIdx = -1;
+    long long k;
     int i, err;
     pthread_mutex_lock(&(pf->mx));
-    while ((pf->doneIdx < 0) && (pf->readErr == 0) && (pf->eof == 0))
+    k = pf->seq;
+    i = (int)(k % pf->depth);
+    while ((pf->doneSeq < k) && (pf->readErr == 0) && (pf->eof == 0))
         pthread_cond_wait(&(pf->cvReady), &(pf->mx));
     err = pf->readErr;
-    i = pf->doneIdx;
     *buffer = pf->buf[0];   /* any valid pointer ; size 0 at the EOF probe */
     *size = 0;
-    if ((err == 0) && (i >= 0)) {
+    if ((err == 0) && (pf->doneSeq >= k)) {
         *size = pf->loaded[i];
-        pf->doneIdx = -1;
+        pf->seq = k + 1;
         if (pf->eof == 0) {
-            /* buffer 1-i was fully consumed by the caller before this call,
-             * so the reader may overwrite it now : this is the prefetch. */
-            __atomic_store_n(&(pf->ready[1 - i]), 0, __ATOMIC_RELAXED);  /* G35b : being refilled - not stable yet */
-            pf->target = 1 - i;
-            pthread_cond_signal(&(pf->cvKick));
-            *nextIdx = 1 - i;   /* G35b : the reader is filling this buffer now */
+            /* G42 : the prime for chunk k+1 must not expose a stale fill :
+             * if the reader has not picked this buffer up yet, mark it not
+             * ready now (the reader clears it again on pick-up). */
+            if (pf->fillNext <= k + 1)
+                __atomic_store_n(&(pf->ready[(k + 1) % pf->depth]), 0, __ATOMIC_RELAXED);
+            /* authorize the reader up to chunk k+depth-1 : the buffers it
+             * may then overwrite held chunks fully consumed at least one
+             * _next() ago (and, for the look-ahead, at least two). */
+            if (pf->kickTo < k + pf->depth - 1) {
+                pf->kickTo = k + pf->depth - 1;
+                pthread_cond_signal(&(pf->cvKick));
+            }
+            *nextIdx = (int)((k + 1) % pf->depth);
         }
         *buffer = pf->buf[i];
     }
@@ -565,6 +606,7 @@ static void FIO_FeedPrefetcher_next(FIO_FeedPrefetcher* pf,
  * in-flight read first (same blocking semantics as the synchronous path). */
 static void FIO_FeedPrefetcher_stop(FIO_FeedPrefetcher* pf)
 {
+    int j;
     if (!pf->thStarted)
         return;
     pthread_mutex_lock(&(pf->mx));
@@ -575,12 +617,13 @@ static void FIO_FeedPrefetcher_stop(FIO_FeedPrefetcher* pf)
     pthread_cond_destroy(&(pf->cvKick));
     pthread_cond_destroy(&(pf->cvReady));
     pthread_mutex_destroy(&(pf->mx));
-    free(pf->buf[0]);
-    free(pf->buf[1]);
-    pf->buf[0] = NULL;
-    pf->buf[1] = NULL;
+    for (j = 0; j < pf->depth; j++) {
+        free(pf->buf[j]);
+        pf->buf[j] = NULL;
+    }
     pf->thStarted = 0;
 }
+
 #endif /* FIO_GPU_FEED_PREFETCH */
 
 #endif /* ZSTD_NOCOMPRESS */
@@ -2162,12 +2205,12 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
     }
 
 #ifdef FIO_GPU_FEED_PREFETCH
-    /* G35 : double-buffered input feed prefetch. The reader thread reads
-     * chunk k+1 while the GPU works on chunk k, hiding the synchronous fread
+    /* G35 : ring-buffered input feed prefetch (G42 : depth-3 ring). The
+     * reader thread runs ahead of the GPU, hiding the synchronous fread
      * that otherwise stalls the GPU at every FIO_GPU_FEED_SIZE boundary
-     * (G34-alt). Not worth starting for an input that fits in a single feed
-     * chunk (nothing to overlap) ; ZSTD_GPU_FEED_PREFETCH=0 forces the old
-     * synchronous path. */
+     * (G34-alt, G42). Not worth starting for an input that fits in a single
+     * feed chunk (nothing to overlap) ; ZSTD_GPU_FEED_PREFETCH=0 forces the
+     * old synchronous path. */
     memset(&pf, 0, sizeof(pf));
     if (prefs->gpuEnabled) {
         const char* const pfEnv = getenv("ZSTD_GPU_FEED_PREFETCH");
@@ -2207,8 +2250,9 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
             int nextIdx;
             FIO_FeedPrefetcher_next(&pf, &chunk, &chunkLoaded, &nextIdx);
             if (primeOn) {
-                /* G35b : hand the buffer the reader is filling (the next
-                 * chunk) to the GPU look-ahead ; at EOF clear any prime. */
+                /* G35b : hand the next chunk's buffer - filled, or being
+                 * filled, by the reader (G42 ring) - to the GPU look-ahead ;
+                 * at EOF clear any prime. */
                 if (nextIdx >= 0)
                     ZSTD_CCtx_setGpuNextInput(ress->cctx, pf.buf[nextIdx], pf.cap,
                                               &pf.ready[nextIdx], &pf.loaded[nextIdx]);
