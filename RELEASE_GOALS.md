@@ -1158,3 +1158,48 @@ Levers (ordered) :
   scales with size; the asymptote is the feed bandwidth itself, serialized).
 - The radix kernel floor (0.83 ms/batch, 45% of GPU busy - the old G35
   candidate) remains the next kernel-side target once the feed is fixed.
+
+## G35 (2026-12-07) : double-buffered input feed prefetch - DONE, positive
+
+Implements the G34-alt lever 1 : a reader thread in the CLI reads chunk k+1
+while the GPU works on chunk k, hiding the synchronous FIO_GPU_FEED_SIZE fread
+(~2.0 ms/chunk on tmpfs, more on real storage) that starved the GPU at every
+8 MB boundary.
+
+Implementation (programs/fileio.c, `FIO_FeedPrefetcher`) :
+- Two feed buffers + reader thread; mutex+cond handoff per chunk (~15 us vs
+  ~7 ms of chunk work - the G34 lesson applies per-block, not per-chunk).
+- `_next()` waits for the filled buffer, hands the (fully consumed) other
+  buffer back to the reader, and returns the chunk; a zero-size probe at EOF
+  mirrors fillBuffer's EOF iteration; read errors re-throw EXM_THROW(37) on
+  the calling thread; pthread_create failure degrades to the synchronous
+  path; inputs fitting one feed chunk skip the thread; the buffers are
+  independent of FIO_SyncCompressIO (consumeBytes skipped when active).
+- Guarded by ZSTD_CUDA + POSIX (linux/apple/unix, not _WIN32) : default and
+  Windows builds compile to the old code path (verified with the full CI
+  warning set + -Werror, both modes). Kill switch ZSTD_GPU_FEED_PREFETCH=0
+  forces the synchronous path (A/B in one binary).
+
+Correctness : bit-identical ON==OFF on all three baselines - 16 MB rep
+889d4ac1..., 256 MB rep c51a6bff... (x3 deterministic), 16 MB rnd
+8c16b120...; roundtrips byte-exact (zstd -d + cmp); stdin pipe; 20 MB
+partial-final-chunk; 8 MB single-chunk (thread skipped); G5 36/36; traced
+output md5 == baseline.
+
+Measured (RTX 3060, --gpu -3, min-of-5, same session) :
+- 256 MB rep : 608 -> 549 ms (-9.7%); prediction was ~0.55 s. hit.
+- 16 MB rep : 314 -> 318 ms - noise, as predicted (init-dominated, one
+  boundary stall ~3 ms total).
+- nsys (same method as G34-alt) : GPU span 335.2 -> 262.2 ms, busy
+  65.0% -> 82.3% (predicted ~81%), idle 117.2 -> 46.4 ms. All 33 chunk freads
+  now run on the reader thread; only the 2-3 stream-start reads (before any
+  GPU work exists) do not overlap - one-off. Median batch cadence 1778 us
+  vs the 1700 us GPU busy floor.
+
+Remaining (G35b) : 31 boundary cadences still ~3.1-3.2 ms (were ~5.0) -
+the ~1.3 ms/chunk of host-side chunk-boundary work (chunk begin + first-batch
+staging + tail) is still serialized on the main thread. Keeping the MF warm
+across ZSTD_compressStream2 calls (G34-alt lever 2) targets exactly that :
+expected wall ~0.51 s, cadence -> ~1.84 ms/batch, GPU busy -> ~92%.
+After that, the radix kernels (0.83 ms/batch, ~45% of GPU busy) remain the
+fattest kernel target.

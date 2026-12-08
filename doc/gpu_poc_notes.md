@@ -701,3 +701,73 @@ longer - the fix must overlap read and compute, not just read faster.
    serialized read time is the asymptote). Not the fix.
 4. After the feed is fixed, the radix kernels (0.83 ms/batch, 45% of GPU
    busy) are the next target (the old G35 candidate).
+
+## G35 (2026-12-07) : input feed prefetch - positive, 256 MB 608 -> 549 ms
+
+Goal (G34-alt lever 1) : overlap the synchronous 8 MB fread with chunk
+compute so the GPU is never data-starved at a chunk boundary.
+
+Design (programs/fileio.c, FIO_FeedPrefetcher, guarded ZSTD_CUDA + POSIX) :
+- buf[2] double buffer + one reader thread. Protocol : main kicks `target`
+  (buffer index) via cvKick; reader freads the whole buffer lock-free, sets
+  loaded[i]/doneIdx, signals cvReady; main's _next() waits cvReady, takes the
+  filled buffer i, and immediately kicks 1-i - which the caller has fully
+  consumed (the inner loop ingests the whole chunk), so the ping-pong
+  invariant "the kicked buffer is always free" holds by construction. At most
+  one fill in flight; strict alternation, no buffer is ever read and written
+  concurrently.
+- EOF handling mirrors fillBuffer exactly : a short fread sets eof; the next
+  _next() returns a zero-size probe (valid pointer, size 0) instead of
+  waiting, producing the same final e_end flush iteration as the sync path.
+  For a known fileSize the loop exits on readsize==fileSize before the probe
+  is needed; a fill kicked just before exit completes at EOF and is joined.
+- Errors : reader records ferror; _next() re-throws EXM_THROW(37, "Read
+  error") on the calling thread (same code/message as fillBuffer). EXM_THROW
+  exits the process, so no lock is held across it (and the unlock happens
+  before the throw anyway).
+- Lifecycle : start() per file (after pledgedSrcSize init), stop() right
+  after the main loop (stop flag + cvKick signal + join; the thread may
+  finish one in-flight read first - same blocking semantics as the sync
+  path, Ctrl-C interrupts fread as before). pthread_create/malloc/cond init
+  failure -> start() returns 0 and the caller keeps the sync path for the
+  whole file. pf buffers are independent of FIO_SyncCompressIO (consumeBytes
+  is skipped when active; syncIO->src* stays untouched).
+- Skips the thread when fileSize <= inCapacity (single chunk : nothing to
+  overlap) - small-file batches pay no thread cost. stdin (unknown size)
+  always prefetches. ZSTD_GPU_FEED_PREFETCH=0 forces the sync path.
+- Non-CUDA and _WIN32 builds : the macro is undefined, the preprocessor
+  removes everything; verified fileio.c compiles clean (CI warning set +
+  -Werror) in both modes.
+
+Correctness : ON==OFF bit-identical on 16 MB rep (889d4ac1...), 256 MB rep
+(c51a6bff..., x3 runs), 16 MB rnd (8c16b120...) - the ON and OFF runs use
+the same binary, toggled by env; roundtrips byte-exact; stdin pipe RT; 20 MB
+(partial final chunk : 2 full + 4 MB) ON==OFF + RT; 8 MB single chunk
+(thread skipped) ON==OFF; G5 36/36 with the new binary; nsys-traced output
+md5 == baseline.
+
+Measured (RTX 3060, CUDA_VISIBLE_DEVICES=1, --gpu -3, min-of-5, one session) :
+- 256 MB rep : OFF 608 ms, ON 549 ms (-59 ms, -9.7%). The saving matches
+  31 hidden freads x ~1.9 ms of critical-path time exactly.
+- 16 MB rep : OFF 314, ON 318 - noise. 16 MB has ONE chunk boundary (~3 ms
+  hiding potential) inside a ~0.30 s init-dominated run; below the noise
+  floor. Prefetch is a large-file lever, as G34-alt predicted.
+- nsys trace of the ON path (256 MB, cuda+osrt, same method as G34-alt) :
+  GPU span 262.2 ms (was 335.2), union-busy 215.8 ms = 82.3% (was 65.0%;
+  prediction ~81%), idle 46.4 ms (was 117.2). Cadence : median 1778 us (was
+  1809), p25 1543, max 3746 us; the 31 every-4th-boundary stalls remain but
+  shrank from ~5.0 to ~3.1-3.2 ms.
+- OSRT : 33 chunk freads ALL on the reader thread (avg 3.1 ms under trace
+  inflation; 2.0 ms untraced), plus 2 negligible main-thread reads (18 us).
+  Only the 2 stream-start reads (437.8/443.7 ms, before the first kernel -
+  host init) and one ramp-up read (38% overlap) do not overlap GPU activity;
+  everything else runs fully hidden under compute.
+
+Remaining boundary cost = G35b : the ~1.3 ms/chunk of host-side chunk-boundary
+work (chunk begin + first-batch staging + tail handling, pure host - zero CUDA
+API calls, see G34-alt dissection) is still on the main thread's critical
+path. The fix is library-side : keep the MF pipeline warm across
+ZSTD_compressStream2 calls (no per-chunk reset; stage chunk k+1 during chunk
+k's compute). Expected : wall ~0.51 s, cadence -> ~1.84 ms/batch ~= GPU busy
+floor, busy -> ~92%. After that the radix kernels (0.83 ms/batch, ~45% of
+GPU busy) are the next kernel-side target.
