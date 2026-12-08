@@ -62,6 +62,20 @@
 #define ZSTD_GPU_MAX_SEQS       (ZSTD_GPU_BLOCKSIZE / 4) /* 32768 seqs/block max */
 #define ZSTD_GPU_MATCH_CAP      8u                       /* search count cap (bytes) */
 #define ZSTD_GPU_THREADS        256u                     /* threads per CUDA block */
+/* G36 : "fat" radix CUDA blocks. The radix pipeline's position kernels
+ * (gpuFillHist, gpuRadixHist, gpuRadixScatter) each cover ZSTD_GPU_RADIX_E
+ * consecutive segments of ZSTD_GPU_THREADS positions per CUDA block
+ * (segment-major : every per-segment load/store stays coalesced), so the
+ * radix grid is ZSTD_GPU_RADIX_E x smaller. The per-block histogram rows
+ * (d_blockHist, d_blockStartLocal - written by the hist/fillHist and read
+ * + written by ScanL1, ~24 MB/batch at the old 8192-block grid) shrink by
+ * the same factor, which is most of the radix's ScanL1 cost; the key
+ * scatter traffic is unchanged. The sort RESULT is bit-identical : the
+ * fat block's rank simply counts its whole 1024-position span, and the
+ * scans prefix over the coarser partition. search/insert keep the 1:1
+ * grid (they are not histogram-bound). */
+#define ZSTD_GPU_RADIX_E        4u
+#define ZSTD_GPU_RADIX_POS      (ZSTD_GPU_THREADS * ZSTD_GPU_RADIX_E)  /* 1024 */
 /* The greedy extends each match with the whole CUDA block (one block per
  * frame block) : ZSTD_GPU_GREEDY_THREADS x 8 B per round, so a whole-block
  * match is ~64 rounds instead of the old single-warp ~512. The rounds are
@@ -173,19 +187,25 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
     for (unsigned e = threadIdx.x; e < bins0; e += blockDim.x) s_hist[e] = 0u;
     __syncthreads();
 
-    unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned const active = (t < totalPos);
-    unsigned a = 0;
-    unsigned h = 0xFFFFFFFFu;   /* inactive lanes : outside the hash range */
-    if (active) {
-        unsigned i, pib;
-        gpuBatchLocate(s_meta, B, t, i, a, pib);
-        h = gpuHash(d_window + (a - winBase), hashLog, mls);
-        d_posHash[t] = ((unsigned long long)a << 32) | (unsigned long long)h;
-        /* G29 : digit 0 of the hash is its low passBits[0] bits - counted
-         * right here, where the hash is in registers, so pass 0 needs no
-         * standalone gpuRadixHist re-read of the array this just wrote. */
-        atomicAdd(&s_hist[h & digit0Mask], 1u);
+    /* G36 : fat block - ZSTD_GPU_RADIX_E segments of blockDim consecutive
+     * positions, segment-major (each segment's d_posHash stores and window
+     * reads stay coalesced). The fused digit-0 histogram now describes the
+     * fat block's whole span, which is exactly what the scans (launched on
+     * the fat grid) prefix over. */
+    unsigned const tFirst = (blockIdx.x * blockDim.x) * ZSTD_GPU_RADIX_E + threadIdx.x;
+    #pragma unroll
+    for (unsigned s = 0; s < ZSTD_GPU_RADIX_E; s++) {
+        unsigned const t = tFirst + s * blockDim.x;
+        if (t < totalPos) {
+            unsigned i, a, pib;
+            gpuBatchLocate(s_meta, B, t, i, a, pib);
+            unsigned const h = gpuHash(d_window + (a - winBase), hashLog, mls);
+            d_posHash[t] = ((unsigned long long)a << 32) | (unsigned long long)h;
+            /* G29 : digit 0 of the hash is its low passBits[0] bits - counted
+             * right here, where the hash is in registers, so pass 0 needs no
+             * standalone gpuRadixHist re-read of the array this just wrote. */
+            atomicAdd(&s_hist[h & digit0Mask], 1u);
+        }
     }
     __syncthreads();
     for (unsigned e = threadIdx.x; e < bins0; e += blockDim.x)
@@ -271,12 +291,18 @@ __global__ void gpuRadixHist(const unsigned long long* __restrict__ d_keys,
                              unsigned* __restrict__ d_blockHist)
 {
     __shared__ unsigned s_hist[ZSTD_GPU_MAX_BINS];
-    unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
     for (unsigned e = threadIdx.x; e < bins; e += blockDim.x) s_hist[e] = 0;
     __syncthreads();
-    if (t < totalPos) {
-        unsigned const d = (unsigned)((d_keys[t] >> bitOffset) & digitMask);
-        atomicAdd(&s_hist[d], 1);
+    /* G36 : fat block (see gpuFillHist) - ZSTD_GPU_RADIX_E coalesced
+     * segments per CUDA block. */
+    unsigned const tFirst = (blockIdx.x * blockDim.x) * ZSTD_GPU_RADIX_E + threadIdx.x;
+    #pragma unroll
+    for (unsigned s = 0; s < ZSTD_GPU_RADIX_E; s++) {
+        unsigned const t = tFirst + s * blockDim.x;
+        if (t < totalPos) {
+            unsigned const d = (unsigned)((d_keys[t] >> bitOffset) & digitMask);
+            atomicAdd(&s_hist[d], 1);
+        }
     }
     __syncthreads();
     for (unsigned e = threadIdx.x; e < bins; e += blockDim.x)
@@ -357,65 +383,130 @@ __global__ void gpuRadixScatter(const unsigned long long* __restrict__ d_keys,
                                 unsigned long long* __restrict__ d_keysB,
                                 unsigned* __restrict__ d_perm)
 {
-    unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned const active = (t < totalPos);
-    unsigned long long const key = active ? d_keys[t] : 0ull;
-    unsigned const dd = active ? (unsigned)((key >> bitOffset) & digitMask) : 0u;
     unsigned const lane = threadIdx.x & 31u;
     unsigned const warp = threadIdx.x >> 5u;
-    unsigned localRank = 0;
+    unsigned const g = blockIdx.x / 256;
+    /* G36 : fat block - this CUDA block scatters ZSTD_GPU_RADIX_E
+     * consecutive segments of blockDim positions (segment-major, so every
+     * key load and perm store stays coalesced). Stability across segments :
+     * an element's rank must count ALL earlier same-digit elements of the
+     * fat block's span -
+     *   rank = (earlier segments, all warps)      s_prior[dd], accumulated
+     *        + (this segment, lower warps)        s_wcnt[w][dd]
+     *        + (this warp, lower lanes)           popc(mask & below)
+     * s_wcnt is overwritten per segment (it describes the CURRENT segment),
+     * s_prior accumulates the earlier ones. Integer adds are order-exact,
+     * so the accumulation stays deterministic. */
+    unsigned const tFirst = (blockIdx.x * blockDim.x) * ZSTD_GPU_RADIX_E + threadIdx.x;
 #if __CUDA_ARCH__ >= 700
-    __shared__ unsigned s_wcnt[8][ZSTD_GPU_MAX_BINS];   /* per-warp digit counts (16 KB) */
-    for (unsigned w = 0; w < 8u; w++)                   /* zero this pass's bins, per row */
-        for (unsigned e = threadIdx.x; e < bins; e += blockDim.x)
-            s_wcnt[w][e] = 0u;
-    __syncthreads();
-    /* The ballot is OUTSIDE the active branch : a full-mask sync requires
-     * every lane of the warp, and the last CUDA block is partially filled
-     * (totalPos % blockDim != 0 in general) - an inactive lane that skipped
-     * the ballot would deadlock the warp. Only the match_any call takes the
-     * (subset) active mask. */
-    unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
-    if (active) {
-        unsigned const mask = __match_any_sync(activeMask, dd);
-        unsigned const leader = (unsigned)__ffs(mask) - 1u;
-        if (lane == leader)
-            s_wcnt[warp][dd] = __popc(mask);
-        localRank = __popc(mask & ((1u << lane) - 1u));
+    /* G36 : s_wcnt is zeroed per segment (see below), so it is stored flat
+     * and zeroed with 16-byte shared stores - 4 uint4 stores per thread per
+     * segment instead of 16 scalar ones (the scalar zeroing cost ~20 us/batch
+     * on the 512-bin pass). Reader/writer indexing is unchanged :
+     * s_wcntU[w * bins + dd] (rows are `bins` wide, bins % 4 == 0). One
+     * array, cast to uint4 for the zeroing (16B-aligned). */
+    __shared__ __align__(16) unsigned s_wcntU[8u * ZSTD_GPU_MAX_BINS]; /* per-warp digit counts, CURRENT segment (16 KB) */
+    __shared__ unsigned s_prior[ZSTD_GPU_MAX_BINS];                    /* earlier-segment digit totals (2 KB) */
+    {
+        uint4* const v = (uint4*)s_wcntU;
+        unsigned const nU = (8u * bins) / 4u;   /* uint4 cells to zero (this pass's bins) */
+        for (unsigned e = threadIdx.x; e < nU; e += blockDim.x)
+            v[e] = make_uint4(0u, 0u, 0u, 0u);
     }
+    for (unsigned e = threadIdx.x; e < bins; e += blockDim.x)
+        s_prior[e] = 0u;
     __syncthreads();
-    if (active) {
-        for (unsigned w = 0; w < warp; w++)
-            localRank += s_wcnt[w][dd];
+    #pragma unroll
+    for (unsigned s = 0; s < ZSTD_GPU_RADIX_E; s++) {
+        /* s_wcnt describes the CURRENT segment only : a warp's leader writes
+         * ONE entry per segment (its digit group), so stale entries from the
+         * previous segment would leak into this segment's rank sums - re-zero
+         * every segment (vectorized : 8*bins/4 uint4 cells, strided over the
+         * block's threads). s_prior is NOT re-zeroed : it accumulates the
+         * earlier segments by design. */
+        if (s > 0) {
+            uint4* const v = (uint4*)s_wcntU;
+            unsigned const nU = (8u * bins) / 4u;
+            for (unsigned e = threadIdx.x; e < nU; e += blockDim.x)
+                v[e] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();   /* zeroing visible ; previous segment's reads done */
+        unsigned const t = tFirst + s * blockDim.x;
+        unsigned const active = (t < totalPos);
+        unsigned long long const key = active ? d_keys[t] : 0ull;
+        unsigned const dd = active ? (unsigned)((key >> bitOffset) & digitMask) : 0u;
+        unsigned localRank = 0;
+        unsigned grpCnt = 0;   /* leader-only : this warp's count for dd */
+        /* The ballot is OUTSIDE the active branch : a full-mask sync requires
+         * every lane of the warp, and the last CUDA block is partially filled
+         * (totalPos % ZSTD_GPU_RADIX_POS != 0 in general) - an inactive lane
+         * that skipped the ballot would deadlock the warp. Only the match_any
+         * call takes the (subset) active mask. */
+        unsigned const activeMask = __ballot_sync(0xFFFFFFFFu, (int)active);
+        if (active) {
+            unsigned const mask = __match_any_sync(activeMask, dd);
+            unsigned const leader = (unsigned)__ffs(mask) - 1u;
+            if (lane == leader) {
+                s_wcntU[warp * bins + dd] = __popc(mask);
+                grpCnt = __popc(mask);
+            }
+            localRank = __popc(mask & ((1u << lane) - 1u));
+        }
+        __syncthreads();
+        if (active) {
+            localRank += s_prior[dd];
+            for (unsigned w = 0; w < warp; w++)
+                localRank += s_wcntU[w * bins + dd];
+            unsigned const dst = d_digitStart[dd] + d_groupPrefix[g * bins + dd]
+                               + d_blockStartLocal[blockIdx.x * bins + dd] + localRank;
+            d_keysB[dst] = key;
+            /* G31 : record this INPUT slot's sorted destination in input order
+             * (t is the thread's own input index, so this store is coalesced).
+             * The driver passes it only on pass 0 (d_permA) and the last pass
+             * (d_permB) : the search recovers j = d_permB[d_permA[t]] with one
+             * random 4-byte read, replacing the old d_slot[pos] = dst inverse
+             * permutation - position-indexed, so its store scattered ~0.6
+             * ms/batch of DRAM read-modify-write even fused into the scatter
+             * (G28/G30). nullptr on the middle passes. */
+            if (d_perm) d_perm[t] = dst;
+        }
+        __syncthreads();   /* every s_wcnt/s_prior read of this segment done */
+        if (grpCnt)        /* one leader per (warp, digit) : feeds the next segment */
+            atomicAdd(&s_prior[dd], grpCnt);
     }
 #else
     /* Pre-Volta fallback (G23.2-style gating) : the original deterministic
-     * O(T^2) rank - each thread counts the lower-indexed threads carrying
-     * the same digit. Slower on dense digits, but exact, and schedulable on
-     * sm_61 where __match_any_sync does not exist. */
-    __shared__ unsigned s_digit[ZSTD_GPU_MAX_BINS];
-    s_digit[threadIdx.x] = dd;
-    __syncthreads();
-    if (active) {
-        for (unsigned j = 0; j < threadIdx.x; j++)
-            if (s_digit[j] == dd) localRank++;
+     * O(T^2) rank, extended to the fat span - each thread counts the
+     * lower-indexed positions of the fat block carrying the same digit
+     * (earlier segments in full, then this segment below it). Slower on
+     * dense digits, but exact, and schedulable on sm_61 where
+     * __match_any_sync does not exist. Earlier segments are fully active
+     * whenever a later segment has any active thread (positions are
+     * segment-major), so their slots all hold real digits; slots at/after
+     * totalPos carry dd = 0 but are never counted by an active thread. */
+    __shared__ unsigned s_digit[ZSTD_GPU_RADIX_POS];
+    #pragma unroll
+    for (unsigned s = 0; s < ZSTD_GPU_RADIX_E; s++) {
+        unsigned const t = tFirst + s * blockDim.x;
+        unsigned const active = (t < totalPos);
+        unsigned long long const key = active ? d_keys[t] : 0ull;
+        unsigned const dd = active ? (unsigned)((key >> bitOffset) & digitMask) : 0u;
+        s_digit[s * blockDim.x + threadIdx.x] = dd;
+        __syncthreads();
+        if (active) {
+            unsigned localRank = 0;
+            for (unsigned s2 = 0; s2 < s; s2++)
+                for (unsigned j = 0; j < blockDim.x; j++)
+                    if (s_digit[s2 * blockDim.x + j] == dd) localRank++;
+            for (unsigned j = 0; j < threadIdx.x; j++)
+                if (s_digit[s * blockDim.x + j] == dd) localRank++;
+            unsigned const dst = d_digitStart[dd] + d_groupPrefix[g * bins + dd]
+                               + d_blockStartLocal[blockIdx.x * bins + dd] + localRank;
+            d_keysB[dst] = key;
+            if (d_perm) d_perm[t] = dst;
+        }
     }
 #endif
-    if (active) {
-        unsigned const g = blockIdx.x / 256;
-        unsigned const dst = d_digitStart[dd] + d_groupPrefix[g * bins + dd]
-                           + d_blockStartLocal[blockIdx.x * bins + dd] + localRank;
-        d_keysB[dst] = key;
-        /* G31 : record this INPUT slot's sorted destination in input order
-         * (t is the thread's own input index, so this store is coalesced).
-         * The driver passes it only on pass 0 (d_permA) and the last pass
-         * (d_permB) : the search recovers j = d_permB[d_permA[t]] with one
-         * random 4-byte read, replacing the old d_slot[pos] = dst inverse
-         * permutation - position-indexed, so its store scattered ~0.6
-         * ms/batch of DRAM read-modify-write even fused into the scatter
-         * (G28/G30). nullptr on the middle passes. */
-        if (d_perm) d_perm[t] = dst;
-    }
 }
 
 /* The search (G6; G27 : exact, deterministic rows): for each valid position,
@@ -1361,6 +1452,10 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
              * fully inactive block is safe and semantically a no-op. */
             unsigned grid = (totalPos + ZSTD_GPU_THREADS - 1) / ZSTD_GPU_THREADS;
             if (grid == 0) grid = 1;
+            /* G36 : the radix pipeline runs on the FAT grid (ZSTD_GPU_RADIX_E
+             * positions per CUDA block); search/insert keep the 1:1 grid. */
+            unsigned gridR = (totalPos + ZSTD_GPU_RADIX_POS - 1) / ZSTD_GPU_RADIX_POS;
+            if (gridR == 0) gridR = 1;
             /* G27 : deterministic row construction. fillHist packs
              * (absPos,hash) per position in position order; the stable LSD
              * radix over the hash bits groups the rows and - a stable sort
@@ -1378,7 +1473,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
              * gpuRadixHist : the scatter's output layout differs from its
              * input's, so only a post-scatter histogram describes it. */
             gpuProfRec(gpuMF, buf, 2, gpuMF->stream);
-            gpuFillHist<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
+            gpuFillHist<<<gridR, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
                 (unsigned*)gpuMF->d_blockMeta[buf], count,
                 gpuMF->hashLog, gpuMF->mls,
@@ -1390,7 +1485,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
             gpuProfRec(gpuMF, buf, 4, gpuMF->stream);
             unsigned long long* sortedRow = (unsigned long long*)gpuMF->d_posHash;
             {
-                unsigned const nRG = (grid + 255u) / 256u;
+                unsigned const nRG = (gridR + 255u) / 256u;
                 unsigned long long* cur = (unsigned long long*)gpuMF->d_posHash;
                 unsigned long long* nxt = (unsigned long long*)gpuMF->d_keyB;
                 unsigned bitOffset = 0;   /* G30 : cumulative pass widths */
@@ -1406,11 +1501,11 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                      * next pass scatters from. The unit test caught this
                      * pre-commit : pass >= 1 scattered into holes.) */
                     if (pass > 0)
-                        gpuRadixHist<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
+                        gpuRadixHist<<<gridR, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                             cur, bitOffset, digitMask, bins, totalPos,
                             (unsigned*)gpuMF->d_blockHist);
                     gpuRadixScanL1<<<nRG, bins, 0, gpuMF->stream>>>(
-                        (unsigned*)gpuMF->d_blockHist, bins, grid,
+                        (unsigned*)gpuMF->d_blockHist, bins, gridR,
                         (unsigned*)gpuMF->d_blockStartLocal, (unsigned*)gpuMF->d_groupTotal);
                     gpuRadixScanL2<<<1, bins, 0, gpuMF->stream>>>(
                         (unsigned*)gpuMF->d_groupTotal, bins, nRG,
@@ -1424,7 +1519,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                     unsigned* const permOut = (pass == 0) ? (unsigned*)gpuMF->d_permA
                                             : (pass == 1) ? (unsigned*)gpuMF->d_permB
                                             : (unsigned*)gpuMF->d_permC;
-                    gpuRadixScatter<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
+                    gpuRadixScatter<<<gridR, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                         cur, bitOffset, digitMask, bins, totalPos,
                         (unsigned*)gpuMF->d_digitStart, (unsigned*)gpuMF->d_groupPrefix,
                         (unsigned*)gpuMF->d_blockStartLocal, nxt, permOut);

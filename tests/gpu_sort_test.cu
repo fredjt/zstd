@@ -60,7 +60,10 @@ static int run_case(unsigned n, unsigned hashLog, unsigned B)
     unsigned passBits[8];
     unsigned maxBins = 0;
     unsigned const nPasses = ZSTD_gpuRadixPlan(hashLog, passBits, &maxBins);
-    unsigned const nRB = (n + 255) / 256;           /* CUDA blocks */
+    /* G36 : the radix kernels run fat blocks (ZSTD_GPU_RADIX_E segments of
+     * 256 positions per CUDA block) - the grid and every per-block hist
+     * array follow the fat partition. */
+    unsigned const nRB = (n + ZSTD_GPU_RADIX_POS - 1) / ZSTD_GPU_RADIX_POS;
     unsigned const nRG = (nRB + 255) / 256;         /* groups of 256 blocks */
     unsigned char* win = (unsigned char*) calloc(n + 8, 1);   /* +8 : hash reads 4 */
     /* G29 : fill with a pattern - all-zero content hashes every position
