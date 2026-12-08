@@ -4764,8 +4764,6 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
     } else if (cctx->gpuMF) {
         ((ZSTD_GpuMatchFinder*)cctx->gpuMF)->chunkMode = 0;
     }
-#else
-    int const gpuChunk = 0;
 #endif
 
     while (remaining) {
@@ -6395,6 +6393,7 @@ static size_t ZSTD_compressStream_generic(ZSTD_CStream* zcs,
                 ZSTD_CCtx_reset(zcs, ZSTD_reset_session_only);
                 someMoreWork = 0; break;
             }
+#ifdef ZSTD_CUDA
             /* GPU bulk shortcut : hand the whole remaining input to one
              * ZSTD_compressContinue_public call so ZSTD_compress_frameChunk
              * sees many blocks at once. The GPU chunk pipeline's look-ahead
@@ -6427,6 +6426,7 @@ static size_t ZSTD_compressStream_generic(ZSTD_CStream* zcs,
                 op += cSize;
                 someMoreWork = 0; break;
             }
+#endif
             /* complete loading into inBuffer in buffered mode */
             if (zcs->appliedParams.inBufferMode == ZSTD_bm_buffered) {
                 size_t const toLoad = zcs->inBuffTarget - zcs->inBuffPos;
