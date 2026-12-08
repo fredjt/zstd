@@ -2308,6 +2308,12 @@ static size_t ZSTD_resetCCtx_internal(ZSTD_CCtx* zc,
                  * data and a wrong frame position corrupt the frame. */
                 FORWARD_IF_ERROR(ZSTD_resetGpuMatchFinder((ZSTD_GpuMatchFinder*) zc->gpuMF),
                                  "GPU match finder reset failed");
+                /* G35b : a (re)initialization drops any primed input from a
+                 * previous stream : the buffers behind it may be gone. */
+                zc->gpuPrimeSrc = NULL;
+                zc->gpuPrimeCap = 0;
+                zc->gpuPrimeReady = NULL;
+                zc->gpuPrimeLoaded = NULL;
             } else {
                 static int gpuWarned = 0;
                 if (ZSTD_cudaAvailable()) {
@@ -4655,6 +4661,31 @@ static size_t ZSTD_optimalBlockSize(ZSTD_CCtx* cctx, const void* src, size_t src
     return ZSTD_splitBlock(src, blockSizeMax, splitLevel, cctx->tmpWorkspace, cctx->tmpWkspSize);
 }
 
+/* G35b (GPU POC) : see the declaration in zstd.h. Stores the primed next
+ * input for the GPU chunk pipeline's cross-chunk look-ahead ; applied to the
+ * match finder at each ZSTD_compress_frameChunk() begin. Defined
+ * unconditionally (it only stores pointers) so non-CUDA builds keep the same
+ * symbol set ; the priming only has an effect in CUDA builds. */
+size_t ZSTD_CCtx_setGpuNextInput(ZSTD_CCtx* zc,
+                                 const void* nextSrc, size_t nextCap,
+                                 const int* readyFlag, const size_t* loadedFlag)
+{
+    if (zc == NULL) return ERROR(GENERIC);
+    if (nextSrc == NULL) {
+        /* clearing : nothing to prime (EOF, or priming disabled) */
+        zc->gpuPrimeSrc = NULL;
+        zc->gpuPrimeCap = 0;
+        zc->gpuPrimeReady = NULL;
+        zc->gpuPrimeLoaded = NULL;
+    } else {
+        zc->gpuPrimeSrc = nextSrc;
+        zc->gpuPrimeCap = nextCap;
+        zc->gpuPrimeReady = readyFlag;
+        zc->gpuPrimeLoaded = loadedFlag;
+    }
+    return 0;
+}
+
 /*! ZSTD_compress_frameChunk() :
 *   Compress a chunk of data into one or multiple blocks.
 *   All blocks will be terminated, all input will be consumed.
@@ -4722,6 +4753,12 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
             if (!forceSync) {
                 FORWARD_IF_ERROR(ZSTD_gpuChunk_begin((ZSTD_GpuMatchFinder*)cctx->gpuMF, src, srcSize),
                                  "GPU chunk begin failed");
+                /* G35b : hand the primed next input (if any) to the chunk
+                 * pipeline, so its look-ahead can stage across this chunk's
+                 * end while the GPU still works on this chunk. */
+                ZSTD_gpuMatchFinder_setPrime((ZSTD_GpuMatchFinder*)cctx->gpuMF,
+                                             cctx->gpuPrimeSrc, cctx->gpuPrimeCap,
+                                             cctx->gpuPrimeReady, cctx->gpuPrimeLoaded);
             }
         }
     } else if (cctx->gpuMF) {

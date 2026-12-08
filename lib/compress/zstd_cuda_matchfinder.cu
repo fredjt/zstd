@@ -1134,6 +1134,12 @@ size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
         gpuMF->batchInfo[i].seqsCopied = 0;
         gpuMF->batchInfo[i].synced = 0;
     }
+    /* G35b : drop any primed input : its buffers belong to the
+     * previous stream/job and may be gone. */
+    gpuMF->primeSrc = NULL;
+    gpuMF->primeCap = 0;
+    gpuMF->primeReady = NULL;
+    gpuMF->primeLoaded = NULL;
     return 0;
 }
 
@@ -1172,6 +1178,12 @@ size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF)
     }
     gpuMF->inFlight = 0;
     gpuMF->chunkMode = 0;
+    /* G35b : drop any primed input : its buffers belong to the
+     * previous stream/job and may be gone. */
+    gpuMF->primeSrc = NULL;
+    gpuMF->primeCap = 0;
+    gpuMF->primeReady = NULL;
+    gpuMF->primeLoaded = NULL;
     return 0;
 }
 
@@ -1620,39 +1632,66 @@ static size_t gpuChunk_submitBatch(ZSTD_GpuMatchFinder* gpuMF)
     return 0;
 }
 
-/* Begin a frame chunk for the chunk pipeline. The global block index of the
- * chunk's first block is the next block to stage (curBatchStart + batchCount),
- * which equals the previous chunk's end (the look-ahead is limited to the
- * current chunk, so it never stages past the chunk end). */
+/* Begin a frame chunk for the chunk pipeline (G19). The chunk's first global
+ * block index is the previous chunk's end (chunks are contiguous in the block
+ * index space). Without priming that equals the next block to stage
+ * (curBatchStart + batchCount) ; with G35b priming, blocks of the coming
+ * chunk may already have been staged during the previous chunk's calls, so
+ * the staging position can be past the chunk's first block - the offsets into
+ * the new src must stay aligned with its block 0, hence the min() against the
+ * previous chunkEndBlock (the two are equal without priming, so behaviour and
+ * output are unchanged when nothing was primed). */
 size_t ZSTD_gpuChunk_begin(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t srcSize)
 {
     if (!gpuMF || !src) return ERROR(GPU_invalidParameter);
-    gpuMF->chunkSrc = src;
-    gpuMF->chunkSize = srcSize;
-    gpuMF->chunkStartBlock = gpuMF->curBatchStart + gpuMF->batchCount;
-    gpuMF->chunkEndBlock = gpuMF->chunkStartBlock
-                         + (unsigned)((srcSize + ZSTD_GPU_BLOCKSIZE - 1) / ZSTD_GPU_BLOCKSIZE);
+    {
+        unsigned const stagedUpTo = gpuMF->curBatchStart + gpuMF->batchCount;
+        unsigned const firstBlock = (stagedUpTo > gpuMF->chunkEndBlock)
+                                  ? gpuMF->chunkEndBlock : stagedUpTo;
+        gpuMF->chunkSrc = src;
+        gpuMF->chunkSize = srcSize;
+        gpuMF->chunkStartBlock = firstBlock;
+        gpuMF->chunkEndBlock = firstBlock
+                             + (unsigned)((srcSize + ZSTD_GPU_BLOCKSIZE - 1) / ZSTD_GPU_BLOCKSIZE);
+    }
     return 0;
 }
 
 /* Stage the look-ahead: blocks from (curBatchStart + batchCount) up to
  * min(globalBlockIdx + 3*B, chunkEndBlock), submitting each batch as it fills
- * (G26: the look-ahead went 2*B -> 3*B together with the ring depth - the
- * depth alone does nothing, because with a 2*B look-ahead batch k+1 only
- * becomes full when the host reaches block k.0, i.e. after it has already
- * blocked on batch k's result, so its H2D always issued into an idle GPU).
- * One staging buffer per slot, and the host may only write batch k+3's buffer
- * once batch k's H2D has completed - which holds because the host has by then
- * synced on batch k's compute (its H2D necessarily precedes it). So a full
- * batch is submitted only while inFlight < ZSTD_GPU_DEPTH; otherwise staging
- * pauses until the host encoder consumes another block (which frees a
- * pipeline slot). The GPU works on batch k+1 while the host waits for /
- * encodes batch k, and batch k+1's H2D runs during batch k's compute. */
+ * (G26: the look-ahead went 2*B -> 3*B together with the ring depth; one
+ * staging buffer per slot, and a full batch is submitted only while
+ * inFlight < ZSTD_GPU_DEPTH). G35b extends the look-ahead across the chunk
+ * end into the primed next input - when the producer has filled it (ready
+ * observed 1) - so the coming chunk's first batches are staged and submitted
+ * while the GPU still works on this chunk : the pipeline stays warm across
+ * ZSTD_compressStream2 calls instead of draining at every boundary. Without
+ * a prime (or while the fill is in progress) the behaviour is exactly the
+ * chunk-limited look-ahead above. */
 static size_t gpuChunk_stageLookahead(ZSTD_GpuMatchFinder* gpuMF, unsigned globalBlockIdx)
 {
-    unsigned const upTo = (globalBlockIdx + ZSTD_GPU_DEPTH * gpuMF->B < gpuMF->chunkEndBlock)
-                        ? (globalBlockIdx + ZSTD_GPU_DEPTH * gpuMF->B)
-                        : gpuMF->chunkEndBlock;
+    unsigned const windowEnd = globalBlockIdx + ZSTD_GPU_DEPTH * gpuMF->B;
+    unsigned upTo = (windowEnd < gpuMF->chunkEndBlock)
+                  ? windowEnd : gpuMF->chunkEndBlock;
+    if (upTo == gpuMF->chunkEndBlock) {
+        /* G35b : how far the primed next input can carry the look-ahead.
+         * ready==1 means the producer's fread is done and *primeLoaded is
+         * final ; the bytes below it stay stable until the producer's next
+         * kick, which the single-threaded caller issues only after this
+         * call returned. A partial tail block is the stream's last one. */
+        unsigned primeBlocks = 0;
+        if ((gpuMF->primeSrc != NULL) && (gpuMF->primeReady != NULL) && (gpuMF->primeLoaded != NULL)) {
+            if (__atomic_load_n(gpuMF->primeReady, __ATOMIC_ACQUIRE) != 0) {
+                size_t loaded = __atomic_load_n(gpuMF->primeLoaded, __ATOMIC_ACQUIRE);
+                if (loaded > gpuMF->primeCap) loaded = gpuMF->primeCap;
+                primeBlocks = (unsigned)((loaded + ZSTD_GPU_BLOCKSIZE - 1) / ZSTD_GPU_BLOCKSIZE);
+            }
+        }
+        if (primeBlocks != 0) {
+            unsigned const primeEnd = gpuMF->chunkEndBlock + primeBlocks;
+            upTo = (windowEnd < primeEnd) ? windowEnd : primeEnd;
+        }
+    }
     while (gpuMF->curBatchStart + gpuMF->batchCount < upTo) {
         if (gpuMF->batchCount >= gpuMF->B) {
             if (gpuMF->inFlight >= ZSTD_GPU_DEPTH) break;   /* pipeline full; resume on the next block */
@@ -1660,11 +1699,26 @@ static size_t gpuChunk_stageLookahead(ZSTD_GpuMatchFinder* gpuMF, unsigned globa
         }
         {
             unsigned const b = gpuMF->curBatchStart + gpuMF->batchCount;
-            size_t const off = (size_t)(b - gpuMF->chunkStartBlock) * ZSTD_GPU_BLOCKSIZE;
-            size_t const sz = (gpuMF->chunkSize - off < ZSTD_GPU_BLOCKSIZE)
-                            ? (gpuMF->chunkSize - off)
-                            : (size_t)ZSTD_GPU_BLOCKSIZE;
-            int const inBatch = ZSTD_gpuBatch_addBlock(gpuMF, (const char*)gpuMF->chunkSrc + off, sz);
+            const char* blockSrc;
+            size_t blockSz;
+            if (b < gpuMF->chunkEndBlock) {
+                size_t const off = (size_t)(b - gpuMF->chunkStartBlock) * ZSTD_GPU_BLOCKSIZE;
+                blockSz = (gpuMF->chunkSize - off < ZSTD_GPU_BLOCKSIZE)
+                        ? (gpuMF->chunkSize - off) : (size_t)ZSTD_GPU_BLOCKSIZE;
+                blockSrc = (const char*)gpuMF->chunkSrc + off;
+            } else {
+                /* G35b : a block of the primed next input. b >= chunkEndBlock
+                 * only when the extension above applied, so primeSrc/Ready/
+                 * Loaded are non-NULL and ready was observed 1. off < loaded
+                 * always : primeBlocks = ceil(loaded / ZSTD_GPU_BLOCKSIZE). */
+                size_t const off = (size_t)(b - gpuMF->chunkEndBlock) * ZSTD_GPU_BLOCKSIZE;
+                size_t loaded = __atomic_load_n(gpuMF->primeLoaded, __ATOMIC_ACQUIRE);
+                if (loaded > gpuMF->primeCap) loaded = gpuMF->primeCap;
+                blockSz = (loaded - off < ZSTD_GPU_BLOCKSIZE)
+                        ? (loaded - off) : (size_t)ZSTD_GPU_BLOCKSIZE;
+                blockSrc = (const char*)gpuMF->primeSrc + off;
+            }
+            int const inBatch = ZSTD_gpuBatch_addBlock(gpuMF, blockSrc, blockSz);
             if (inBatch < 0) return ERROR(GPU_allocationFailed);
         }
     }

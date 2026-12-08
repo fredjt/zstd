@@ -435,6 +435,7 @@ typedef struct {
     int      stop;
     int      target;          /* buffer the reader must fill, -1 : none */
     size_t   loaded[2];       /* bytes read into each buffer */
+    int      ready[2];        /* G35b : 1 once loaded[i] is final and the bytes are stable (atomic) */
     int      doneIdx;         /* buffer filled and awaiting main, -1 : none */
     int      eof;             /* reader saw a short read / EOF */
     int      readErr;         /* reader saw ferror() */
@@ -462,7 +463,13 @@ static void* FIO_FeedPrefetcher_thread(void* arg)
         n = fread(pf->buf[i], 1, pf->cap, pf->src);
 
         pthread_mutex_lock(&(pf->mx));
-        pf->loaded[i] = n;
+        /* G35b : publish the fill for the library's lock-free look-ahead :
+         * loaded (release) then ready (release). The library reads the bytes only
+         * after observing ready==1 (acquire), and _next() resets ready before
+         * re-kicking this buffer - which the single-threaded caller issues only
+         * after the library is done staging from it. */
+        __atomic_store_n(&(pf->loaded[i]), n, __ATOMIC_RELEASE);
+        __atomic_store_n(&(pf->ready[i]), 1, __ATOMIC_RELEASE);
         if (n < pf->cap) {
             pf->eof = 1;
             if (ferror(pf->src))
@@ -525,8 +532,9 @@ _end:
  * EOF (same shape as FIO_SyncCompressIO_fillBuffer()'s EOF iteration), and
  * EXM_THROW(37) on a read error, from the calling thread. */
 static void FIO_FeedPrefetcher_next(FIO_FeedPrefetcher* pf,
-                                  const U8** buffer, size_t* size)
+                                  const U8** buffer, size_t* size, int* nextIdx)
 {
+    *nextIdx = -1;
     int i, err;
     pthread_mutex_lock(&(pf->mx));
     while ((pf->doneIdx < 0) && (pf->readErr == 0) && (pf->eof == 0))
@@ -541,8 +549,10 @@ static void FIO_FeedPrefetcher_next(FIO_FeedPrefetcher* pf,
         if (pf->eof == 0) {
             /* buffer 1-i was fully consumed by the caller before this call,
              * so the reader may overwrite it now : this is the prefetch. */
+            __atomic_store_n(&(pf->ready[1 - i]), 0, __ATOMIC_RELAXED);  /* G35b : being refilled - not stable yet */
             pf->target = 1 - i;
             pthread_cond_signal(&(pf->cvKick));
+            *nextIdx = 1 - i;   /* G35b : the reader is filling this buffer now */
         }
         *buffer = pf->buf[i];
     }
@@ -2082,6 +2092,7 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
 #ifdef FIO_GPU_FEED_PREFETCH
     FIO_FeedPrefetcher pf;
     int pfOn = 0;
+    int primeOn = 0;   /* G35b : hand the filling buffer to the GPU look-ahead */
 #endif
 
     /* stats */
@@ -2141,7 +2152,17 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
             (fileSize != UTIL_FILESIZE_UNKNOWN) && (fileSize <= (U64)syncIO->inCapacity);
         if (!pfEnvOff && !singleChunk)
             pfOn = FIO_FeedPrefetcher_start(&pf, syncIO->srcFile, syncIO->inCapacity);
-        DISPLAYLEVEL(6, "gpu feed prefetch : %s \n", pfOn ? "on" : "off");
+        if (pfOn) {
+            const char* const primeEnv = getenv("ZSTD_GPU_PRIME");
+            primeOn = (primeEnv == NULL) || (strcmp(primeEnv, "0") != 0);
+        } else {
+            /* G35b : no prefetcher for this file - drop any prime left over
+             * from a previous one (the context is reused across files, and
+             * the prefetcher's buffers die with this call's stack frame). */
+            ZSTD_CCtx_setGpuNextInput(ress->cctx, NULL, 0, NULL, NULL);
+        }
+        DISPLAYLEVEL(6, "gpu feed prefetch : %s, prime : %s \n",
+                    pfOn ? "on" : "off", primeOn ? "on" : "off");
     }
 #endif
 
@@ -2159,7 +2180,17 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
          * the reader thread and _next() only waits for it. */
 #ifdef FIO_GPU_FEED_PREFETCH
         if (pfOn) {
-            FIO_FeedPrefetcher_next(&pf, &chunk, &chunkLoaded);
+            int nextIdx;
+            FIO_FeedPrefetcher_next(&pf, &chunk, &chunkLoaded, &nextIdx);
+            if (primeOn) {
+                /* G35b : hand the buffer the reader is filling (the next
+                 * chunk) to the GPU look-ahead ; at EOF clear any prime. */
+                if (nextIdx >= 0)
+                    ZSTD_CCtx_setGpuNextInput(ress->cctx, pf.buf[nextIdx], pf.cap,
+                                              &pf.ready[nextIdx], &pf.loaded[nextIdx]);
+                else
+                    ZSTD_CCtx_setGpuNextInput(ress->cctx, NULL, 0, NULL, NULL);
+            }
         } else
 #endif
         {

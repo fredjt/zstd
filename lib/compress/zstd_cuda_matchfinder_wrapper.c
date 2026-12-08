@@ -163,6 +163,21 @@ int ZSTD_shouldUseGpu(ZSTD_CCtx const* zc)
  * SeqStore format (literal runs + sequences) exactly like the CPU
  * matchfinders do.
  */
+/* G35b : set (or clear, with primeSrc == NULL) the primed next input used by
+ * the chunk pipeline's cross-chunk look-ahead. Pure host-side metadata ; the
+ * staging code (zstd_cuda_matchfinder.cu) reads the flags with acquire
+ * semantics and never reads past *primeLoaded bytes. */
+void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF,
+                                  const void* primeSrc, size_t primeCap,
+                                  const int* primeReady, const size_t* primeLoaded)
+{
+    if (!gpuMF) return;
+    gpuMF->primeSrc = primeSrc;
+    gpuMF->primeCap = primeCap;
+    gpuMF->primeReady = primeReady;
+    gpuMF->primeLoaded = primeLoaded;
+}
+
 size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSize)
 {
     ZSTD_GpuMatchFinder* gpuMF = (ZSTD_GpuMatchFinder*) zc->gpuMF;

@@ -144,6 +144,19 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned    histCount[ZSTD_GPU_DEPTH];    /**< number of blocks in the last ZSTD_GPU_DEPTH submitted batches */
     unsigned    inFlight;            /**< submitted batches not yet fully consumed (<= ZSTD_GPU_DEPTH: the G26 pipeline) */
     int         chunkMode;           /**< 1 if the frame chunk loop drives the chunk pipeline */
+    /* G35b : primed next input - the buffer the producer (the CLI feed
+     * prefetcher) is filling for the chunk after the current one. The chunk
+     * pipeline's look-ahead may stage blocks from it across the chunk end,
+     * but only while primeReady is 1 (acquire load) and within *primeLoaded
+     * bytes, so the bytes it reads are always stable (the producer fills the
+     * whole buffer in one go and publishes loaded then ready). All-NULL/0 :
+     * disabled (default, bit-identical to the unprimed look-ahead). Set by
+     * ZSTD_gpuMatchFinder_setPrime() at each ZSTD_gpuChunk_begin(); cleared
+     * by the resets. */
+    const void* primeSrc;
+    size_t      primeCap;
+    const int*  primeReady;
+    const size_t* primeLoaded;
 
     /* CUDA resources */
 #ifdef ZSTD_CUDA
@@ -314,6 +327,15 @@ size_t ZSTD_initGpuMatchFinderForCtx(ZSTD_CCtx* zc);
  * Reset the window/table state for a new frame.
  */
 size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF);
+
+/* G35b : set (or clear, with primeSrc == NULL) the primed next input used by
+ * the chunk pipeline's cross-chunk look-ahead. Pure host-side metadata ; the
+ * staging code (zstd_cuda_matchfinder.cu) reads the flags with acquire
+ * semantics and never reads past *primeLoaded bytes. Called at each
+ * ZSTD_gpuChunk_begin() from ZSTD_compress_frameChunk(). */
+void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF,
+                                  const void* primeSrc, size_t primeCap,
+                                  const int* primeReady, const size_t* primeLoaded);
 
 /**
  * Estimate GPU memory usage for a given configuration.

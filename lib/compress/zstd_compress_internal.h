@@ -541,6 +541,13 @@ struct ZSTD_CCtx_s {
 
     /* GPU-accelerated match finder */
     void* gpuMF;  /* ZSTD_GpuMatchFinder* - opaque handle */
+    /* G35b : primed next input for the GPU chunk pipeline's cross-chunk
+     * look-ahead (ZSTD_CCtx_setGpuNextInput) ; copied to the match finder at
+     * each frame chunk begin. All NULL : priming disabled (default). */
+    const void*   gpuPrimeSrc;
+    size_t        gpuPrimeCap;
+    const int*    gpuPrimeReady;   /* producer stores 1 once the bytes are stable */
+    const size_t* gpuPrimeLoaded;  /* number of stable bytes in gpuPrimeSrc */
 
     /* Multi-threading */
 #ifdef ZSTD_MULTITHREAD

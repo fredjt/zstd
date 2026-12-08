@@ -1450,6 +1450,31 @@ ZSTDLIB_API size_t ZSTD_sizeof_DDict(const ZSTD_DDict* ddict);
  */
 #define ZSTD_c_gpuMatchFinder ZSTD_c_experimentalParam21
 
+/* ZSTD_CCtx_setGpuNextInput (GPU POC, G35b)
+ * Hand the input of the next frame chunk to the GPU match finder's chunk
+ * pipeline ahead of time, so its look-ahead can stage that chunk's batches
+ * while the GPU still works on the current one : the batch pipeline stays
+ * warm across ZSTD_compressStream2() calls instead of draining at every
+ * chunk boundary.
+ * `nextSrc`/`nextCap` describe a buffer the caller is filling concurrently ;
+ * `*readyFlag` must be stored 1 (release) once the bytes [0, *loadedFlag)
+ * are stable, and `*loadedFlag` holds their number. The library loads both
+ * flags with acquire semantics and never reads past *loadedFlag bytes. Pass
+ * `nextSrc == NULL` to disable the priming (the default). The caller must
+ * keep the buffer and both flags alive until the next ZSTD_compressStream2()
+ * call has returned. Requires a CUDA build to have any effect ; defined
+ * unconditionally. */
+#if defined(__cplusplus)
+extern "C" {
+#endif
+ZSTDLIB_API size_t ZSTD_CCtx_setGpuNextInput(ZSTD_CCtx* zc,
+                                     const void* nextSrc, size_t nextCap,
+                                     const int* readyFlag,
+                                     const size_t* loadedFlag);
+#if defined(__cplusplus)
+}
+#endif
+
 #endif  /* ZSTD_H_235446 */
 
 
