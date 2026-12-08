@@ -826,3 +826,73 @@ Measured (RTX 3060, CUDA_VISIBLE_DEVICES=1, --gpu -3, min-of-5, one session) :
 Next : the radix kernel floor (0.83 ms/batch, ~45% of GPU busy) is the
 remaining kernel-side target ; on the host side the feed and the chunk
 boundaries are now both hidden.
+
+## G36 (2026-12-07) : fat radix CUDA blocks - DONE, positive, radix -22%
+
+G35b left "the radix kernel floor (0.83 ms/batch, ~45% of GPU busy)" as the
+next target. The nsys per-kernel breakdown of a 2 MB batch (128 batches per
+256 MB) showed where the radix time went :
+
+| kernel      | us/batch | note                                          |
+|-------------|----------|-----------------------------------------------|
+| Scatter x2  | 258.2    | 40 MB/pass DRAM traffic - near the BW floor   |
+| ScanL1 x2   | 133.2    | blockHist read + blockStartLocal write, 24 MB |
+| RadixHist   |  63.9    | re-reads the 16 MB key array                  |
+| ScanL2 x2   |  29.2    | serial over 32 group totals                   |
+| fillHist    |  90.3    | posHash 16 MB write + blockHist 16 MB write   |
+
+ScanL1/fillHist/RadixHist traffic is proportional to the CUDA-block count
+(8192 one-position-per-thread blocks x 512 bins x 4 B). G36 makes the radix
+pipeline's position kernels "fat" : each CUDA block covers ZSTD_GPU_RADIX_E
+segments of 256 positions (segment-major, every load/store stays coalesced),
+so the grid - and every per-block histogram row - shrinks by E. The sort
+RESULT is bit-identical : the fat block's rank counts its whole span, and
+the scans prefix over the coarser partition. Scatter's stability across
+segments needed the rework : rank = earlier-segment totals (s_prior,
+leader-atomicAdd per segment) + this segment's lower warps (s_wcnt, re-zeroed
+per segment - a stale-entry bug the unit test caught pre-commit : the leader
+writes ONE entry per segment, so previous-segment counts leaked into the
+next segment's rank sums) + the intra-warp prefix. 3 syncs/segment; s_wcnt
+zeroing vectorized to uint4 stores. search/insert keep the 1:1 grid.
+
+E=4 first (radix 484 -> 389 us), then E=8 (blockHist rows 2048 -> 1024,
+scanL1 31 -> 28 us avg, fillHist 61 -> 59) : kept, event total 1006 ->
+974 us/batch.
+
+Measured (RTX 3060, --gpu -3, 256 MB rep, nsys per-kernel us/batch) :
+
+| phase     | pre-G36 | G36 (E=8) |
+|-----------|---------|-----------|
+| fillHist  |  90.3   |  58.9     |
+| RadixHist |  63.9   |  46.6     |
+| ScanL1    | 133.2   |  55.8     |
+| ScanL2    |  29.2   |  24.4     |
+| Scatter   | 258.2   | 257.0     |
+| kernels   | 899.0   | 769.4     |
+
+Radix pipeline (hist+scans+scatter) 484.5 -> 383.8 (-21%) ; all kernels
+-14.4% ; event-profiler total 1127 -> 974 us/batch. Wall min-of-5 0.43 ->
+0.40-0.42 s (noise-dominated at this size; the kernel evidence is the
+decider). 16 MB rep is init-dominated and unchanged.
+
+Negative result - G36b fused next-pass hist, reverted : fusing passes >= 1's
+histogram into the PREVIOUS scatter (atomicAdd keyed on the OUTPUT fat block
+- the G29-correct layout - into a memset-zeroed d_blockHist) removed the
+48.9 us RadixHist but added +47.6 us to the scatter (2M global RMW atomics
+into a 2 MB L2-resident region that competes with the key scatter writes;
+warp-aggregating same-cell lanes only helps long rows - this corpus averages
+16). Event radix 0.4037 -> 0.3976, total 1.0042 : net zero. Reverted
+(commit f4a3027f7 + c3aff7249 stand; the fusion never committed). The
+unit test's fused-vs-standalone hist check scaffolding went with it.
+
+Verified : tests/gpu_sort_test 10/10 (incl. 3-pass hashLog 22 and the
+partial-last-block cases); G5 36/36; 256 MB rep frame md5
+c51a6bff... identical pre/post; 16 MB rep 889d4ac1... ; 20 MB partial final
+chunk, 8 MB stdin, random data round-trip; rnd compress deterministic.
+
+Remaining radix targets after G36 : scatter 257 us (BW floor ~222 - little
+headroom left at 8 B payload), RadixHist 46.6 (the fusion above is the only
+way to remove its read, and it does not pay), scanL1 55.8 (near floor). The
+next kernel-side targets are search (173.7 : d_cand 8 B/position -> packed
+4 B would halve its 16 MB write and greedy's read) and insert (108.8 :
+16 MB posHash re-read + 2M table RMWs).
