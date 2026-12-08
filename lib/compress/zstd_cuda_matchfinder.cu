@@ -899,6 +899,23 @@ int ZSTD_cudaAvailable(void)
 {
     static int avail = -1;
     if (avail < 0) {
+        /* G39 : cap the CUDA runtime<->GPU connection count at 1 BEFORE the
+         * process's first CUDA runtime call. The runtime reads
+         * CUDA_DEVICE_MAX_CONNECTIONS while initialising its per-process
+         * driver state, which the FIRST CUDA call performs - even a bare
+         * cudaGetDeviceCount locks it in (a setenv afterwards measures no
+         * effect: context init 96 ms vs 186 ms in a probe). Default context
+         * creation brings up one hardware channel per connection (~32 on
+         * this driver) and costs ~200 ms; with 1 it costs ~95 ms. The MF's
+         * five-stream pipeline loses nothing measurable (nsys, 256 MB rep:
+         * every kernel within noise, busy 96.5 -> 95.4 ms; span +7% from
+         * wider inter-kernel gaps, immaterial next to the init saving) and
+         * the frame is bit-identical. Wall, min-of-3, 256 MB rep:
+         * dev0 0.40 -> 0.29 s, dev1 0.47 -> 0.37 s. overwrite=0 : an
+         * explicit user setting always wins. An embedding application that
+         * already made CUDA calls before reaching here simply does not get
+         * the saving (harmless no-op). */
+        setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1", 0);
         int n = 0;
         avail = (cudaGetDeviceCount(&n) == cudaSuccess && n > 0) ? 1 : 0;
     }
