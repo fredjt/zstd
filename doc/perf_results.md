@@ -390,3 +390,35 @@ memcheck 0 errors. Details in `doc/gpu_poc_notes.md` (G41).
   pre-G32/G35 device numbers; the CLI `--gpu` path is what G32-G39 move.
 - G6 speed clause on periodic data is still not met (GPU ~690-890 MiB/s vs
   CPU ~1830 MiB/s at 256 MB rep), but rnd now wins end-to-end (G19).
+
+## G42 : feed prefetch ring - chunk-boundary oscillation killed (2026-12-08)
+
+G35's two-buffer feed authorizes chunk k+1's fread only when chunk k is
+handed over; when the fread (~3.1 ms on a busy machine) exceeds a fast
+chunk's duration (2.0 ms), every other chunk starts with a cold batch 0 -
+a ~2 ms GPU stall in a self-sustaining 16 MB-period alternation. G42 makes
+the feed a depth-3 ring (ZSTD_GPU_PF_DEPTH, default 3; 2 = G35 timing),
+keeping the reader two chunks ahead so the prime is always filled before
+the look-ahead needs it.
+
+nsys A/B, 256 MB rep -3, alternating runs (machine had 2 other GPU
+tenants; the depth-2 control reproduces the pre-ring baseline) :
+
+| arm | GPU span | busy | gaps >1 ms |
+|---|---|---|---|
+| depth-2 control r1 | 160.1 ms | 77.2% | 15 / 26.9 ms |
+| depth-2 control r2 | 148.8 ms | 80.0% | 14 / 21.0 ms |
+| ring r1 | 132.8 ms | 89.5% | 1 / 2.0 ms |
+| ring r2 | 131.0 ms | 90.9% | 1 / 1.9 ms |
+
+- The remaining single big gap is the chunk-0 warmup fread - structural.
+- frameChunk totals : 2.0/5.1 ms alternating (mean 3.54) -> uniform
+  3.03-3.15 ms.
+- GPU busy ~119 ms in both arms - identical kernels; the fix removes
+  idle, not work.
+- This closes the post-G41 "residual chunk-boundary gaps" target. The
+  remaining stream-start costs are the context-init floor (~0.10 s) and
+  the chunk-0 feed.
+
+Frames bit-identical (256 MB rep md5 c51a6bff..., 22603 B), G5 36/36,
+untraced wall 0.348 s. Details in `doc/gpu_poc_notes.md` (G42).

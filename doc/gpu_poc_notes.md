@@ -704,6 +704,9 @@ longer - the fix must overlap read and compute, not just read faster.
 
 ## G35 (2026-12-07) : input feed prefetch - positive, 256 MB 608 -> 549 ms
 
+> Superseded in part by G42 : the two buffers became a depth-3 ring after
+> the chunk fread outgrew a fast chunk on a busy machine.
+
 Goal (G34-alt lever 1) : overlap the synchronous 8 MB fread with chunk
 compute so the GPU is never data-starved at a chunk boundary.
 
@@ -1143,3 +1146,101 @@ removes it is the scattered-write flattening analyzed above - which
 G28/G30's measurements say loses. Search is close to its floor now;
 further kernel-side work belongs elsewhere (the residual chunk-boundary
 gaps, scatter's 2x127 us, or the context-init floor).
+
+## G42 (2026-12-08) : feed prefetch ring - chunk-boundary oscillation root-caused and killed, 256 MB rep GPU span 149 -> 131-133 ms, busy 80 -> 91%
+
+Starting point : G39 measured 6 boundary gaps / 6.0 ms on a quiet machine.
+The same 256 MB rep traced on a noisy one (2 other GPU tenants, 6.2 +
+6.7 GB resident) showed GPU busy 79.9% (119.2 of 149.3 ms) with 15 BIG
+gaps (~1.4-1.6 ms each, 16 MB period) plus 13 SMALL ones (~0.2-0.35 ms).
+Env-var A/B on the old binary : PRIME=0 -> 31 big gaps (the prime absorbs
+about half the boundaries, worth ~8 ms); PREFETCH=0 -> fully exposed
+fread; SYNC=1 -> 32 uniform ~0.9 ms gaps and 0 big : the big voids are
+specific to the pipelined mode, not to boundaries as such.
+
+Build false alarm, recorded because it will recur : a probe rebuild ran
+with nvcc off PATH, and libzstd.mk's CUDA block then silently compiles
+the programs WITHOUT -DZSTD_CUDA - prefetch and prime compiled out, and
+the output changed 22.1 -> 24.0 KiB, which looks exactly like a
+nondeterminism regression. It was not one : the correct build is
+`PATH=/usr/local/cuda/bin:$PATH make ZSTD_CUDA=1 ZSTD_CUDA_ARCHS=native`,
+and the baseline md5 (c51a6bff...) came back exactly. Verify build flags
+before believing a determinism break.
+
+Decomposition (three env-gated probes, zero cost off, reverted after
+measuring) : CLI per-iteration timing (feed / cs2 / out / tail) put ALL
+of the boundary cost inside ZSTD_compressStream2 (feed ~2 us, out ~0).
+The wrapper probe (buildSeqStore_gpu setup | gpu | post) showed host
+setup <= 4 us and post <= 14 us - the 15 slow calls are the GPU-wait
+segment itself. The frameChunk probe showed chunk totals alternating
+strictly 2.0 / 5.1 ms on a 16 MB period, the stall landing on block 1 of
+alternating chunks.
+
+Mechanism : a self-sustaining two-chunk oscillation. The G35 two-buffer
+protocol authorizes chunk k+1's fread only when chunk k is handed over
+(_next(k)), so chunk k+1's fill must fit inside chunk k's own duration.
+fread is 3.1 ms per 8 MB on this machine (2.0 ms in the G34-alt era); a
+fast chunk takes 2.0 ms. The prime then arrives after the look-ahead has
+already crossed the chunk end, chunk k+1 stages batch 0 cold, and its
+block 1 stalls ~2 ms (1.4 ms of it a pure host void - no CUDA API, no
+long OS runtime call - with the GPU starved behind it). The stalled
+chunk is now slow (5.1 ms), which gives the reader slack, so the NEXT
+prime is ready and the chunk after that is fast again : oscillation,
+period 2 chunks = 16 MB. This explains every signature at once : the
+16 MB-period big gaps, the reader's alternating 6.1 / 3.1 ms kick
+intervals, PRIME=0 making every boundary big, SYNC=1 making them
+uniform.
+
+Fix : the feed becomes a ring of ZSTD_GPU_PF_DEPTH buffers (default 3;
+2 restores the G35 timing for an in-binary A/B). _next(k) authorizes the
+reader up to chunk k+depth-1, so the reader runs depth-1 chunks ahead and
+the prime for chunk k+1 is filled a full chunk before the look-ahead
+needs it. Three protocol invariants make the ring safe :
+
+- the handoff waits on a monotone doneSeq >= k, so a stale ready[] can
+  never be handed over as a chunk (the old single doneIdx slot could not
+  express "two chunks ahead" at all);
+- the reader clears ready[i] on pick-up (before the fread) and _next()
+  marks the prime not-ready at handover when the reader has not picked
+  that buffer up yet, so a stale fill can never be exposed as prime to
+  the library's lock-free look-ahead;
+- overwrite safety : at _next(k) the reader may reach chunk k+depth-1,
+  whose buffer last held chunk k-1 - fully consumed by the caller, and
+  its last look-ahead read ended two chunks ago.
+
+**Result** (nsys, 256 MB rep -3, alternating depth-2-control vs depth-3
+runs, 2 each, noisy machine - the control reproduces the pre-ring
+baseline, so the A/B is internally consistent) :
+
+| arm | GPU span | busy | gaps >1 ms |
+|---|---|---|---|
+| depth-2 control r1 | 160.1 ms | 77.2% | 15 / 26.9 ms |
+| depth-2 control r2 | 148.8 ms | 80.0% | 14 / 21.0 ms |
+| ring r1 | 132.8 ms | 89.5% | 1 / 2.0 ms |
+| ring r2 | 131.0 ms | 90.9% | 1 / 1.9 ms |
+
+- The one remaining big gap is the chunk-0 warmup fread - nothing is
+  prefetched behind it yet; structural, same shape as the old first
+  chunk.
+- frameChunk totals : 2.0/5.1 ms alternating (mean 3.54) -> uniform
+  3.03-3.15 ms per chunk.
+- GPU busy is ~119 ms in both arms - identical kernels. The fix removes
+  idle, not work, which is exactly what a boundary fix should do.
+- Against the G39 quiet-machine measurement (6 gaps / 6.0 ms), the ring
+  on a machine with two other GPU tenants leaves 1 big gap.
+
+Verified : 256 MB rep frame md5 c51a6bff... unchanged (22603 B, ring is
+output-neutral by construction - the prime only affects when staging can
+start, never what is staged), G5 suite 36/36, untraced wall 0.348 s.
+
+Lessons : (1) a pipeline that authorizes prefetch only at consumption
+time has zero slack - the refill latency must fit inside ONE unit of
+work, and when it does not, the system does not degrade gracefully, it
+finds a bistable fast/slow oscillation and parks there; one buffer of
+slack (reader 2 chunks ahead) turns a fragile schedule into a robust
+one. (2) The 1.4 ms host void inside the old big gaps was never
+re-profiled - killing the oscillation made it moot; if boundary work
+reappears at another period, the three-level probe recipe (CLI ->
+wrapper -> frameChunk) above finds it. (3) What is left at stream start
+is structural : the context-init floor (~0.10 s, G39) and the chunk-0
+feed.
