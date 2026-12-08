@@ -111,8 +111,12 @@ __device__ __forceinline__ unsigned gpuRead32(const unsigned char* p)
 
 /* The CPU's exact fingerprint hash (zstd_compress_internal.h ZSTD_hashPtr),
  * minMatch-dependent. Reproduced bit-for-bit so the GPU candidate set matches
- * the CPU fast match finder's. */
-__device__ __forceinline__ unsigned gpuHash(const unsigned char* p, unsigned hBits, unsigned mls)
+ * the CPU fast match finder's. G41 : split into a word form and a pointer
+ * wrapper - gpuSearch loads a position's 8 window bytes once and feeds them
+ * to BOTH the hash and the prefilter, so the hash must be computable from an
+ * already-loaded word. Bit-identical to the old pointer form : for mls == 4
+ * the low 4 bytes of the 8-byte little-endian word ARE gpuRead32(p). */
+__device__ __forceinline__ unsigned gpuHashU64(unsigned long long u, unsigned hBits, unsigned mls)
 {
     if (mls == 4) {
         /* 32-bit WRAPPING multiply, exactly like the CPU's ZSTD_hash4
@@ -120,17 +124,21 @@ __device__ __forceinline__ unsigned gpuHash(const unsigned char* p, unsigned hBi
          * product to 64 bits first would keep 64-hBits significant bits and
          * the (unsigned) cast would then truncate: h would no longer be
          * bounded by hBits, and d_hist[h] would access far out of bounds. */
-        return (gpuRead32(p) * 2654435761u) >> (32 - hBits);
+        return ((unsigned)u * 2654435761u) >> (32 - hBits);
     }
-    {
-        unsigned long long const u = gpuRead64(p);
-        switch (mls) {
-            case 5:  return (unsigned)((((u << (64-40)) * 889523592379ULL)      >> (64 - hBits)));
-            case 6:  return (unsigned)((((u << (64-48)) * 227718039650203ULL)   >> (64 - hBits)));
-            case 7:  return (unsigned)((((u << (64-56)) * 58295818150454627ULL) >> (64 - hBits)));
-            default: return (unsigned)((((u << (64-40)) * 889523592379ULL)      >> (64 - hBits)));
-        }
+    switch (mls) {
+        case 5:  return (unsigned)((((u << (64-40)) * 889523592379ULL)      >> (64 - hBits)));
+        case 6:  return (unsigned)((((u << (64-48)) * 227718039650203ULL)   >> (64 - hBits)));
+        case 7:  return (unsigned)((((u << (64-56)) * 58295818150454627ULL) >> (64 - hBits)));
+        default: return (unsigned)((((u << (64-40)) * 889523592379ULL)      >> (64 - hBits)));
     }
+}
+
+__device__ __forceinline__ unsigned gpuHash(const unsigned char* p, unsigned hBits, unsigned mls)
+{
+    if (mls == 4)
+        return gpuHashU64((unsigned long long)gpuRead32(p), hBits, mls);
+    return gpuHashU64(gpuRead64(p), hBits, mls);
 }
 
 /* Map a batch position t (0..totalPos-1) to (block i, absolute position a,
@@ -528,18 +536,25 @@ __global__ void gpuRadixScatter(const unsigned long long* __restrict__ d_keys,
  * position-within-block are derived from the absolute position (the batch
  * starts at batchStart and the blocks are BLOCKSIZE apart). The result is
  * written directly to d_cand[block][posInBlock] = offset (one 4-byte word,
- * G37); offset == 0 means no candidate. The hash and absolute position come from the
- * gpuFillHist cache (d_posHash), so the search neither re-hashes the window
- * nor re-runs the block-locate loop. */
+ * G37); offset == 0 means no candidate. G41 : the search no longer reads the
+ * gpuFillHist cache (d_posHash) - its largest read stream, 16 MB/batch
+ * coalesced. Instead it re-derives (block, absolute position,
+ * position-within-block) with a walk over the block metadata cached in shared
+ * memory (the G23.1 fillHist pattern ; warp-consecutive t makes the walk
+ * near warp-uniform broadcast) and recomputes the fingerprint from the same
+ * 8-byte window word the prefilter loads. The hash is bit-identical to
+ * fillHist's (same gpuHashU64 over the same bytes), so the rows, the guards
+ * and the output are unchanged. */
 __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned winBase,
-                          const unsigned long long* __restrict__ d_posHash,
+                          const unsigned* __restrict__ d_blockMeta,
+                          unsigned hashLog, unsigned mls,
                           const unsigned long long* __restrict__ d_sorted,
                           const unsigned* __restrict__ d_permA,
                           const unsigned* __restrict__ d_permB,
                           const unsigned* __restrict__ d_permC,
                           unsigned nPasses,
                           const unsigned* __restrict__ d_table,
-                          unsigned B, unsigned batchStart, unsigned windowSize,
+                          unsigned B, unsigned windowSize,
                           unsigned totalPos,
                           unsigned* __restrict__ d_cand,
                           unsigned* __restrict__ d_nbCand)
@@ -551,22 +566,31 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
      * per 128 KB block. No early returns : every thread reaches the final
      * __syncthreads. */
     __shared__ unsigned s_count[ZSTD_GPU_MAX_BATCH];
+    __shared__ unsigned s_meta[ZSTD_GPU_MAX_BATCH * 2];   /* G41 : block metadata (fillHist's G23.1 pattern) */
     if (threadIdx.x < B) s_count[threadIdx.x] = 0;
+    {
+        unsigned const nMeta = B * 2u;
+        for (unsigned e = threadIdx.x; e < nMeta; e += blockDim.x)
+            s_meta[e] = d_blockMeta[e];
+    }
     __syncthreads();
-    /* The thread index is the in-batch position t, so the d_posHash reads
-     * and the d_cand writes are sequential (coalesced). The row predecessor
-     * is a random d_sorted read at j = permC[permB[permA[t]]] (G31 : the
-     * permutation stores happen in input order inside the scatters, so they
-     * are coalesced too); the random perm/sorted reads are the rnd-data
+    /* The thread index is the in-batch position t, so the window reads and
+     * the d_cand writes are sequential (coalesced). G41 : (i, a, pib) come
+     * from the shared-metadata walk and the hash is recomputed from the
+     * prefilter's window word - no d_posHash read at all. The row predecessor
+     * is still a random d_sorted read at j = permC[permB[permA[t]]] (G31 :
+     * the permutation stores happen in input order inside the scatters, so
+     * they are coalesced too); the random perm/sorted reads are the rnd-data
      * cost, but the coalesced d_cand writes matter more on periodic data,
      * where every position is a candidate. */
     unsigned const t = blockIdx.x * blockDim.x + threadIdx.x;
     int isCand = 0;
     unsigned i = 0;
     if (t < totalPos) {
-        unsigned long long const packed = d_posHash[t];
-        unsigned const a = (unsigned)(packed >> 32);
-        unsigned const h = (unsigned)packed;
+        unsigned a, pib;
+        gpuBatchLocate(s_meta, B, t, i, a, pib);
+        unsigned long long const u = gpuRead64(d_window + (a - winBase));
+        unsigned const h = gpuHashU64(u, hashLog, mls);
 
         /* In-batch predecessor: the previous element of the row (j-1). With
          * the G27 stable radix the row is in position order, so this is
@@ -618,7 +642,7 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
              * GPU levels minMatch <= 8, so a passing prefilter means the
              * candidate is at least minMatch long; the capped length is
              * ZSTD_GPU_MATCH_CAP and the greedy extends it. */
-            pass = (gpuRead64(d_window + (a - winBase)) == gpuRead64(qp));
+            pass = (u == gpuRead64(qp));   /* G41 : u is the position's own window word */
         }
         /* G37 : one word (the offset) per position, not the old (offset, cap)
          * pair. The cap word was write-only : the greedy's match length
@@ -639,9 +663,10 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
          * position-within-block from the absolute position (the batch starts
          * at batchStart, blocks are BLOCKSIZE apart, a power of two). */
         {
-            unsigned const off = a - batchStart;
-            i = off >> 17;
-            unsigned const pib = off & (ZSTD_GPU_BLOCKSIZE - 1);
+            /* G41 : i/pib are gpuBatchLocate's outputs - the same values the
+             * old (a - batchStart) >> 17 / & mask derivation produced (the
+             * batch's blocks sit BLOCKSIZE apart), taken straight from the
+             * block metadata instead. */
             unsigned* const c = d_cand + (i * ZSTD_GPU_BLOCKSIZE + pib);
             if (pass) {
                 *c = a - qc;                      /* offset (>= 1) */
@@ -1655,14 +1680,15 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
             gpuProfRec(gpuMF, buf, 8, gpuMF->stream);
             gpuSearch<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
-                (unsigned long long*)gpuMF->d_posHash[buf],
+                (unsigned*)gpuMF->d_blockMeta[buf],
+                gpuMF->hashLog, gpuMF->mls,
                 sortedRow,
                 (unsigned*)gpuMF->d_permA,
                 (unsigned*)gpuMF->d_permB,
                 (unsigned*)gpuMF->d_permC,
                 gpuMF->nPasses,
                 (unsigned*)gpuMF->d_table,
-                count, gpuMF->framePos, gpuMF->windowSize, totalPos,
+                count, gpuMF->windowSize, totalPos,
                 (unsigned*)gpuMF->d_cand, (unsigned*)gpuMF->d_nbCand);
             gpuProfRec(gpuMF, buf, 9, gpuMF->stream);   /* search end */
 
