@@ -23,21 +23,14 @@ and a command line utility producing and decoding `.zst`, `.gz`, `.xz` and `.lz4
 Should your project require another programming language,
 a list of known ports and bindings is provided on [Zstandard homepage](https://facebook.github.io/zstd/#other-languages).
 
-**Development branch status:**
+**Fork CI status** (GitHub Actions on this repository):
 
-[![Build Status][travisDevBadge]][travisLink]
-[![Build status][CircleDevBadge]][CircleLink]
-[![Build status][CirrusDevBadge]][CirrusLink]
-[![Fuzzing Status][OSSFuzzBadge]][OSSFuzzLink]
+[![CI status][ciBadge]][ciLink] [![Nightly status][nightlyBadge]][nightlyLink]
 
-[travisDevBadge]: https://api.travis-ci.com/facebook/zstd.svg?branch=dev "Continuous Integration test suite"
-[travisLink]: https://travis-ci.com/facebook/zstd
-[CircleDevBadge]: https://circleci.com/gh/facebook/zstd/tree/dev.svg?style=shield "Short test suite"
-[CircleLink]: https://circleci.com/gh/facebook/zstd
-[CirrusDevBadge]: https://api.cirrus-ci.com/github/facebook/zstd.svg?branch=dev
-[CirrusLink]: https://cirrus-ci.com/github/facebook/zstd
-[OSSFuzzBadge]: https://oss-fuzz-build-logs.storage.googleapis.com/badges/zstd.svg
-[OSSFuzzLink]: https://bugs.chromium.org/p/oss-fuzz/issues/list?sort=-opened&can=1&q=proj:zstd
+[ciBadge]: https://github.com/fredjt/zstd/actions/workflows/commit.yml/badge.svg "commit.yml: build and test suite on every push to dev"
+[ciLink]: https://github.com/fredjt/zstd/actions/workflows/commit.yml
+[nightlyBadge]: https://github.com/fredjt/zstd/actions/workflows/nightly.yml/badge.svg "Nightly: full test suite (daily cron, and on push to dev)"
+[nightlyLink]: https://github.com/fredjt/zstd/actions/workflows/nightly.yml
 
 ## Benchmarks
 
@@ -187,8 +180,8 @@ sudo ninja install
 A Meson project is provided within [`build/meson`](build/meson). Follow
 build instructions in that directory.
 
-You can also take a look at [`.travis.yml`](.travis.yml) file for an
-example about how Meson is used to build this project.
+You can also take a look at [`.github/workflows/dev-short-tests.yml`](.github/workflows/dev-short-tests.yml)
+for an example about how Meson is used to build this project.
 
 Note that default build type is **release**.
 
