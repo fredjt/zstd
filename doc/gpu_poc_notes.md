@@ -622,3 +622,82 @@ serialization (what is the GPU idle ON between batches?) + the two
 one-off anomalies (2.96 ms host burst batches 3->4; 1.1 ms batch-1 H2D
 stall). Then G35 : radix kernel (0.83 ms/batch, 45% of GPU busy) is now
 the fattest kernel.
+
+## G34-alt (2026-12-07) : nsys trace, 256 MB - the boundary gap is the synchronous 8 MB input feed
+
+Trace setup : nsys 2026.3.2, `-t cuda,osrt --sample=none`, CUDA_VISIBLE_DEVICES=1
+(RTX 3060), `zstd --gpu -3` on /tmp/g32_rep256m.bin (tmpfs), exported to SQLite.
+Output md5 c51a6bff... = baseline; clean (untraced) wall 0.61-0.65 s, min 0.61.
+
+### The shape of the stream
+
+- 128 batches x 2 MB (16 x 128 KB blocks). Kernel order per batch (compute
+  stream s13) : FillHist, RadixScanL1/L2/Scatter (pass 1), RadixHist,
+  RadixScanL1/L2/Scatter (pass 2), Search, Insert, Greedy.
+- Copies : s14 = 128 B blockMeta H2D + 2 MB staging H2D (271 us avg, 7.7 GB/s)
+  + 3 MB D2D window slide; s15 = 2048 x 12 B seq D2H (one sequence per block -
+  the rep data compresses to ~1 match / 128 KB); s16 = 128 x 64 B nbSeq D2H
+  (G32's d2hMetaStream).
+- GPU span 335.2 ms; union-busy 218.0 ms (65.0%); idle 117.2 ms.
+- Cadence (gpuInsert to gpuInsert) : min 1517 / median 1809 / max 5083 us.
+  The max cadences sit at batch idx 3, 7, 11, 15, 19, 23, 27, 31, 39, 51, ...
+  - every 4th boundary (with a few misses), i.e. every 8 MB.
+
+### Dissecting one stall boundary (batch 3 -> 4)
+
+GPU timeline around the boundary (us rel. batch-3 gpuInsert) :
+
+      188.9   Greedy(batch 3) ends
+      251-313 16 x 12 B seq D2H (waitBlock, s15) + 64 B nbSeq (s16)
+      314.5   last host CUDA API (cudaEventSynchronize, 2.6 us)
+     ---- 3.1 ms window: NO CUDA API call, NO GPU activity, NO OSRT except:
+      353.2   fread starts (OSRT, main thread)
+     2392.1   fread ends  (2038.9 us, 8 MB from tmpfs = ~4 GB/s)
+     2392-3436 ~1.0 ms of untraced host work (chunk begin + staging + tail)
+     3436.7   next CUDA API (cudaStreamWaitEvent) = chunk 1's first submit
+     3449.8   batch 4 blockMeta H2D; 3491.3 batch 4's 2 MB staging H2D
+
+So the stall is ~2.0 ms of synchronous file read + ~1.1 ms of host-side
+chunk-boundary work, with the GPU fully starved in between. The 31 in-stream
+freads (batches 4, 8, ..., 124) each cost 1.90-2.13 ms; total fread time
+66.7 ms; plus ~1.1 ms/chunk host work ~= 34 ms; together ~99 ms of the 117 ms
+idle (the rest is the 17.9 ms init gap : 9 cudaHostAlloc ~15.3 ms + the first
+4.87 ms feed before batch 0).
+
+### Why the pipeline cannot absorb it
+
+FIO_GPU_FEED_SIZE is 8 MB (programs/fileio.c:151, added for G19) : the CLI
+reads 8 MB, ZSTD_compressStream2 runs the chunk pipeline over those 4 batches,
+returns, and the CLI freads the next 8 MB. The MF can only stage/submit what
+the host already holds, so at a chunk end it is data-starved - DEPTH=3 and the
+2*B lookahead are irrelevant because the next batch's bytes are not in memory.
+The sustained feed need is 2 MB / 1.70 ms = 1.18 GB/s; tmpfs fread (~4 GB/s)
+beats that but is fully serialized, so the whole 2 ms lands on the critical
+path. Any storage slower than ~1.2 GB/s (SATA, network FS) would stall even
+longer - the fix must overlap read and compute, not just read faster.
+
+### Cross-checks
+
+- 16 MB pilot (2 chunks) : cadences 1752/1544/1906/5212/1583/1545/1919 us -
+  exactly one stall, at the chunk boundary; its fread is 2.22 ms.
+- G32's "residual 4.3 ms per 8 batches" and G33's "2.96 ms host burst between
+  batches 3->4" and the "1.1 ms batch-1 H2D stall" are all this phenomenon
+  (first chunk boundary / initial feed).
+- HOSTPROF is blind to it by construction : it only timestamps inside the MF
+  call (gpuCall 99.8%, wait 88%); the fread and the chunk-boundary host work
+  happen between calls.
+
+### Levers
+
+1. G35 : prefetch the next chunk (double-buffered CLI reader thread, or async
+   I/O) so the 2.0 ms fread overlaps chunk k's ~7.2 ms of GPU compute.
+   Expected : stall 3.2 -> ~1.1 ms; 256 MB wall 0.61 -> ~0.55 s; GPU busy
+   65% -> ~81%.
+2. G35b : keep the MF warm across compressStream2 calls (no per-chunk reset;
+   stage chunk k+1 during chunk k's compute) to also hide the ~1.1 ms.
+   Expected : wall ~0.51 s; cadence -> ~1.84 ms/batch ~= GPU busy floor;
+   GPU busy -> ~92%.
+3. Enlarging FIO_GPU_FEED_SIZE alone : partial (read time scales with size;
+   serialized read time is the asymptote). Not the fix.
+4. After the feed is fixed, the radix kernels (0.83 ms/batch, 45% of GPU
+   busy) are the next target (the old G35 candidate).

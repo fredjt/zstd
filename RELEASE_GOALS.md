@@ -1107,3 +1107,54 @@ lever : the ~0.5 ms/batch boundary gap (G34-alt - nsys on 256 MB to see
 what the GPU idles on between batches, plus the two one-off anomalies :
 2.96 ms host burst between batches 3->4, 1.1 ms batch-1 H2D stall).
 Then the radix kernel floor (G35).
+
+## G34-alt (2026-12-07) : nsys trace of the boundary gap - root cause is the synchronous 8 MB input feed (diagnosis, no code change)
+
+Method : nsys 2026.3.2 `-t cuda,osrt --sample=none` on `--gpu -3` of the 256 MB
+rep file (on tmpfs), export to SQLite, correlate GPU activity (KERNEL/MEMCPY)
+with host CUDA API (RUNTIME) and OSRT (fread). Output bit-identical to baseline
+(c51a6bff...). 16 MB pilot used as a cross-check.
+
+Findings :
+1. GPU span 335.2 ms, busy 218.0 ms (65.0%), idle 117.2 ms. 128 batches of
+   2 MB; median insert-to-insert cadence 1.81 ms; GPU busy 1.70 ms/batch.
+2. Idle decomposes into 17.9 ms of init (pinned cudaHostAlloc ~15.3 ms + the
+   first feed) + ~31 stalls of ~3.2 ms each (~99 ms).
+3. The stalls are periodic : every 4th batch boundary = every 8 MB = once per
+   FIO_GPU_FEED_SIZE chunk (programs/fileio.c:151). Stall cadence ~5.0 ms vs
+   ~1.8 ms normal.
+4. Each stall = a ~2.0 ms fread (OSRT, main thread; 8 MB from tmpfs at ~4 GB/s)
+   + ~1.1 ms of host-side chunk-boundary work (zero CUDA API calls and zero GPU
+   activity in that window - pure host, not further decomposed : chunk begin +
+   first-batch staging + tail handling).
+5. Mechanism : the driver feeds the MF 8 MB per ZSTD_compressStream2 call; the
+   chunk pipeline can only run ahead on data the host already has. At a chunk
+   end the MF is data-starved (only 4 batches exist per chunk), the CLI freads
+   the next 8 MB synchronously, then spends ~1.1 ms of host work before the
+   next chunk's first submit. DEPTH=3 cannot help : the next batch's bytes are
+   not in memory yet.
+6. The sustained feed need is 2 MB / 1.70 ms = 1.18 GB/s. tmpfs fread (~4 GB/s)
+   is FASTER than that, but it is serialized - zero overlap with compute - so
+   the full 2 ms lands on the critical path. On real storage the stall is worse
+   (SATA ~0.5 GB/s) or similar (NVMe) : this is a harness+library property, not
+   a tmpfs artifact.
+7. Both known one-offs are explained : G33's "2.96 ms host burst between
+   batches 3->4" = the first chunk-boundary fread+setup; the "1.1 ms batch-1
+   H2D stall" = the initial feed (4.87 ms fread before batch 0) + allocations.
+8. Cross-check : the 16 MB pilot (2 chunks) shows exactly ONE 5.2 ms stall at
+   its chunk boundary, everything else 1.5-1.9 ms. G32's "residual 4.3 ms per
+   8 batches" was the same phenomenon.
+
+Levers (ordered) :
+- G35 (new) : overlap the feed with compute - double-buffered prefetch of
+  chunk k+1 while chunk k compresses (CLI reader thread, or async I/O). Hides
+  the 2.0 ms fread; stall -> ~1.1 ms. Expected 256 MB wall 0.61 -> ~0.55 s,
+  GPU busy 65% -> ~81%.
+- G35b : keep the MF pipeline warm across ZSTD_compressStream2 calls (library:
+  no per-call chunk reset; stage the next chunk during the current one's
+  compute). Hides the remaining ~1.1 ms. Expected wall ~0.51 s, cadence ->
+  ~1.84 ms/batch ~= the GPU busy floor; GPU busy -> ~92%.
+- Note : simply enlarging FIO_GPU_FEED_SIZE only partially helps (read time
+  scales with size; the asymptote is the feed bandwidth itself, serialized).
+- The radix kernel floor (0.83 ms/batch, 45% of GPU busy - the old G35
+  candidate) remains the next kernel-side target once the feed is fixed.
