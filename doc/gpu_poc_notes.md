@@ -1061,3 +1061,21 @@ floor (driver-side; only a persistent-GPU-server design would remove it),
 ~0.14 s kernel span, ~0.05 s host tail. Next candidates: the span itself
 (scatter 2x127 us near its BW floor, search 154 us) or the 6 ms of residual
 chunk-boundary gaps.
+
+## G40 (2026-12-08) : gpuSearch table-load hoist (MLP) - NULL, reverted
+
+Hypothesis : the `d_table[h]` load is independent of the dependent perm
+chain (permA -> permB -> permC -> sorted[j-1]); hoisting it above the chain
+should put two random-load streams in flight per thread and hide chain
+latency. Result : bit-identical (256 MB rep `c51a6bff...`), search 0.1558 ->
+0.1554 ms/batch (noise), wall min-of-3 0.29-0.34 s vs 0.30-0.33 s baseline -
+no change. nvcc already schedules the independent load; with ~2M threads per
+batch the chain latency is hidden by thread-level parallelism, not by
+per-thread instruction order. Reverted; tree clean, binary rebuilt.
+
+Lesson : the search kernel is not load-issue-order-limited. Remaining
+search costs are the chain's dependent DRAM round-trips themselves (the
+perm arrays and d_sorted are 8-16 MB/batch, far past L2) - attacking those
+needs fewer/wider random reads (e.g. fusing the perm composition into the
+last scatter pass, trading scatter bandwidth for search reads), not
+reordering.
