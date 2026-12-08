@@ -265,3 +265,65 @@ spread and the old pre-G24 file recorded 570 B, so this is pre-existing
 small-input nondeterminism (1 MB is 8 blocks, half a batch; G21 caveats #1/#2),
 not a regression from the race fix or G24. At level 3 the 1 MB rep GPU figure
 is 193 B vs CPU 164 B (+18%).
+
+## G32-G35b : chunk-boundary stalls - root-caused and fixed (2026-12-07, RTX 3060)
+
+The one-shot path (matrix above) was essentially device-bound; the CLI
+`--gpu` path additionally drained the GPU at every 8 MB feed-chunk boundary.
+G32 fixed one D2H-ordering stall, G34-alt root-caused the rest (the
+synchronous 8 MB input feed), and G35/G35b removed it. Same card and driver
+as the matrix above (RTX 3060, sm_86, driver 620.70.10). Details, method and
+negative results (G33 pipeline depth 4, G34 staging worker thread - both
+reverted) are in `RELEASE_GOALS.md`.
+
+### Where the time went (G34-alt, nsys, 256 MB rep `-t3`)
+
+- GPU span 335.2 ms, busy 218.0 ms (**65.0%**), idle 117.2 ms; 128 batches
+  of 2 MB; median batch cadence 1.81 ms vs a 1.70 ms/batch GPU-busy floor.
+- Idle decomposed into ~18 ms of init plus **~31 stalls of ~3.2 ms each** -
+  one at every 4th batch boundary, i.e. every 8 MB `FIO_GPU_FEED_SIZE` chunk.
+  Each stall = a ~2.0 ms serialized `fread` of the next chunk + ~1.1 ms of
+  host-side chunk-boundary work, with zero GPU activity.
+- G32 (commit `177e4a8bf`) had already removed a related stall: the per-batch
+  nbSeq D2H was queued behind the *next* batch's compute wait; a dedicated
+  `d2hMetaStream` fixed it (16 MB gap total 5.4 -> 4.3 ms, host unblocked
+  ~1.7 ms/batch earlier). End-to-end there was unchanged - the pacer was the
+  feed, not the D2H ordering.
+
+### The fixes
+
+- **G35 : double-buffered feed prefetch** (CLI reader thread; `FIO_FeedPrefetcher`,
+  guarded by `ZSTD_CUDA` + POSIX, kill switch `ZSTD_GPU_FEED_PREFETCH=0`):
+  chunk k+1 is read while the GPU works on chunk k.
+- **G35b : primed next-input look-ahead** (`ZSTD_CCtx_setGpuNextInput`): the
+  prefetched buffer is handed to the library so the chunk pipeline stages the
+  coming chunk's batches across the current chunk's end - the ~1.3 ms/chunk of
+  host boundary work no longer serializes on the main thread.
+
+### Measured (256 MB rep, `--gpu -t3`, min-of-5, same session)
+
+| stage                          | wall     | GPU busy | GPU idle | span   |
+| ------------------------------ | -------- | -------- | -------- | ------ |
+| baseline (pre-G35)             | 608 ms   | 65.0%    | 117.2 ms | 335 ms |
+| G35 feed prefetch              | 549 ms (-9.7%)  | 82.3%    | 46.4 ms  | 262 ms |
+| G35b primed look-ahead         | **505 ms (-17.0% cum.)** | **90.5%** | 22 ms | 230 ms |
+
+That is ~420 -> ~507 MiB/s end-to-end on this card (CPU rep `-t3` is ~1830
+MiB/s; the GPU path remains below CPU on rep - see the G6 speed clause).
+The predicted ~0.51 s wall was met (0.505); the median batch cadence is now
+~1.84 ms vs the 1.70 ms GPU-busy floor.
+
+Correctness: bit-identical output across all env toggles (16/256 MB rep and
+rnd baselines, stdin pipe, 20 MB partial-final-chunk, 8 MB single-chunk),
+roundtrips byte-exact, G5 suite 36/36. `ZSTD_GPU_FEED_PREFETCH=0` / `ZSTD_GPU_PRIME=0`
+force the older paths for A/B.
+
+### Remaining targets
+
+- **Radix-sort kernels : 0.83 ms/batch, ~45% of GPU busy** - now the fattest
+  single kernel (next: search ~0.32, H2D ~0.23-0.27, insert ~0.19,
+  fillHist ~0.18, greedy ~0.04 ms/batch).
+- The one-shot `ZSTD_compress2` bench path (the matrix above) still runs the
+  pre-G32/G35 device numbers; the CLI `--gpu` path is what these fixes move.
+- Per-process CUDA init ~0.30 s (context + pinned allocs) dominates files
+  under ~64 MB (16 MB wall 0.31 s vs ~40 ms marginal).
