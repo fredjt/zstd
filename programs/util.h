@@ -162,9 +162,11 @@ int UTIL_utime(const char* filename, const stat_t *statbuf);
 ******************************************/
 /* Open filename's parent, or borrow refDir if refName has a byte-for-byte
  * identical directory prefix. Equivalent paths are not canonicalized.
- * Returns -1 if unavailable or the parent cannot be opened.
+ * Store the descriptor in *dirfd. Return 0 on success, non-zero on error
+ * (errno is set and *dirfd is -1). Platforms without directory-relative
+ * operations return success with *dirfd == -1 for the pathname fallback.
  * Close with the same refDir, so a borrowed descriptor is not closed. */
-int UTIL_openParentDir(const char* filename, int refDir, const char* refName);
+int UTIL_openParentDir(int* dirfd, const char* filename, int refDir, const char* refName);
 void UTIL_closeParentDir(int dirfd, int refDir);
 
 /* These operations always take the full filename. With a parent descriptor,
@@ -214,14 +216,23 @@ int UTIL_isDirectory(const char* infilename);
 int UTIL_isSameFile(const char* file1, const char* file2);
 int UTIL_isSameFileStat(const char* file1, const char* file2, const stat_t* file1Stat, const stat_t* file2Stat);
 
-/* A saved POSIX file identity. An invalid or absent identity imposes no
- * additional check. Windows stat_t doesn't provide a usable identity. */
+/* A saved file identity : device and inode on POSIX, volume serial number
+ * and file index on Windows. An invalid or absent identity imposes no
+ * additional check. */
 typedef struct {
     U64 device;
     U64 inode;
     int valid;
 } UTIL_fileIdentity_t;
-int UTIL_isSameFileIdentity(const UTIL_fileIdentity_t* expected, const stat_t* actual);
+/* UTIL_getFileIdentity() : identity of the file `fileName`, `statbuf` being its stat().
+ * Windows stat_t carries no file identity : there, it is read from the file,
+ * opened for its attributes, and only if it is a regular file. */
+UTIL_fileIdentity_t UTIL_getFileIdentity(const char* fileName, const stat_t* statbuf);
+/* UTIL_getOpenedFileIdentity() : identity of the file open as `fd`, `fdStat` being its fstat(). */
+UTIL_fileIdentity_t UTIL_getOpenedFileIdentity(int fd, const stat_t* fdStat);
+/* UTIL_isSameFileIdentity() : 1 if `actual` is the file `expected` identifies,
+ * or if `expected` is NULL or invalid. */
+int UTIL_isSameFileIdentity(const UTIL_fileIdentity_t* expected, const UTIL_fileIdentity_t* actual);
 int UTIL_isCompressedFile(const char* infilename, const char *extensionList[]);
 int UTIL_isLink(const char* infilename);
 int UTIL_isFIFO(const char* infilename);
@@ -373,7 +384,7 @@ void UTIL_refFilename(FileNamesTable* fnt, const char* filename);
 /*! UTIL_createExpandedFNT() :
  *  read names from @filenames, and expand those corresponding to directories.
  *  links are followed or not depending on @followLinks directive.
- *  On POSIX, fileIdentities records the selected files. Consumers must check
+ *  fileIdentities records the selected files. Consumers must check
  *  these identities against the files actually opened, before reading them.
  *  Directory-relative traversal is used where available; no descriptors are
  *  retained in the returned table. A consumer using identities must preserve

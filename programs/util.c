@@ -330,7 +330,7 @@ static const char* UTIL_baseName(const char* filename)
 }
 #endif
 
-int UTIL_openParentDir(const char* filename, int refDir, const char* refName)
+int UTIL_openParentDir(int* dirfd, const char* filename, int refDir, const char* refName)
 {
 #if UTIL_HAVE_OPENAT
     /* The directory is only used to resolve names : O_SEARCH (or Linux O_PATH)
@@ -347,22 +347,33 @@ int UTIL_openParentDir(const char* filename, int refDir, const char* refName)
     size_t const prefixLen = (size_t)(base - filename);
     char* dirName;
     int fd;
-    if (*base == '\0') return -1;
+    int openError;
+    *dirfd = -1;
+    if (*base == '\0') { errno = EINVAL; return 1; }
     if (refDir >= 0 && refName != NULL
      && (size_t)(UTIL_baseName(refName) - refName) == prefixLen
-     && !memcmp(refName, filename, prefixLen))
-        return refDir;
-    if (prefixLen == 0) return open(".", flags);
+     && !memcmp(refName, filename, prefixLen)) {
+        *dirfd = refDir;
+        return 0;
+    }
+    if (prefixLen == 0) {
+        *dirfd = open(".", flags);
+        return *dirfd < 0;
+    }
     dirName = (char*)malloc(prefixLen + 1);
-    if (dirName == NULL) return -1;
+    if (dirName == NULL) { errno = ENOMEM; return 1; }
     memcpy(dirName, filename, prefixLen);
     dirName[prefixLen] = '\0';
     fd = open(dirName, flags);
+    openError = errno;
     free(dirName);
-    return fd;
+    errno = openError;
+    *dirfd = fd;
+    return fd < 0;
 #else
     (void)filename; (void)refDir; (void)refName;
-    return -1;
+    *dirfd = -1;
+    return 0;
 #endif
 }
 
@@ -557,52 +568,77 @@ static UTIL_fileIdentity_t UTIL_fileIdentity(const stat_t* statbuf)
     return identity;
 }
 
-int UTIL_isSameFileIdentity(const UTIL_fileIdentity_t* expected, const stat_t* actual)
+int UTIL_isSameFileIdentity(const UTIL_fileIdentity_t* expected,
+                            const UTIL_fileIdentity_t* actual)
 {
-    UTIL_fileIdentity_t const identity = UTIL_fileIdentity(actual);
     return expected == NULL || !expected->valid
-        || (identity.valid && expected->device == identity.device
-                           && expected->inode == identity.inode);
+        || (actual->valid && expected->device == actual->device
+                          && expected->inode == actual->inode);
 }
 
 #if defined(_WIN32)
 /* note : Windows has no inode numbers, but a file's identity is given by
  *        its volume serial number and file index, which stay the same
  *        however the path to the file is spelled */
+static UTIL_fileIdentity_t UTIL_fileIdentityHandle(HANDLE handle)
+{
+    UTIL_fileIdentity_t identity = { 0, 0, 0 };
+    BY_HANDLE_FILE_INFORMATION info;
+    if (handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(handle, &info)) {
+        identity.device = info.dwVolumeSerialNumber;
+        identity.inode = ((U64)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+        identity.valid = 1;
+    }
+    return identity;
+}
+
+static UTIL_fileIdentity_t UTIL_fileIdentityWin32(const char* fName)
+{
+    HANDLE const handle = CreateFileA(fName, FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    UTIL_fileIdentity_t const identity = UTIL_fileIdentityHandle(handle);
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    return identity;
+}
+
 static int UTIL_isSameFileWin32(const char* fName1, const char* fName2)
 {
-    BY_HANDLE_FILE_INFORMATION file1Info;
-    BY_HANDLE_FILE_INFORMATION file2Info;
-    HANDLE file1Handle;
-    HANDLE file2Handle;
-    int same;
+    UTIL_fileIdentity_t identity1;
+    UTIL_fileIdentity_t identity2;
 
     if (!strcmp(fName1, fName2)) return 1;
 
-    file1Handle = CreateFileA(fName1, FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (file1Handle == INVALID_HANDLE_VALUE) return 0;
-
-    file2Handle = CreateFileA(fName2, FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (file2Handle == INVALID_HANDLE_VALUE) {
-        CloseHandle(file1Handle);
-        return 0;
-    }
-
-    same = GetFileInformationByHandle(file1Handle, &file1Info)
-        && GetFileInformationByHandle(file2Handle, &file2Info)
-        && file1Info.dwVolumeSerialNumber == file2Info.dwVolumeSerialNumber
-        && file1Info.nFileIndexHigh == file2Info.nFileIndexHigh
-        && file1Info.nFileIndexLow == file2Info.nFileIndexLow;
-
-    CloseHandle(file1Handle);
-    CloseHandle(file2Handle);
-    return same;
+    identity1 = UTIL_fileIdentityWin32(fName1);
+    if (!identity1.valid) return 0;
+    identity2 = UTIL_fileIdentityWin32(fName2);
+    return identity2.valid && UTIL_isSameFileIdentity(&identity1, &identity2);
 }
 #endif
+
+UTIL_fileIdentity_t UTIL_getFileIdentity(const char* fileName, const stat_t* statbuf)
+{
+#if defined(_WIN32)
+    /* stat_t carries no file identity on Windows : read it from the file.
+     * Only regular files are opened : opening a pipe would connect to it. */
+    return UTIL_isRegularFileStat(statbuf) ? UTIL_fileIdentityWin32(fileName)
+                                           : UTIL_fileIdentity(NULL);
+#else
+    (void)fileName;
+    return UTIL_fileIdentity(statbuf);
+#endif
+}
+
+UTIL_fileIdentity_t UTIL_getOpenedFileIdentity(int fd, const stat_t* fdStat)
+{
+#if defined(_WIN32)
+    (void)fdStat;
+    return UTIL_fileIdentityHandle((HANDLE)_get_osfhandle(fd));
+#else
+    (void)fd;
+    return UTIL_fileIdentity(fdStat);
+#endif
+}
 
 int UTIL_isSameFile(const char* fName1, const char* fName2)
 {
@@ -638,8 +674,9 @@ int UTIL_isSameFileStat(
     ret = UTIL_isSameFileWin32(fName1, fName2);
 #else
     {
-        UTIL_fileIdentity_t const identity = UTIL_fileIdentity(file1Stat);
-        ret = UTIL_isSameFileIdentity(&identity, file2Stat);
+        UTIL_fileIdentity_t const identity1 = UTIL_fileIdentity(file1Stat);
+        UTIL_fileIdentity_t const identity2 = UTIL_fileIdentity(file2Stat);
+        ret = UTIL_isSameFileIdentity(&identity1, &identity2);
     }
 #endif
     UTIL_TRACE_RET(ret);
@@ -1188,9 +1225,10 @@ typedef struct {
     size_t nbIgnored;   /* entries found by recursion and skipped : non-regular, or stat() failed */
 } UTIL_fileList_t;
 
-/* Append one filename. Return 0 on success, non-zero on error. */
+/* Append one filename, with its optional identity.
+ * Return 0 on success, non-zero on error. */
 static int UTIL_fileListAdd(UTIL_fileList_t* list, const char* path,
-                            size_t length, const stat_t* statbuf)
+                            size_t length, const UTIL_fileIdentity_t* identity)
 {
     size_t needed;
     if (length >= (size_t)-1 - list->used) return 1;
@@ -1210,7 +1248,6 @@ static int UTIL_fileListAdd(UTIL_fileList_t* list, const char* path,
         list->buf = buf;
         list->capacity = capacity;
     }
-#if !defined(_WIN32)
     /* Keep one spare entry, like the completed FileNamesTable. */
     if (list->nbFiles + 1 >= list->identityCapacity) {
         size_t const capacity = list->identityCapacity ? list->identityCapacity * 2 : 64;
@@ -1222,10 +1259,7 @@ static int UTIL_fileListAdd(UTIL_fileList_t* list, const char* path,
         list->identities = identities;
         list->identityCapacity = capacity;
     }
-    list->identities[list->nbFiles] = UTIL_fileIdentity(statbuf);
-#else
-    (void)statbuf;
-#endif
+    list->identities[list->nbFiles] = identity != NULL ? *identity : UTIL_fileIdentity(NULL);
     memcpy(list->buf + list->used, path, length + 1);
     list->used = needed;
     ++list->nbFiles;
@@ -1295,7 +1329,8 @@ static int UTIL_prepareFileList(const char* dirName, int parentFd,
         } else if ( (cFile.dwFileAttributes & FILE_ATTRIBUTE_NORMAL)
                  || (cFile.dwFileAttributes & FILE_ATTRIBUTE_ARCHIVE)
                  || (cFile.dwFileAttributes & FILE_ATTRIBUTE_COMPRESSED) ) {
-            result = UTIL_fileListAdd(list, path, pathLength, NULL);
+            UTIL_fileIdentity_t const identity = UTIL_fileIdentityWin32(path);
+            result = UTIL_fileListAdd(list, path, pathLength, &identity);
         }
         free(path);
         if (result != 0) break;
@@ -1440,7 +1475,8 @@ static int UTIL_prepareFileList(const char *dirName, int parentFd,
             }
             result = UTIL_prepareFileList(path, dirFd, &entryStat, list, followLinks, visited);
         } else if (UTIL_isRegularFileStat(&entryStat)) {
-            result = UTIL_fileListAdd(list, path, pathLength, &entryStat);
+            UTIL_fileIdentity_t const identity = UTIL_fileIdentity(&entryStat);
+            result = UTIL_fileListAdd(list, path, pathLength, &identity);
         } else {
             /* A non-regular file (fifo, socket, device, ...) discovered during
              * recursion is ignored : it holds no stored content to compress,
@@ -1814,7 +1850,9 @@ UTIL_createExpandedFNT_internal(const char* const* inputNames, size_t nbIfns, in
                 goto error;
         } else {
             /* Keep explicit missing names for the usual source-open error. */
-            if (UTIL_fileListAdd(&list, inputNames[i], strlen(inputNames[i]), hasStat ? &statbuf : NULL) != 0)
+            UTIL_fileIdentity_t const identity = hasStat ? UTIL_getFileIdentity(inputNames[i], &statbuf)
+                                                         : UTIL_fileIdentity(NULL);
+            if (UTIL_fileListAdd(&list, inputNames[i], strlen(inputNames[i]), &identity) != 0)
                 goto error;
         }
     }
