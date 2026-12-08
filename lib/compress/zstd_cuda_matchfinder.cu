@@ -74,7 +74,7 @@
  * fat block's rank simply counts its whole 1024-position span, and the
  * scans prefix over the coarser partition. search/insert keep the 1:1
  * grid (they are not histogram-bound). */
-#define ZSTD_GPU_RADIX_E        4u
+#define ZSTD_GPU_RADIX_E        8u
 #define ZSTD_GPU_RADIX_POS      (ZSTD_GPU_THREADS * ZSTD_GPU_RADIX_E)  /* 1024 */
 /* The greedy extends each match with the whole CUDA block (one block per
  * frame block) : ZSTD_GPU_GREEDY_THREADS x 8 B per round, so a whole-block
