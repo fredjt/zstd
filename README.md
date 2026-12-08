@@ -1,12 +1,25 @@
 <p align="center"><img src="https://raw.githubusercontent.com/facebook/zstd/dev/doc/images/zstd_logo86.png" alt="Zstandard"></p>
 
+> ## ⚡ GPU-accelerated fork of [zstd](https://github.com/facebook/zstd)
+>
+> This fork adds an **experimental CUDA match finder**: `zstd --gpu -1 <file>`
+> moves the match-finding phase of compression onto an NVIDIA GPU, while
+> literals, entropy coding and decompression stay on the CPU. Output is a
+> standard zstd frame that any `zstd -d` decodes.
+>
+> The default build is unchanged and compiles zero GPU code — the GPU path is
+> opt-in at build time (`make ZSTD_CUDA=1`). Details, build instructions and
+> measured results:
+> [GPU-accelerated match finding](#gpu-accelerated-match-finding-poc),
+> `doc/gpu_poc_notes.md` and `doc/perf_results.md`.
+
 __Zstandard__, or `zstd` as short version, is a fast lossless compression algorithm,
 targeting real-time compression scenarios at zlib-level and better compression ratios.
 It's backed by a very fast entropy stage, provided by [Huff0 and FSE library](https://github.com/Cyan4973/FiniteStateEntropy).
 
 Zstandard's format is stable and documented in [RFC8878](https://datatracker.ietf.org/doc/html/rfc8878). Multiple independent implementations are already available.
-This repository represents the reference implementation, provided as an open-source dual [BSD](LICENSE) OR [GPLv2](COPYING) licensed **C** library,
-and a command line utility producing and decoding `.zst`, `.gz`, `.xz` and `.lz4` files.
+This repository is a fork of the reference implementation, provided as an open-source dual [BSD](LICENSE) OR [GPLv2](COPYING) licensed **C** library,
+and a command line utility producing and decoding `.zst`, `.gz`, `.xz` and `.lz4` files — extended here with the GPU-accelerated (CUDA) match finding described above.
 Should your project require another programming language,
 a list of known ports and bindings is provided on [Zstandard homepage](https://facebook.github.io/zstd/#other-languages).
 
