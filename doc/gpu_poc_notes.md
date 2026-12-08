@@ -896,3 +896,53 @@ way to remove its read, and it does not pay), scanL1 55.8 (near floor). The
 next kernel-side targets are search (173.7 : d_cand 8 B/position -> packed
 4 B would halve its 16 MB write and greedy's read) and insert (108.8 :
 16 MB posHash re-read + 2M table RMWs).
+
+## G37 (2026-12-07) : cand packing (d_cand 8 B -> 4 B/position) - DONE, positive, search -10%
+
+### The change
+
+The search wrote every position's candidate slot as a pair (offset, cap) = 8 B,
+so d_cand was B * 128 KB * 8 B = up to 16 MB of writes per batch. The cap word
+was WRITE-ONLY : the greedy's match length starts at the compile-time
+ZSTD_GPU_MATCH_CAP and the walk never reads c[1] back (one writer in
+gpuSearch, one reader in gpuGreedy, and the reader only reads c[0]). G37
+stores the offset alone - one 4-byte word per slot. No bit-packing of
+(offset, len) was needed because the length was never consumed : the slot is
+just the offset, and a valid candidate always has offset >= 1 (qc < a), so
+offset == 0 keeps working as the no-candidate sentinel. The G23.3 fused clear
+is unchanged (every valid position still writes its slot unconditionally -
+now a 4-byte store), the allocation halves (16 MB -> 8 MB per batch at B=16),
+and the memory estimator's cand line follows.
+
+### Numbers (nsys, 256 MB rep, us/batch)
+
+| kernel      | G36 run1/run2 | G37 run1/run2 | delta (mean) |
+|-------------|---------------|---------------|--------------|
+| Search      | 172.8 / 173.4 | 155.4 / 155.6 | -17.6 (-10.2%) |
+| Greedy      |  44.2 /  43.8 |  43.7 /  43.7 |  -0.3        |
+| all kernels | 801.2 / 775.5 | 750.3 / 750.4 |  -25 (within G36's scatter run variance, 251-278) |
+
+The search gain is the halved coalesced write traffic (16 MB -> 8 MB per
+batch) ; both G37 runs land within 0.2 us of each other, so the -17.6 is
+firm against G36's 172.8-173.4.
+
+Greedy did NOT move, correcting the G36 notes' "-15 us predicted" : the
+greedy walk never reads the whole d_cand array. Thread 0 strides slot by
+slot but only LOADS slots it lands on (jumping pib += len past each emitted
+match), and rep data yields ~1 match per 128 KB block - halving the slot
+width removes almost nothing from its read path. The packing pays on the
+WRITE side only.
+
+Wall min-of-5 0.41 s (G36 : 0.40-0.42 - noise-dominated at this size ; the
+kernel evidence is the decider, as usual).
+
+Verified : 256 MB rep frame md5 c51a6bff... identical pre/post (and identical
+under the nsys trace) ; 16 MB rep 889d4ac1... ; round-trips byte-exact
+(256 MB, 16 MB, a 21.5 MB partial final chunk, 16 MB through a stdin pipe) ;
+rnd -9 deterministic (2/2 identical md5) ; G5 36/36 ; tests/gpu_sort_test
+10/10.
+
+Remaining targets after G37 : insert 108.8 us (16 MB posHash re-read + 2M
+table RMWs, already warp-aggregated), search 155.5 (the random perm-chain
+reads and window-prefilter reads are now the bulk), scatter ~256 (BW floor
+~222 - little headroom left).
