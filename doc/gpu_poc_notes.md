@@ -1079,3 +1079,67 @@ perm arrays and d_sorted are 8-16 MB/batch, far past L2) - attacking those
 needs fewer/wider random reads (e.g. fusing the perm composition into the
 last scatter pass, trading scatter bandwidth for search reads), not
 reordering.
+
+## G41 (2026-12-08) : gpuSearch drops the d_posHash read - search 156 -> 125 us/batch on rep (-20%), bit-identical
+
+G40's prescription was "fewer random reads" via fusing the perm composition
+into the last scatter. Traffic analysis rejects that specific move first :
+the composed map t -> j is a random permutation, so a flattened single-array
+lookup either reads it randomly (what the chain does today) or writes it
+scattered - `comp[a - batchStart] = dst` in the last scatter is the G28/G30
+d_slot pattern, measured at ~0.6 ms/batch of partial-sector RMW
+amplification, far costlier than the 8 MB/batch random-read stream it would
+remove from search. Any flattening hits the same duality : one side of the
+two orders (input vs sorted) is always the scattered one, and the measured
+history says scattered writes lose to scattered reads here. Not attempted.
+
+The audit instead found search's LARGEST stream is coalesced, not random :
+`d_posHash[t]` (16 MB/batch, one 8-byte read per position, yielding only
+(a, h)) - and both halves are re-derivable for free. (i, a, pib) come from
+a walk over the block metadata cached in shared memory (fillHist's G23.1
+pattern; warp-consecutive t makes the walk near warp-uniform broadcast),
+and h is the CPU fingerprint of the position's own 8 window bytes - the
+word the prefilter loads anyway. `gpuHash` splits into `gpuHashU64(word)`
+plus a pointer wrapper (bit-identical : for mls == 4 the low 4 bytes of the
+little-endian word ARE `gpuRead32(p)`). The search signature loses
+`d_posHash` and `batchStart`, gains `d_blockMeta`, `hashLog`, `mls`; the
+prefilter now compares against the already-loaded word; the d_cand slot
+uses the locate's own (i, pib) - the same values the old
+`(a - batchStart) >> 17 / & mask` derivation produced.
+
+**Result** (RTX 3070 dev0, event profiler, 256 MB rep = 128 batches of
+2 MB; two independent builds per side) :
+
+- search 156.0 -> 124.9/125.4 us/batch (**-20%**) ; batch total
+  1.822 -> 1.754 ms. All other kernels unchanged (fillHist 63.8, radix
+  381.2, insert 111, greedy 46 us).
+- The G37 slope (d_cand 8 B -> 4 B : -8 MB -> -17.4 us, ~2.2 us/MB)
+  predicted -16 MB -> ~-35 us ; measured -31 us. Search time tracks its
+  traffic - the kernel is bandwidth-bound, which also confirms G40's null
+  was about issue order, not about traffic being irrelevant.
+- rnd 16 MB : search 462.8 -> 447.6 us/batch (-3.3%, reproduced
+  447.3/447.6). Smaller because rnd search is dominated by the random
+  qc/window-prefilter reads and the random perm chain, not the posHash
+  stream.
+- Wall min-of-3 (256 MB rep, dev0) : 0.31 -> 0.29 s - inside the
+  0.29-0.34 noise band; ~4 ms of kernel saving is below the wall's noise
+  floor, the per-kernel numbers are the decider (G39 precedent).
+
+Verified : bit-identical frames - 16 MB rep `889d4ac1...`, 256 MB rep
+`c51a6bff...` (baseline vs G41 binaries, byte-compared), 16 MB rnd
+identical too; cross-device dev1 (3060) 16 MB rep identical; G5 suite
+36/36; sort unit test exit 0 (incl. n=1e6 B=5, rebuilt per the stale-binary
+note); roundtrips byte-exact (256 MB rep, 16 MB rnd, 1 MB rnd, 20 MB
+partial-final-chunk); -9 rnd 16 MB deterministic 2/2; compute-sanitizer
+memcheck 0 errors on the new locate/hash path.
+
+Lesson : when a kernel is bandwidth-bound, the first lever is deleting a
+stream, not reordering the ones that remain. The "random reads are the
+enemy" framing missed that search's coalesced neighbours (posHash,
+window[a], permA, cand) are most of its bytes. What is left in search is
+the random perm chain + prefilter (~24 MB/batch random reads over the perm
+arrays and d_sorted plus the qc gathers), and the only structure that
+removes it is the scattered-write flattening analyzed above - which
+G28/G30's measurements say loses. Search is close to its floor now;
+further kernel-side work belongs elsewhere (the residual chunk-boundary
+gaps, scatter's 2x127 us, or the context-init floor).

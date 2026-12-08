@@ -350,14 +350,41 @@ Frames bit-identical across G36-G39 (256 MB `c51a6bff...`, 16 MB
 `889d4ac1...`), G5 36/36, roundtrips byte-exact, MT and reset-race checks
 pass.
 
-### Remaining targets (post-G39, 256 MB rep ~0.29 s on the 3070)
+## G41 : search drops the d_posHash read (2026-12-08)
+
+G40's lesson proposed fusing the perm composition into the last scatter;
+the traffic analysis rejects it (a flattened t -> j map forces scattered
+stores - the G28/G30 d_slot RMW class, ~0.6 ms/batch - to save an 8 MB/batch
+random-read stream). The audit found a bigger, COALESCED stream instead :
+search read `d_posHash` (16 MB/batch) only for (a, h), and both halves are
+re-derivable - a shared block-meta walk (the G23.1 pattern) for (i, a, pib)
+plus the fingerprint recomputed from the prefilter's own 8-byte window word
+(`gpuHashU64` split, bit-identical by construction).
+
+- rep 256 MB : search **156.0 -> 124.9 us/batch (-20%)**, batch total
+  1.822 -> 1.754 ms, all other kernels unchanged; two independent builds
+  per side. The G37 traffic slope (~2.2 us/MB) predicted ~-35 us, measured
+  -31 us : search is bandwidth-bound.
+- rnd 16 MB : search 462.8 -> 447.6 us/batch (-3.3%) - rnd search is
+dominated by the random qc/perm-chain reads, not the posHash stream.
+- Wall min-of-3 (256 MB rep, 3070) : 0.31 -> 0.29 s, inside the noise band;
+  the per-kernel numbers are the decider.
+
+Frames bit-identical (16 MB `889d4ac1...`, 256 MB `c51a6bff...`, rnd 16 MB,
+cross-device 3060), G5 36/36, sort unit test exit 0, roundtrips byte-exact,
+memcheck 0 errors. Details in `doc/gpu_poc_notes.md` (G41).
+
+### Remaining targets (post-G41, 256 MB rep ~0.29 s on the 3070)
 
 - **Context-init floor ~0.10 s** - driver-side per process; only a
   persistent-GPU-server design would remove it. Dominates small files
   (1 MB rnd 0.194 s wall).
 - **Kernel span ~0.14 s** - scatter 2x127 us is near its bandwidth floor
-  (~222 us); **search ~154 us** (random chain + window-prefilter reads) is
-  the next kernel-side target, then the ~6 ms of residual chunk-boundary gaps.
+  (~222 us); search is **~125 us** post-G41 and close to its floor (the
+  remaining cost is the random perm chain + window-prefilter reads, and the
+  only structure that removes them - scattered composed-perm stores - is the
+  measured-loser of G28/G30). The next kernel-side target is the ~6 ms of
+  residual chunk-boundary gaps.
 - **Host tail ~0.05 s.**
 - The one-shot `ZSTD_compress2` bench path (the matrix above) still runs the
   pre-G32/G35 device numbers; the CLI `--gpu` path is what G32-G39 move.
