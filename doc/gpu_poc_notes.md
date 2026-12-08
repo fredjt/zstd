@@ -946,3 +946,64 @@ Remaining targets after G37 : insert 108.8 us (16 MB posHash re-read + 2M
 table RMWs, already warp-aggregated), search 155.5 (the random perm-chain
 reads and window-prefilter reads are now the bulk), scatter ~256 (BW floor
 ~222 - little headroom left).
+
+## G38 (2026-12-08): insert off the critical path - side stream, per-slot posHash
+
+**Change.** gpuInsert leaves the compute stream for a new `insStream`.
+Ordering, all via events (bit-identical semantics to the old on-stream placement):
+- `evInsTrig` recorded on the compute stream **after the greedy launch**, insStream
+  waits on it -> the insert still runs strictly after this batch's search (the
+  search must read the pre-batch table snapshot), but starts once the greedy has
+  been *launched* (not completed - greedy and insert share no buffers:
+  greedy = window/cand/seq, insert = posHash/table).
+- `evIns[buf]` recorded on insStream after the insert; **every search waits on
+  `evIns[(buf-1)%DEPTH]`** before launching (the first table reader of the next
+  batch). All `evIns` slots are empty-recorded at creation so the very first
+  wait is a no-op.
+- `d_posHash` becomes **per-slot** (`[ZSTD_GPU_DEPTH]`, +32 MB; estimator updated):
+  fillHist rewrites it every batch, so the side-stream insert of batch k must
+  read a slot no later batch writes. Slot reuse is transitively ordered: the
+  pre-search wait for batch j+1 lands on s13 before fillHist[j+3] in s13's FIFO.
+- **Both reset paths** (`ZSTD_resetGpuMatchFinder` per MT job,
+  `ZSTD_gpuMatchFinder_reset` per frame - the former is live via
+  `ZSTD_resetCCtx_internal`) order the table memset after every insert enqueued
+  so far: record `evTableReset` on insStream, compute stream waits, then memset.
+  Mandatory - a reset can run while inserts are still in flight, and an
+  unordered memset would race stale atomicMax values onto the zeroed table.
+- Profiler: phase-5 (insert) events now record on insStream, which the
+  evCompute-based wait does not cover; `gpuProfAccum` Query->Sync->clear for
+  that phase so an incomplete event can't latch `NotReady` into the launch
+  error check (the G28 failure mode).
+
+**Why after greedy, not after search.** First attempt launched the insert right
+after the search on a plain stream: greedy (43.7 us) bloated to 92-101 us -
+the insert's 8192 blocks occupy the SMs and greedy's 16 blocks wait behind them.
+Stream priority did not help (92.1 us: priority orders block *scheduling*, it
+does not preempt running blocks; the cost is occupancy, not bandwidth). Launching
+the insert after the greedy instead lets the greedy run alone (41.3 us) while
+the insert hides under the next batch's fillHist+radix (~490 us of slack vs
+102 us of insert).
+
+**Numbers** (nsys, 256 MB rep, us/batch): search 153.8, scatter 246 (2x123),
+insert 102 (**off the critical path**), greedy 41.3, fillHist 59, hist 46.8,
+scanL1 56.4 (2x28.2), scanL2 22.6 (2x11.3). Compute-stream critical path
+625.9 vs G37's 751.2 (**-125.3 us/batch, -16.7%**); all-kernel sum 727.9 vs
+751.2. GPU span 127.8 ms vs G37's 126.2/126.9 - neutral, as expected: at this
+size the pipeline is host-paced (wall 0.43-0.47 s, GPU busy ~28% of span), so
+s13 savings only show when the GPU is the bottleneck. Wall band unchanged.
+
+**Verified**: 256 MB `c51a6bff...` and 16 MB `889d4ac1...` identical; round-trips
+both; determinism 3x + device 1; G5 36/36; sort unit test; `-T4` MT round-trip;
+profiler smoke (ZSTD_GPU_PROFILE=1 -> 1.05 ms/block total, no CPU fallback);
+**reset-race loop 45/45** - harness feeds 2-3 MB (reset lands 0-8 blocks past
+the 2 MB batch submit, insert in flight), `ZSTD_CCtx_reset(session_only)`, then
+a fresh frame must be bit-identical to the GPU reference and decode.
+
+**Harness lessons** (cost real time): (1) the POC allows **one GPU match finder
+per process** (`g_gpuRefCount`) - a reference context kept alive through the
+loop silently starves every iteration ctx to the CPU match finder; free it first.
+(2) `grep -c ... && cmake --build` skips the build when the count is 0 (grep
+exits 1) - a "rebuilt" profile ran stale code. (3) One `edit_file` call wrote
+its own elision placeholder into a source line instead of the new text; the
+build then *skipped* (see 2) and a profile measured the stale binary - always
+grep for the new text after editing, and rebuild with `;` separators.
