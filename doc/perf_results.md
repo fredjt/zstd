@@ -318,12 +318,48 @@ rnd baselines, stdin pipe, 20 MB partial-final-chunk, 8 MB single-chunk),
 roundtrips byte-exact, G5 suite 36/36. `ZSTD_GPU_FEED_PREFETCH=0` / `ZSTD_GPU_PRIME=0`
 force the older paths for A/B.
 
-### Remaining targets
+## G36-G39 : kernel time and the fixed init cost (2026-12-07/08)
 
-- **Radix-sort kernels : 0.83 ms/batch, ~45% of GPU busy** - now the fattest
-  single kernel (next: search ~0.32, H2D ~0.23-0.27, insert ~0.19,
-  fillHist ~0.18, greedy ~0.04 ms/batch).
+The stall fixes above left the kernels and a ~0.3 s per-process fixed cost as
+the remaining wall. G36-G38 cut the kernels; G39 root-caused the fixed cost.
+Full details in `doc/gpu_poc_notes.md` (G36-G39); per-kernel numbers there are
+the decider - at 256 MB the wall is noise-dominated.
+
+- **G36 : fat radix CUDA blocks (E=8).** Each CUDA block covers 8 segments of
+  256 positions, shrinking the grid and every per-block histogram row by 8x.
+  Radix pipeline (hist+scans+scatter) 484.5 -> 383.8 us/batch (-21%);
+  fillHist 90.3 -> 58.9, ScanL1 133.2 -> 55.8; all kernels -14.4%
+  (event-profiler total 1127 -> 974 us/batch). Sort result bit-identical;
+  `tests/gpu_sort_test` 10/10. (G36b fused next-pass histogram: negative,
+  reverted.)
+- **G37 : candidate packing.** `d_cand` 8 B -> 4 B per position (the cap word
+  was write-only). Search 172.8 -> 155.4 us/batch (-10.2%); d_cand traffic
+  16 -> 8 MB per batch.
+- **G38 : insert off the critical path.** The table insert moved to a side
+  stream, ordered by events (after this batch's greedy launch, before the next
+  batch's search), with a per-slot `d_posHash` (+32 MB, estimator updated).
+  Compute-stream critical path 751.2 -> 625.9 us/batch (-16.7%).
+- **G39 : `CUDA_DEVICE_MAX_CONNECTIONS=1` by default.** The ~0.2 s fixed cost
+  was context creation (~32 hardware channels on the default), not the
+  kernels or the allocations. One `setenv` (overwrite=0, user wins) at the
+  `ZSTD_cudaAvailable()` chokepoint before the first CUDA call: context init
+  200 -> 95 ms, kernels within noise. 256 MB rep min-of-3: 3070 0.402 ->
+  **0.290 s**, 3060 0.470 -> **0.370 s**; 1 MB rnd 0.30-0.33 -> 0.194 s.
+
+Frames bit-identical across G36-G39 (256 MB `c51a6bff...`, 16 MB
+`889d4ac1...`), G5 36/36, roundtrips byte-exact, MT and reset-race checks
+pass.
+
+### Remaining targets (post-G39, 256 MB rep ~0.29 s on the 3070)
+
+- **Context-init floor ~0.10 s** - driver-side per process; only a
+  persistent-GPU-server design would remove it. Dominates small files
+  (1 MB rnd 0.194 s wall).
+- **Kernel span ~0.14 s** - scatter 2x127 us is near its bandwidth floor
+  (~222 us); **search ~154 us** (random chain + window-prefilter reads) is
+  the next kernel-side target, then the ~6 ms of residual chunk-boundary gaps.
+- **Host tail ~0.05 s.**
 - The one-shot `ZSTD_compress2` bench path (the matrix above) still runs the
-  pre-G32/G35 device numbers; the CLI `--gpu` path is what these fixes move.
-- Per-process CUDA init ~0.30 s (context + pinned allocs) dominates files
-  under ~64 MB (16 MB wall 0.31 s vs ~40 ms marginal).
+  pre-G32/G35 device numbers; the CLI `--gpu` path is what G32-G39 move.
+- G6 speed clause on periodic data is still not met (GPU ~690-890 MiB/s vs
+  CPU ~1830 MiB/s at 256 MB rep), but rnd now wins end-to-end (G19).
