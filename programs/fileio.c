@@ -36,6 +36,11 @@
 #include <signal.h>
 #include "timefn.h"     /* UTIL_getTime, UTIL_clockSpanMicro */
 
+#if defined(ZSTD_CUDA) && !defined(_WIN32) && (defined(__linux__) || defined(__APPLE__) || defined(__unix__))
+#  define FIO_GPU_FEED_PREFETCH 1
+#  include <pthread.h>   /* G35 : --gpu input feed prefetch reader thread */
+#endif
+
 #if defined (_MSC_VER)
 #  include <sys/stat.h>
 #  include <io.h>
@@ -403,6 +408,170 @@ static void FIO_SyncCompressIO_finish(FIO_SyncCompressIO* io)
     FIO_sparseWriteEnd(io->prefs, io->dstFile, io->storedSkips);
     io->storedSkips = 0;
 }
+
+#ifdef FIO_GPU_FEED_PREFETCH
+/* *************************************
+*  FIO_FeedPrefetcher : double-buffered input feed (G35)
+***************************************/
+/* The --gpu driver feeds FIO_GPU_FEED_SIZE bytes per ZSTD_compressStream2
+ * call; without prefetch each feed is preceded by a synchronous fread
+ * (~2 ms even from tmpfs), which starves the GPU at every chunk boundary
+ * (G34-alt : GPU 65% busy, ~3.2 ms stalls once per 8 MB chunk). A reader
+ * thread fills the alternate buffer while the main thread compresses the
+ * current chunk, hiding the read completely. One mutex+cond handoff per
+ * chunk (~15 us, measured in G34) is negligible against the ~7 ms of
+ * per-chunk work. If the thread cannot be created, the caller falls back
+ * to the synchronous feed path. ZSTD_GPU_FEED_PREFETCH=0 forces the
+ * synchronous path (A/B switch). */
+typedef struct {
+    U8*      buf[2];      /* the two feed buffers */
+    size_t   cap;         /* capacity of each buffer */
+    FILE*    src;
+    pthread_t th;
+    int      thStarted;
+    pthread_mutex_t mx;
+    pthread_cond_t  cvKick;    /* main -> reader : fill buffer index `target` */
+    pthread_cond_t  cvReady;   /* reader -> main : buffer `doneIdx` is filled */
+    int      stop;
+    int      target;          /* buffer the reader must fill, -1 : none */
+    size_t   loaded[2];       /* bytes read into each buffer */
+    int      doneIdx;         /* buffer filled and awaiting main, -1 : none */
+    int      eof;             /* reader saw a short read / EOF */
+    int      readErr;         /* reader saw ferror() */
+} FIO_FeedPrefetcher;
+
+static void* FIO_FeedPrefetcher_thread(void* arg)
+{
+    FIO_FeedPrefetcher* const pf = (FIO_FeedPrefetcher*)arg;
+    for (;;) {
+        int i;
+        size_t n;
+        pthread_mutex_lock(&(pf->mx));
+        while ((pf->target < 0) && !(pf->stop))
+            pthread_cond_wait(&(pf->cvKick), &(pf->mx));
+        if (pf->stop) {
+            pthread_mutex_unlock(&(pf->mx));
+            break;
+        }
+        i = pf->target;
+        pf->target = -1;
+        pthread_mutex_unlock(&(pf->mx));
+
+        /* fread() loops internally; a short return means EOF or error.
+         * Runs without the lock : the main thread compresses meanwhile. */
+        n = fread(pf->buf[i], 1, pf->cap, pf->src);
+
+        pthread_mutex_lock(&(pf->mx));
+        pf->loaded[i] = n;
+        if (n < pf->cap) {
+            pf->eof = 1;
+            if (ferror(pf->src))
+                pf->readErr = 1;
+        }
+        pf->doneIdx = i;
+        pthread_cond_signal(&(pf->cvReady));
+        pthread_mutex_unlock(&(pf->mx));
+    }
+    return NULL;
+}
+
+/* Start prefetching `cap`-byte chunks from `src` into freshly allocated
+ * double buffers, and kick the reader on buffer 0 immediately (the first
+ * _next() then waits on it exactly like a synchronous fread would have).
+ * @return : 1 on success (the caller must call _stop() once done),
+ *           0 on any failure (caller keeps the synchronous feed path). */
+static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t cap)
+{
+    memset(pf, 0, sizeof(*pf));
+    pf->cap = cap;
+    pf->src = src;
+    pf->target = -1;
+    pf->doneIdx = -1;
+    pf->buf[0] = (U8*)malloc(cap);
+    pf->buf[1] = (U8*)malloc(cap);
+    if ((pf->buf[0] == NULL) || (pf->buf[1] == NULL))
+        goto _end;
+    if (pthread_mutex_init(&(pf->mx), NULL) != 0)
+        goto _end;
+    if (pthread_cond_init(&(pf->cvKick), NULL) != 0)
+        goto _end_mutex;
+    if (pthread_cond_init(&(pf->cvReady), NULL) != 0)
+        goto _end_cond1;
+    if (pthread_create(&(pf->th), NULL, FIO_FeedPrefetcher_thread, pf) != 0)
+        goto _end_cond2;   /* not fatal : degrade to the synchronous feed */
+    pf->thStarted = 1;
+    pthread_mutex_lock(&(pf->mx));
+    pf->target = 0;
+    pthread_cond_signal(&(pf->cvKick));
+    pthread_mutex_unlock(&(pf->mx));
+    return 1;
+_end_cond2:
+    pthread_cond_destroy(&(pf->cvReady));
+_end_cond1:
+    pthread_cond_destroy(&(pf->cvKick));
+_end_mutex:
+    pthread_mutex_destroy(&(pf->mx));
+_end:
+    free(pf->buf[0]);
+    free(pf->buf[1]);
+    pf->buf[0] = NULL;
+    pf->buf[1] = NULL;
+    return 0;
+}
+
+/* Wait for the next prefetched chunk and hand it over. The caller must have
+ * fully consumed the previous chunk before calling : this hands that buffer
+ * back to the reader for the chunk after next. Returns a zero-size probe at
+ * EOF (same shape as FIO_SyncCompressIO_fillBuffer()'s EOF iteration), and
+ * EXM_THROW(37) on a read error, from the calling thread. */
+static void FIO_FeedPrefetcher_next(FIO_FeedPrefetcher* pf,
+                                  const U8** buffer, size_t* size)
+{
+    int i, err;
+    pthread_mutex_lock(&(pf->mx));
+    while ((pf->doneIdx < 0) && (pf->readErr == 0) && (pf->eof == 0))
+        pthread_cond_wait(&(pf->cvReady), &(pf->mx));
+    err = pf->readErr;
+    i = pf->doneIdx;
+    *buffer = pf->buf[0];   /* any valid pointer ; size 0 at the EOF probe */
+    *size = 0;
+    if ((err == 0) && (i >= 0)) {
+        *size = pf->loaded[i];
+        pf->doneIdx = -1;
+        if (pf->eof == 0) {
+            /* buffer 1-i was fully consumed by the caller before this call,
+             * so the reader may overwrite it now : this is the prefetch. */
+            pf->target = 1 - i;
+            pthread_cond_signal(&(pf->cvKick));
+        }
+        *buffer = pf->buf[i];
+    }
+    pthread_mutex_unlock(&(pf->mx));
+    if (err)
+        EXM_THROW(37, "Read error");
+}
+
+/* Stop the reader thread and free the buffers. The thread may complete one
+ * in-flight read first (same blocking semantics as the synchronous path). */
+static void FIO_FeedPrefetcher_stop(FIO_FeedPrefetcher* pf)
+{
+    if (!pf->thStarted)
+        return;
+    pthread_mutex_lock(&(pf->mx));
+    pf->stop = 1;
+    pthread_cond_signal(&(pf->cvKick));
+    pthread_mutex_unlock(&(pf->mx));
+    pthread_join(pf->th, NULL);
+    pthread_cond_destroy(&(pf->cvKick));
+    pthread_cond_destroy(&(pf->cvReady));
+    pthread_mutex_destroy(&(pf->mx));
+    free(pf->buf[0]);
+    free(pf->buf[1]);
+    pf->buf[0] = NULL;
+    pf->buf[1] = NULL;
+    pf->thStarted = 0;
+}
+#endif /* FIO_GPU_FEED_PREFETCH */
 
 #endif /* ZSTD_NOCOMPRESS */
 
@@ -1910,6 +2079,10 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
     U64 compressedfilesize = 0;
     ZSTD_EndDirective directive = ZSTD_e_continue;
     U64 pledgedSrcSize = ZSTD_CONTENTSIZE_UNKNOWN;
+#ifdef FIO_GPU_FEED_PREFETCH
+    FIO_FeedPrefetcher pf;
+    int pfOn = 0;
+#endif
 
     /* stats */
     ZSTD_frameProgression previous_zfp_update = { 0, 0, 0, 0, 0, 0 };
@@ -1953,19 +2126,52 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
         DISPLAYLEVEL(4, "Decompression will require %.*f%s of memory\n", windowSize.precision, windowSize.value, windowSize.suffix);
     }
 
+#ifdef FIO_GPU_FEED_PREFETCH
+    /* G35 : double-buffered input feed prefetch. The reader thread reads
+     * chunk k+1 while the GPU works on chunk k, hiding the synchronous fread
+     * that otherwise stalls the GPU at every FIO_GPU_FEED_SIZE boundary
+     * (G34-alt). Not worth starting for an input that fits in a single feed
+     * chunk (nothing to overlap) ; ZSTD_GPU_FEED_PREFETCH=0 forces the old
+     * synchronous path. */
+    memset(&pf, 0, sizeof(pf));
+    if (prefs->gpuEnabled) {
+        const char* const pfEnv = getenv("ZSTD_GPU_FEED_PREFETCH");
+        int const pfEnvOff = (pfEnv != NULL) && (strcmp(pfEnv, "0") == 0);
+        int const singleChunk =
+            (fileSize != UTIL_FILESIZE_UNKNOWN) && (fileSize <= (U64)syncIO->inCapacity);
+        if (!pfEnvOff && !singleChunk)
+            pfOn = FIO_FeedPrefetcher_start(&pf, syncIO->srcFile, syncIO->inCapacity);
+        DISPLAYLEVEL(6, "gpu feed prefetch : %s \n", pfOn ? "on" : "off");
+    }
+#endif
+
     /* Main compression loop */
     do {
         size_t stillToFlush;
+        const U8* chunk;
+        size_t chunkLoaded;
+        ZSTD_inBuffer inBuff;
         /* Fill input Buffer */
         /* Feed as much as the input buffer holds: for --gpu that is
          * FIO_GPU_FEED_SIZE (multi-block batches); otherwise inCapacity is
-         * exactly ZSTD_CStreamInSize() and behaviour is unchanged. */
-        size_t const inSize = FIO_SyncCompressIO_fillBuffer(syncIO, syncIO->inCapacity);
-        ZSTD_inBuffer inBuff = setInBuffer( syncIO->srcBuffer, syncIO->srcBufferLoaded, 0 );
-        DISPLAYLEVEL(6, "fread %u bytes from source \n", (unsigned)inSize);
-        *readsize += inSize;
+         * exactly ZSTD_CStreamInSize() and behaviour is unchanged.
+         * With the G35 prefetcher active, the chunk is already being read by
+         * the reader thread and _next() only waits for it. */
+#ifdef FIO_GPU_FEED_PREFETCH
+        if (pfOn) {
+            FIO_FeedPrefetcher_next(&pf, &chunk, &chunkLoaded);
+        } else
+#endif
+        {
+            FIO_SyncCompressIO_fillBuffer(syncIO, syncIO->inCapacity);
+            chunk = syncIO->srcBuffer;
+            chunkLoaded = syncIO->srcBufferLoaded;
+        }
+        inBuff = setInBuffer( chunk, chunkLoaded, 0 );
+        DISPLAYLEVEL(6, "fread %u bytes from source \n", (unsigned)chunkLoaded);
+        *readsize += chunkLoaded;
 
-        if ((syncIO->srcBufferLoaded == 0) || (*readsize == fileSize))
+        if ((chunkLoaded == 0) || (*readsize == fileSize))
             directive = ZSTD_e_end;
 
         stillToFlush = 1;
@@ -1976,6 +2182,9 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
             ZSTD_outBuffer outBuff = setOutBuffer( syncIO->outBuffer, syncIO->outCapacity, 0 );
             size_t const toFlushNow = ZSTD_toFlushNow(ress->cctx);
             CHECK_V(stillToFlush, ZSTD_compressStream2(ress->cctx, &outBuff, &inBuff, directive));
+#ifdef FIO_GPU_FEED_PREFETCH
+            if (!pfOn)   /* prefetcher buffers are independent of syncIO's */
+#endif
             FIO_SyncCompressIO_consumeBytes(syncIO, inBuff.pos - oldIPos);
 
             /* count stats */
@@ -2124,6 +2333,11 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
             }  /* if (SHOULD_DISPLAY_PROGRESS() && READY_FOR_UPDATE()) */
         }  /* while ((inBuff.pos != inBuff.size) */
     } while (directive != ZSTD_e_end);
+
+#ifdef FIO_GPU_FEED_PREFETCH
+    if (pfOn)
+        FIO_FeedPrefetcher_stop(&pf);
+#endif
 
     if (fileSize != UTIL_FILESIZE_UNKNOWN && *readsize != fileSize) {
         EXM_THROW(27, "Read error : Incomplete read : %llu / %llu B",
