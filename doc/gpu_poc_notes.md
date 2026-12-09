@@ -1587,3 +1587,74 @@ Phase 3 remaining (not started) :
 - The retained match finder holds its device buffers for the daemon's
   lifetime (~tens of MB of VRAM). Fine for the explicit-start POC
   daemon ; an idle-free timeout would be polite on a shared machine.
+
+## G43 phase 3b + 3c (2026-12-09) : shared-memory chunks, threaded multi-client daemon
+
+### 3b - shm chunk payloads (committed 2f88d05f0)
+CHUNK_BEGIN / BLOCK carry the 8 MB payload as a memfd over SCM_RIGHTS
+(daemon mmaps it ; the client's copy stays in the producer's ring). The
+daemon advertises ZSRV_CAP_SHM in the MF_CREATE OK ; older clients read
+the 8 capability bytes and ignore them. Verification then: probe vs
+local reference PASS (chunk+sync x random+repeated, SHM forced),
+library matrix 12/12 local==remote==roundtrip, G5 36/36 remote, 256 MB
+rep frame md5 c51a6bff... == baseline.
+
+### 3c - threaded daemon, session queue, SHUTDOWN
+One session thread per connection (up to ZSRV_MAX_SESSIONS = 64), so
+PING and SHUTDOWN no longer wait behind an active match-finder session.
+G8 still allows ONE match finder, so a second MF_CREATE QUEUES: the
+request waits (condvar in 200 ms slices that also poll the owner fd for
+hangup) until the owner releases (MF_FREE / disconnect / orphan) and is
+then answered. ZSRV_MF_WAITSEC (default 0 = wait forever) bounds the
+wait; on timeout the queued client gets ZSRV_EBUSY (-1) and its session
+stays usable. ZSRV_TAG_SHUTDOWN (2) answers BYE to the sender, sweeps
+every session (the shutdown flag wakes queues and blocks), then drains
+the session slots and exits.
+
+### fd bugs found and fixed (the hard part of 3c)
+Three fd-lifecycle bugs surfaced under multi-client testing, all in the
+daemon:
+1. **Session fds were never closed** (a phase-1 wrapper leak): the
+   wrapper now closes S->fd after deregistering the slot.
+2. **fd 0 circulation**: a daemon launched with stdin closed leaves
+   fd 0 free, and it migrates between sessions, CUDA and every
+   temporary open - a session whose fd number gets reused sees phantom
+   POLLNVAL hangups and dies mid-queue. Fixed with classic daemon
+   hygiene: at startup, any of fds 0-2 that is closed is reopened on
+   /dev/null.
+3. **shmFd uninitialised**: the session struct is calloc'd, so shmFd
+   started at 0; the release path closes it on >= 0, so the first
+   shm_release of every session closed fd 0 - /dev/null, or the
+   session's own connection when fd 0 was the lowest free number.
+   Symptom: every SHM session after the first died with EBADF on its
+   own fd. Fixed: S->shmFd = -1 at allocation.
+Diagnosis aid kept: session_run logs the failing fd and errno when a
+recv breaks, and queue waits log why they ended (owner released /
+client hung up / shutting down).
+
+### 3c verification
+- probe vs local reference 4/4 bit-identical (chunk+sync x rnd+rep,
+  SHM forced); fd 0 stays /dev/null across sessions.
+- multi-client suite: T1 orphan wake (B's queued MF_CREATE answered
+  when A dies without MF_FREE) PASS; T2 EBUSY after exactly
+  ZSRV_MF_WAITSEC with the session alive afterwards PASS; T3 SHUTDOWN
+  -> BYE, daemon exits, active session cut with EOF PASS.
+- concurrent probes: two library clients at once, the second queues
+  (27.6 ms) behind the first, both bit-identical.
+- 256 MB CLI parity: remote (daemon) frame md5
+  c51a6bff590dd33be9c87f2a80e1567e == local == documented baseline;
+  round-trip exact. Remote needs BOTH ZSTD_GPU_SERVER=1 and
+  ZSTD_GPU_SERVER_SOCK=<path>; setting only the former connects to the
+  default socket and silently falls back to CPU.
+- session cap: 70 connections -> 64 served, 6 refused ("connection
+  refused : 64 sessions open (cap)"), daemon alive.
+
+### Remaining
+- 3d (optional): producer feed-ring buffers memfd-backed (the G42
+  ring) so the client-side copy disappears too - true end-to-end
+  zero-copy.
+- idle-free timeout for shared machines (the retained match finder
+  holds its VRAM for the daemon's lifetime).
+- Environment note: the programs/lib Makefiles split on spaces in the
+  build path ("Unsloth Studio"); the CLI for these tests was built
+  from a space-free copy (/tmp/zsrc). Not a code issue.
