@@ -9,22 +9,30 @@
  */
 
 /*
- * zstd_gpu_server - persistent GPU server daemon (G43 Phase 1 PoC).
+ * zstd_gpu_server - persistent GPU server daemon (G43).
  *
  * Brings the CUDA context up once and keeps it warm, serving requests over a
  * Unix domain socket, so CUDA-free clients can get GPU service without paying
  * the ~95 ms per-process context-init floor (G39).
  *
- * Phase 1 scope: the context plus a trivial kernel, which proves a client can
- * get real GPU work done with no local CUDA. Phase 2 hosts the real match
- * finder (design and phasing: doc/gpu_poc_notes.md, section G43).
+ * Phase 2a : the daemon hosts the REAL GPU match finder. It compiles
+ * lib/compress/zstd_cuda_matchfinder.cu into the binary (the .cu is
+ * self-contained : only the three host-profiling helpers are external, see
+ * gpu_mf_stubs.c) and executes the same MF calls the in-process library
+ * path would - ZSTD_createGpuMatchFinder / ZSTD_gpuChunk_begin /
+ * ZSTD_gpuChunk_processBlock / ZSTD_compressBlock_gpu / resets / free - so
+ * the sequences it returns are bit-identical to the local GPU path's. The
+ * client streams input and receives sequences; it never touches CUDA.
  *
- * Protocol (line-based, terminated by '\n'):
- *   client -> "PING\n"       daemon -> "PONG <device> <kernelResult>\n"
- *   client -> "SHUTDOWN\n"   daemon -> "BYE\n"   (the daemon then exits)
+ * Protocol : gpu_server_proto.h (binary, framed; v2 replaces the Phase 1
+ * line-based PING). Lifecycle : the daemon keeps the match finder for the
+ * owning session (MF_FREE or disconnect releases it) and exits on an
+ * explicit SHUTDOWN. Single-threaded in this phase : one session at a time,
+ * PING waits behind an active session (multi-client is Phase 3).
  *
- * The socket path defaults to /tmp/zstd_gpu_server.sock and can be overridden
- * with the ZSTD_GPU_SERVER_SOCK environment variable.
+ * Design and phasing : doc/gpu_poc_notes.md, section G43.
+ * The socket path defaults to /tmp/zstd_gpu_server.sock and can be
+ * overridden with the ZSTD_GPU_SERVER_SOCK environment variable.
  */
 
 #include <stdio.h>
@@ -32,21 +40,23 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <cuda_runtime.h>
 
-#define ZSTD_GPU_SERVER_SOCK_DEFAULT "/tmp/zstd_gpu_server.sock"
+#include "gpu_server_proto.h"
+#include "zstd_cuda_matchfinder.h"
 
-/* Trivial kernel : proves the warm context can execute GPU work. */
+/* Trivial kernel : proves the warm context can execute GPU work (Phase 1
+ * self-test; kept - the daemon logs its result at startup). */
 __global__ void zstd_gpu_server_warm_kernel(int* buf, int n, int value)
 {
     int const i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) buf[i] = value;
 }
 
-/* Run the trivial kernel and return a value read back from the device, or -1.
- * Called once at startup (to warm the kernel module) and once per PING. */
+/* Run the trivial kernel and return a value read back from the device, or -1. */
 static long long gpu_server_run_warm_kernel(void)
 {
     int const kN = 256;
@@ -62,30 +72,344 @@ static long long gpu_server_run_warm_kernel(void)
     return result;
 }
 
-/* Read one '\n'-terminated line. Returns its length, or -1 on error. */
-static int gpu_server_read_line(int fd, char* out, size_t cap)
+/* ====================================================================== */
+/* Daemon-global match-finder state (G8 : one match finder per process)    */
+/* ====================================================================== */
+
+static ZSTD_GpuMatchFinder* g_mf = NULL;     /* NULL when no session owns one */
+
+/* Input staging. The MF keeps chunkSrc pointing into g_chunkBuf between
+ * CHUNK_BEGIN and the next CHUNK_BEGIN/reset/free, so the buffer outlives
+ * the call that filled it (realloc only at the next CHUNK_BEGIN, and the
+ * MF never reads chunkSrc outside a staging call). */
+static unsigned char* g_chunkBuf = NULL;
+static size_t         g_chunkCap = 0;
+static unsigned char* g_blkBuf   = NULL;     /* MF_BLOCK (sync path) staging */
+static size_t         g_blkCap   = 0;
+
+/* Output staging : nbSeq (u64) + sequences, sent as one SEQS payload. */
+static unsigned char* g_outBuf = NULL;
+static size_t         g_outCap = 0;
+
+/* Match-finder result staging : the largest sequence count a 128 KB block
+ * can produce is ZSTD_GPU_BLOCKSIZE/4; ZSTD_GPU_MAX_SEQUENCES is the cap
+ * the in-process wrapper itself passes (zc->seqStore.maxNbSeq is >= it). */
+static ZSTD_GpuSequence* g_seqBuf = NULL;
+
+static volatile int g_shutdown = 0;
+
+/* ====================================================================== */
+/* Framed I/O helpers                                                      */
+/* ====================================================================== */
+
+static int zsrv_write_full(int fd, const void* buf, size_t n)
 {
-    size_t len = 0;
-    while (len + 1 < cap) {
-        char c;
-        ssize_t r = read(fd, &c, 1);
+    const char* p = (const char*)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t const w = write(fd, p + done, n - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+/* Returns 0 on success, -1 on error or EOF (a message cut short by a
+ * disconnect ends the session either way). */
+static int zsrv_read_full(int fd, void* buf, size_t n)
+{
+    char* p = (char*)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t const r = read(fd, p + done, n - done);
         if (r < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
-        if (r == 0) break;              /* EOF */
-        if (c == '\n') break;
-        out[len++] = c;
+        if (r == 0) return -1;   /* EOF */
+        done += (size_t)r;
     }
-    out[len] = '\0';
-    return (int)len;
+    return 0;
+}
+
+static int zsrv_send(int fd, uint32_t tag, const void* payload, uint64_t length)
+{
+    zsrv_msg_t h;
+    h.magic = ZSRV_MAGIC;
+    h.version = ZSRV_PROTO_VERSION;
+    h.tag = tag;
+    h.reserved = 0;
+    h.length = length;
+    if (zsrv_write_full(fd, &h, sizeof(h))) return -1;
+    if (length > 0 && zsrv_write_full(fd, payload, (size_t)length)) return -1;
+    return 0;
+}
+
+static int zsrv_send_ok(int fd)          { return zsrv_send(fd, ZSRV_TAG_OK, NULL, 0); }
+static int zsrv_send_err(int fd, long long code)
+{
+    uint64_t u;
+    memcpy(&u, &code, sizeof(u));
+    return zsrv_send(fd, ZSRV_TAG_ERR, &u, sizeof(u));
+}
+
+/* Growable per-message input buffer (the daemon is single-threaded). */
+static unsigned char* g_inBuf = NULL;
+static size_t         g_inCap = 0;
+
+static int zsrv_read_payload(int fd, uint64_t length, unsigned char** out)
+{
+    *out = NULL;
+    if (length > ZSRV_MAX_PAYLOAD) return -1;
+    if (length > g_inCap) {
+        free(g_inBuf);
+        g_inBuf = (unsigned char*)malloc((size_t)length);
+        if (!g_inBuf) return -1;
+        g_inCap = (size_t)length;
+    }
+    if (length > 0 && zsrv_read_full(fd, g_inBuf, (size_t)length)) return -1;
+    *out = g_inBuf;
+    return 0;
+}
+
+static int zsrv_ensure(unsigned char** buf, size_t* cap, size_t need)
+{
+    if (*cap >= need) return 0;
+    free(*buf);
+    *buf = (unsigned char*)malloc(need);
+    if (!*buf) { *cap = 0; return -1; }
+    *cap = need;
+    return 0;
+}
+
+/* Build and send a SEQS reply : u64 nbSeq + the records. */
+static int zsrv_send_seqs(int fd, uint64_t nbSeq, const ZSTD_GpuSequence* seqs)
+{
+    size_t const need = sizeof(uint64_t) + (size_t)nbSeq * sizeof(ZSTD_GpuSequence);
+    if (zsrv_ensure(&g_outBuf, &g_outCap, need)) return zsrv_send_err(fd, ZSRV_EINTERNAL);
+    memcpy(g_outBuf, &nbSeq, sizeof(nbSeq));
+    if (nbSeq > 0)
+        memcpy(g_outBuf + sizeof(uint64_t), seqs, (size_t)nbSeq * sizeof(ZSTD_GpuSequence));
+    return zsrv_send(fd, ZSRV_TAG_SEQS, g_outBuf, (uint64_t)need);
+}
+
+/* Forward a zstd size_t error (or a ZSRV_E* daemon code) as i64. */
+static long long zsrv_err_code(size_t err)
+{
+    uint64_t u = (uint64_t)err;
+    long long c;
+    memcpy(&c, &u, sizeof(c));
+    return c;
+}
+
+/* ====================================================================== */
+/* Match-finder session                                                    */
+/* ====================================================================== */
+
+/* Returns 0 : keep accepting. Returns 1 : SHUTDOWN was requested. */
+static int gpu_server_session(int c)
+{
+    for (;;) {
+        zsrv_msg_t h;
+        unsigned char* payload = NULL;
+        if (zsrv_read_full(c, &h, sizeof(h))) return 0;   /* EOF / error */
+        if (h.magic != ZSRV_MAGIC || h.version != ZSRV_PROTO_VERSION) {
+            zsrv_send_err(c, ZSRV_EPROTOCOL);
+            return 0;
+        }
+        if (zsrv_read_payload(c, h.length, &payload)) {
+            zsrv_send_err(c, ZSRV_EINTERNAL);
+            return 0;
+        }
+
+        switch (h.tag) {
+
+        case ZSRV_TAG_PING: {
+            long long const result = gpu_server_run_warm_kernel();
+            uint64_t u;
+            memcpy(&u, &result, sizeof(u));
+            if (zsrv_send(c, ZSRV_TAG_PONG, &u, sizeof(u))) return 0;
+            break;
+        }
+
+        case ZSRV_TAG_SHUTDOWN: {
+            zsrv_send(c, ZSRV_TAG_BYE, NULL, 0);
+            g_shutdown = 1;
+            return 1;
+        }
+
+        case ZSRV_TAG_MF_CREATE: {
+            if (h.length != 6 * sizeof(uint32_t) + sizeof(uint64_t)) {
+                zsrv_send_err(c, ZSRV_EPROTOCOL);
+                return 0;
+            }
+            if (g_mf != NULL) {
+                fprintf(stderr, "zstd-gpu-server: MF_CREATE refused : match finder already owned\n");
+                zsrv_send_err(c, ZSRV_EBUSY);
+                break;
+            }
+            {
+                ZSTD_GpuCompressionParameters p;
+                uint64_t srcHint;
+                memcpy(&p, payload, sizeof(p));
+                memcpy(&srcHint, payload + sizeof(p), sizeof(srcHint));
+                ZSTD_GpuMatchFinder* mf = NULL;
+                size_t const err = ZSTD_createGpuMatchFinder(&mf, &p, (size_t)srcHint);
+                if (err) {
+                    fprintf(stderr, "zstd-gpu-server: MF_CREATE failed : %zdu\n", err);
+                    zsrv_send_err(c, zsrv_err_code(err));
+                } else {
+                    g_mf = mf;
+                    fprintf(stderr, "zstd-gpu-server: match finder created "
+                            "(hashLog %u, minMatch %u, strategy %u, windowLog %u)\n",
+                            p.hashLog, p.minMatch, p.strategy, p.windowLog);
+                    zsrv_send_ok(c);
+                }
+            }
+            break;
+        }
+
+        case ZSRV_TAG_MF_CHUNK_BEGIN: {
+            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length < sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
+            {
+                uint64_t srcSize;
+                memcpy(&srcSize, payload, sizeof(srcSize));
+                if (srcSize > ZSRV_MAX_PAYLOAD || h.length != sizeof(srcSize) + srcSize) {
+                    zsrv_send_err(c, ZSRV_EPROTOCOL);
+                    return 0;
+                }
+                if (zsrv_ensure(&g_chunkBuf, &g_chunkCap, (size_t)srcSize ? (size_t)srcSize : 1)) {
+                    zsrv_send_err(c, ZSRV_EINTERNAL);
+                    break;
+                }
+                if (srcSize > 0)
+                    memcpy(g_chunkBuf, payload + sizeof(srcSize), (size_t)srcSize);
+                {
+                    size_t const err = ZSTD_gpuChunk_begin(g_mf, g_chunkBuf, (size_t)srcSize);
+                    if (err) zsrv_send_err(c, zsrv_err_code(err));
+                    else     zsrv_send_ok(c);
+                }
+            }
+            break;
+        }
+
+        case ZSRV_TAG_MF_BLOCK: {
+            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length < sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
+            {
+                uint64_t srcSize;
+                memcpy(&srcSize, payload, sizeof(srcSize));
+                if (srcSize > ZSRV_MAX_PAYLOAD || h.length != sizeof(srcSize) + srcSize) {
+                    zsrv_send_err(c, ZSRV_EPROTOCOL);
+                    return 0;
+                }
+                if (zsrv_ensure(&g_blkBuf, &g_blkCap, (size_t)srcSize ? (size_t)srcSize : 1)) {
+                    zsrv_send_err(c, ZSRV_EINTERNAL);
+                    break;
+                }
+                if (srcSize > 0)
+                    memcpy(g_blkBuf, payload + sizeof(srcSize), (size_t)srcSize);
+                if (!g_seqBuf) {
+                    g_seqBuf = (ZSTD_GpuSequence*)malloc(
+                        ZSTD_GPU_MAX_SEQUENCES * sizeof(ZSTD_GpuSequence));
+                    if (!g_seqBuf) { zsrv_send_err(c, ZSRV_EINTERNAL); break; }
+                }
+                {
+                    /* The synchronous single-block path, the same call the
+                     * wrapper makes (rep arrays unused : the GPU path never
+                     * emits repcodes). The dst type-pun is the library's
+                     * own : ZSTD_compressBlock_gpu casts back to
+                     * ZSTD_GpuSequence* before writing. */
+                    unsigned rep[ZSTD_REP_NUM] = {0, 0, 0};
+                    size_t const nb = ZSTD_compressBlock_gpu(
+                        g_mf, (ZSTD_Sequence*)g_seqBuf, ZSTD_GPU_MAX_SEQUENCES,
+                        g_blkBuf, (size_t)srcSize, rep, rep);
+                    if (ZSTD_isError(nb)) zsrv_send_err(c, zsrv_err_code(nb));
+                    else                  zsrv_send_seqs(c, (uint64_t)nb, g_seqBuf);
+                }
+            }
+            break;
+        }
+
+        case ZSRV_TAG_MF_NEXT_BLOCK: {
+            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
+            if (!g_seqBuf) {
+                g_seqBuf = (ZSTD_GpuSequence*)malloc(
+                    ZSTD_GPU_MAX_SEQUENCES * sizeof(ZSTD_GpuSequence));
+                if (!g_seqBuf) { zsrv_send_err(c, ZSRV_EINTERNAL); break; }
+            }
+            {
+                size_t const nb = ZSTD_gpuChunk_processBlock(
+                    g_mf, g_seqBuf, ZSTD_GPU_MAX_SEQUENCES);
+                if (ZSTD_isError(nb)) zsrv_send_err(c, zsrv_err_code(nb));
+                else                  zsrv_send_seqs(c, (uint64_t)nb, g_seqBuf);
+            }
+            break;
+        }
+
+        case ZSRV_TAG_MF_RESET: {
+            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
+            {
+                size_t const err = ZSTD_gpuMatchFinder_reset(g_mf);
+                if (err) zsrv_send_err(c, zsrv_err_code(err));
+                else     zsrv_send_ok(c);
+            }
+            break;
+        }
+
+        case ZSRV_TAG_MF_FREE: {
+            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
+            ZSTD_freeGpuMatchFinder(g_mf);
+            g_mf = NULL;
+            fprintf(stderr, "zstd-gpu-server: match finder released\n");
+            zsrv_send_ok(c);
+            break;
+        }
+
+        default:
+            zsrv_send_err(c, ZSRV_EPROTOCOL);
+            return 0;
+        }
+    }
+}
+
+/* Report a fatal signal and exit, so a crash is never silent. Written with
+ * async-signal-safe calls only. */
+static void gpu_server_on_fatal(int sig)
+{
+    char buf[64];
+    int n = 0;
+    const char pre[] = "zstd-gpu-server: fatal signal ";
+    write(2, pre, sizeof(pre) - 1);
+    /* decode sig as decimal */
+    buf[n++] = '0' + (sig % 10);
+    if (sig >= 10) buf[n++] = '0' + ((sig / 10) % 10);
+    if (sig >= 100) buf[n++] = '0' + (sig / 100);
+    write(2, buf, (size_t)n);
+    write(2, "\n", 1);
+    _exit(128 + sig);
 }
 
 int main(void)
 {
+    /* A client that disconnects mid-session must not be able to kill the
+     * daemon via SIGPIPE on a subsequent write. */
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGSEGV, gpu_server_on_fatal);
+    signal(SIGBUS,  gpu_server_on_fatal);
+    signal(SIGABRT, gpu_server_on_fatal);
+    signal(SIGFPE,  gpu_server_on_fatal);
+
     char const* sock_path = getenv("ZSTD_GPU_SERVER_SOCK");
     if (sock_path == NULL || *sock_path == '\0')
-        sock_path = ZSTD_GPU_SERVER_SOCK_DEFAULT;
+        sock_path = ZSRV_SOCK_DEFAULT;
 
     /* Bring the context up once. This is the cost every client avoids. */
     cudaError_t err = cudaFree(0);
@@ -126,37 +450,32 @@ int main(void)
         return 1;
     }
 
-    for (;;) {
+    while (!g_shutdown) {
         int c = accept(srv, NULL, NULL);
         if (c < 0) {
             if (errno == EINTR) continue;
+            if (g_shutdown) break;
             perror("zstd-gpu-server: accept");
             break;
         }
-        char req[128];
-        int n = gpu_server_read_line(c, req, sizeof(req));
-        if (n > 0) {
-            if (strncmp(req, "PING", 4) == 0) {
-                long long result = gpu_server_run_warm_kernel();
-                char resp[256];
-                int rn = snprintf(resp, sizeof(resp), "PONG %s %lld\n", prop.name, result);
-                ssize_t w = write(c, resp, rn);
-                (void)w;
-            } else if (strncmp(req, "SHUTDOWN", 8) == 0) {
-                char const* bye = "BYE\n";
-                ssize_t w = write(c, bye, strlen(bye));
-                (void)w;
-                close(c);
-                break;
-            } else {
-                char const* e = "ERR unknown request\n";
-                ssize_t w = write(c, e, strlen(e));
-                (void)w;
-            }
-        }
+        fprintf(stderr, "zstd-gpu-server: session open\n"); fflush(stderr);
+        int const done = gpu_server_session(c);
         close(c);
+        fprintf(stderr, "zstd-gpu-server: session closed (done=%d)\n", done); fflush(stderr);
+        if (done) break;
     }
 
+    /* A match finder still owned at shutdown (the client died without
+     * MF_FREE) is released here. */
+    if (g_mf) {
+        ZSTD_freeGpuMatchFinder(g_mf);
+        g_mf = NULL;
+    }
+    free(g_chunkBuf);
+    free(g_blkBuf);
+    free(g_outBuf);
+    free(g_inBuf);
+    free(g_seqBuf);
     close(srv);
     unlink(sock_path);
     fprintf(stderr, "zstd-gpu-server: shut down\n");

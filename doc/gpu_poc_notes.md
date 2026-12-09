@@ -1284,11 +1284,15 @@ alive - a one-shot `zstd file` with no daemon still pays init.
   warm context and serves requests + the client connect/fallback plumbing +
   a measured proof that a CUDA-free client gets GPU service, vs. ~95 ms cold
   init. The default (no-daemon) path is untouched and bit-identical.
-- Phase 2 : host the real GPU match finder in the daemon and route the
-  library's MF calls through it. The MF is too stateful to proxy per-call
-  (window ring, depth-3 batch pipeline, chunk pipeline, prime), so Phase 2
-  moves the MF and its orchestration server-side : the client streams input
-  and receives sequences.
+- Phase 2a (this change) : host the real GPU match finder in the daemon. The
+  MF is too stateful to proxy per-call (window ring, depth-3 batch pipeline,
+  chunk pipeline, prime), so the daemon runs the MF and its orchestration
+  server-side : the client streams input over IPC and receives sequences.
+  Proven bit-identical to the in-process MF with a standalone tool; the
+  library is not routed through it yet.
+- Phase 2b : route the library's MF calls through the daemon (make
+  zstd_compress.c / the wrapper use a remote match finder when a daemon is
+  present), so the real encoder benefits, not just a test tool.
 - Phase 3 : optimization - shared-memory zero-copy, preserve the pipeline
   overlap across the IPC boundary, multi-client.
 - Phase 4 : verification - bit-identical frames, G5 suite, roundtrips;
@@ -1309,3 +1313,25 @@ self-test returns the expected device value (42), proving the warm context can
 execute real GPU work. (228 ms is the raw init; the library with G39 applied
 pays ~95 ms, so in production the server removes that residual ~95 ms - the
 PoC shows the full raw saving.) The default (no-daemon) path is untouched.
+
+**Phase 2a result.** The daemon now hosts the *real* GPU match finder : it
+compiles `lib/compress/zstd_cuda_matchfinder.cu` directly (the MF is
+self-contained - its only external references are the three host-profiling
+helpers, stubbed in `gpu_mf_stubs.c`) and links nothing else from the
+library. The Phase-1 line-based protocol is replaced by a binary framed
+protocol (`gpu_server_proto.h`) with a match-finder session : `MF_CREATE`
+(params), `MF_CHUNK_BEGIN` / `MF_NEXT_BLOCK` (the chunk pipeline),
+`MF_BLOCK` (the synchronous single-block path), `MF_RESET`, `MF_FREE`, plus
+`PING` / `SHUTDOWN`. Two tools prove the transport : `gpu_mf_local` drives
+the in-process MF over an input and dumps the sequences, `gpu_mf_probe` is a
+**CUDA-free** client (verified : it links only libc, no cuda symbols) that
+drives the daemon's MF over IPC and compares. On an 8 MB input (64 blocks),
+the daemon-served sequences are **bit-identical** to the in-process reference
+in both chunk mode and synchronous mode, with **0 CUDA calls** in the client.
+The client pays no context-init floor : the daemon session for the 8 MB run
+is ~15-22 ms and a PING round-trip ~0.5 ms, against the ~220-265 ms a cold
+in-process CUDA context costs in the same input. The daemon survives
+multiple sequential sessions (a SIGPIPE on write-after-client-disconnect used
+to kill it; it now ignores SIGPIPE), and `SHUTDOWN` tears it down cleanly
+(replies BYE, removes the socket, exits). Routing the *library* through the
+daemon is Phase 2b; the default (no-daemon) path is untouched.
