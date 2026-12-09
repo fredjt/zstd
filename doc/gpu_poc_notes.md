@@ -1414,3 +1414,107 @@ A daemon death mid-session surfaces as an error -> the one-time CPU
 fallback (frame stays valid). The transport's request/response buffers
 are static and process-lifetime (single-threaded GPU path, see the file
 header). Prime fields are not transferred (sequence-neutral, above).
+
+Phase 3 : persistent-server optimisation (in progress)
+
+Phase 2b moved the GPU's fixed cost out of the client's process, but the
+daemon still paid a per-session cost on every invocation. The first step
+was measurement : ZSRV_TIME=1 (commit adaf35912) logs per-message marks
+(MF_CREATE / MF_CHUNK_BEGIN / MF_FREE, ms since daemon start) and
+aggregates NEXT_BLOCK, printed at session close. On the RTX 3070 box
+(level 3, min of repeats) the picture was clear :
+
+  input            MF_CREATE   CHUNK_BEGIN   NEXT_BLOCK        MF_FREE    session
+  64 KB (sync)       23.2 ms        -        (MF_BLOCK x1)     11.4 ms    34.6 ms
+  1 MB (8 blocks)    25.1 ms      2.1 ms     0.8 ms (x8)       15.2 ms    42.4 ms
+  8 MB (64 blocks)   22.6 ms     20.8 ms     6.7 ms (x64)      20.9 ms    64.4 ms
+
+The match finder's lifecycle - the cudaMalloc storm at create, the
+cudaFree storm at free - is 34-44 ms of every session, more than the
+actual GPU work at every size tested. The design doc's phase-3 priorities
+(shared-memory zero-copy, pipeline overlap) target the transfer and
+staging costs ; the measurement says the bigger lever is the per-session
+MF lifecycle, so phase 3a went there first.
+
+Phase 3a : keep-alive - the match finder outlives its session (done)
+
+- The daemon retains g_mf across sessions (commit 30fc82122). An
+  MF_CREATE whose parameters match the retained match finder's
+  (memcmp of the six u32s of ZSTD_GpuCompressionParameters) reuses it
+  after ZSTD_gpuMatchFinder_reset ; different parameters mean different
+  pipeline geometry (window buffers, table size, batch geometry), so the
+  daemon frees and recreates, logged as "parameters changed".
+- Reuse correctness rests on a state-equivalence contract : a freshly
+  created match finder is calloc-zero plus a table memset, and
+  ZSTD_gpuMatchFinder_reset (the heavy one - unlike the light per-frame
+  ZSTD_resetGpuMatchFinder, which keeps the global block index
+  continuous across the frames of one CCtx) now restores exactly that
+  state, batchInfo[] (buf/count/seqsCopied/synced) included. The heavy
+  reset previously left those untouched (hole fixed in commit
+  113de2c31) : its only caller, gpu_mf_local, resets a fresh MF where
+  calloc already zeroed them, so the hole was never exercised - but a
+  match finder reused after a session could carry a synced=1 slot into
+  the next one, where ZSTD_gpuBatch_waitBlock skips the D2H sync for it
+  and hands back stale sequences. Submit rewrites those fields before
+  waitBlock reads them today ; the fresh-state contract should not
+  depend on that ordering.
+- Ownership : g_mfOwned / g_mfOwner track which active session drives
+  the match finder. MF_FREE and any session end release ownership ;
+  every MF operation now requires ownership (only the owning session
+  may drive the MF). ZSRV_KEEPALIVE=0 restores the phase-2b behaviour
+  (free at MF_FREE / disconnect) as an A/B control.
+- Orphan bug fixed (latent since phase 2b) : a client that died without
+  MF_FREE (crash, kill, protocol error) left g_mf set forever, so every
+  later MF_CREATE got EBUSY and the daemon degraded to a permanent CPU
+  fallback. Ownership is now released at any session end ; the daemon
+  logs "session ended without MF_FREE : match finder retained for
+  reuse".
+
+Phase 3a measurements (same box, after) :
+
+- MF_CREATE (reuse) : 23 ms -> 0.04 ms. MF_FREE : 11-21 ms -> ~0 ms
+  (ownership release only). The 1 MB server session drops 42.4 ms ->
+  2.4 ms (16x) ; NEXT_BLOCK (the real GPU work) was never the cost.
+- 8 MB remote wall : 0.02 s vs the local GPU path's 0.19-0.20 s (~10x).
+  64 KB remote wall : ~22 ms, of which the daemon now spends ~2.5 ms -
+  the rest is client process startup and host-side entropy coding.
+- The first run after a parameter change pays the recreate (~23 ms +
+  the 8 MB upload) ; repeat runs at the same level are at the floor.
+  Alternating compression levels in one daemon therefore alternates
+  recreate/reuse - each level keeps its own geometry when it returns.
+
+Phase 3a verification (all bit-identity or contract checks) :
+
+- 24-cell matrix (4 contents x 3 levels x async/sync, local vs remote) :
+  24/24 identical, round-trip verified.
+- G5 suite with the daemon env : 36/36 passed (4 s).
+- Multi-frame archive, dictionary (-D), no-visible-device : all OK.
+- 256 MB rep input : remote == local == the documented reference md5
+  c51a6bff590dd33be9c87f2a80e1567e.
+- Repeat runs (same file, 3x remote) : md5-identical, daemon logs
+  "match finder reused (keep-alive)".
+- Orphan : a raw-socket client that MF_CREATEs then disconnects without
+  MF_FREE no longer bricks the daemon - the next run succeeds with an
+  identical frame (before the fix it would EBUSY forever).
+- EBUSY : a second session while one is held gets the refusal, falls
+  back to CPU, and produces a valid frame ; the session after the hold
+  releases reuses the retained MF normally.
+- Phase 2a tools (gpu_mf_local vs gpu_mf_probe, chunk and sync modes) :
+  PASS - and they exercise the mismatch path from both directions, the
+  probe's ZSRV_DEF parameters recreating over the library's retained
+  MF and back ("parameters changed" logged 69 times across the test
+  session, every frame still identical).
+
+Phase 3 remaining (not started) :
+
+- 3b : shared-memory zero-copy for the CHUNK_BEGIN / MF_BLOCK payloads.
+  The 8 MB CHUNK_BEGIN (20.8 ms : socket transfer plus the copy into
+  g_chunkBuf) is now the dominant server cost at large inputs. A memfd
+  passed over SCM_RIGHTS would let the daemon map the client's chunk in
+  place.
+- 3c : multi-client (threaded daemon or a session queue ; G8's one-MF
+  rule means concurrent sessions need either a queue or N match
+  finders).
+- The retained match finder holds its device buffers for the daemon's
+  lifetime (~tens of MB of VRAM). Fine for the explicit-start POC
+  daemon ; an idle-free timeout would be polite on a shared machine.
