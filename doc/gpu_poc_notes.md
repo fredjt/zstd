@@ -1707,3 +1707,34 @@ in the daemon after 4x256 MB sessions; multi-client queue under 3d ok
 (MF_CREATE queued 233 ms, both frames correct); old 3c daemon + new
 client fully compatible (offset-0 chunks borrow against it, offset blocks
 fall back to copy).
+
+## Build system status (Dec 9, 2026) : Makefile + CUDA path repaired
+
+- `make ZSTD_CUDA=1 CUDA_HOME=/usr/local/cuda lib` now works end to end :
+  nvcc compiles the .cu, the object joins libzstd.a AND libzstd.so (host
+  side -fPIC), and the make-built CLI roundtrips with --gpu (byte-identical,
+  frame valid). Previously the .cu object was silently dropped : its rule
+  ran at include time with an empty ZSTD_STATICLIB_DIR and the += to the
+  archive object lists was clobbered by lib/Makefile's `:=`. The rule now
+  lives in lib/Makefile's BUILD_DIR branch, before the archive rules parse
+  their prerequisites. nvcc is also found via CUDA_HOME when off PATH.
+- Spaces in the repository path are NOT supported by the makefiles
+  (upstream limitation) : LIB_SRCDIR fragments on the space, the wildcards
+  yield nothing, and the build SILENTLY produced an 8-byte empty libzstd.a
+  (rc=0) that surfaced as ~200 undefined references at program link - the
+  standing "Makefile+CUDA link" loose end was this, not CUDA. libzstd.mk
+  now fails loudly at parse time and points to CMake. In this checkout
+  (".../Unsloth Studio/...") keep using CMake (build-gpu) or
+  gpu_server/build.sh ; plain make works from space-free clones.
+- Latent bug fixed on the way : the synchronous GPU fallback
+  (ZSTD_GPU_SYNC=0) passed a ZSTD_GpuSequence-sized buffer (12 B entries)
+  to ZSTD_compressBlock_gpu as ZSTD_Sequence* (24 B) - heap-overflow risk ;
+  the buffer is now sized for the larger type. The cast-site
+  -Wstrict-aliasing warning remains (toolkit-header noise class) ; a proper
+  fix wants the sync path refactored onto ZSTD_Sequence directly.
+- CUDA-build warning hygiene : gpuChunk and the ZSTD_buildSeqStore_gpu
+  locals are declared at function heads (the make DEBUGFLAGS enable
+  -Wdeclaration-after-statement - a -Werror landmine invisible to CI,
+  which never compiles CUDA code), and the match-finder creation no longer
+  punning-casts (ZSTD_GpuMatchFinder**)&void*. Remaining warnings in a
+  CUDA make build are all inside CUDA toolkit headers.
