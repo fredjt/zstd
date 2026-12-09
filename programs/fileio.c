@@ -55,6 +55,7 @@
 
 #ifdef ZSTD_CUDA
 #  include "../lib/compress/zstd_cuda_matchfinder.h"
+#  include "../lib/compress/zstd_gpu_mf_remote.h"   /* G43 phase 2b : remote (daemon-hosted) match finder */
 #endif
 
 FIO_display_prefs_t g_display_prefs = {2, FIO_ps_auto};
@@ -1841,7 +1842,14 @@ static cRess_t FIO_createCResources(FIO_prefs_t* const prefs,
     /* GPU-accelerated match finder */
 #ifdef ZSTD_CUDA
     if (prefs->gpuEnabled) {
-        if (!ZSTD_cudaAvailable()) {
+        /* G43 phase 2b : with ZSTD_GPU_SERVER set, the match finder is served
+         * by the persistent GPU server and no local CUDA device is needed ;
+         * only warn (and fall back) when neither a device nor the server
+         * setting is available. A daemon that is set but down fails at match
+         * finder creation, which the library warns about once and falls back
+         * from, as before. */
+        /* G43 2b : wanted() first - cudaAvailable()'s first call pays the G39 init floor. */
+        if (!ZSTD_gpuMfRemote_wanted() && !ZSTD_cudaAvailable()) {
             DISPLAYLEVEL(2, "Warning: CUDA not available, falling back to CPU match finder\n");
         } else {
             DISPLAYLEVEL(3, "Using GPU-accelerated match finder\n");

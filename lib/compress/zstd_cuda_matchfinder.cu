@@ -53,6 +53,7 @@
 #include <cstring>
 
 #include "zstd_cuda_matchfinder.h"
+#include "zstd_gpu_mf_remote.h"   /* G43 phase 2b : remote (daemon-hosted) match finder dispatch */
 
 /* ======================================================================== */
 /* Constants                                                                 */
@@ -1008,6 +1009,13 @@ size_t ZSTD_createGpuMatchFinder(
 {
     if (!gpuMF || !cParams) return ERROR(GPU_invalidParameter);
     *gpuMF = NULL;
+    /* G43 phase 2b : when the process asked for the daemon-hosted match
+     * finder (ZSTD_GPU_SERVER), serve the context over IPC instead of a
+     * local CUDA context - no device is touched, so no context-init floor
+     * (G39) is paid and no G8 device claim is taken (the daemon enforces
+     * its own one-session cap, refusing a second MF_CREATE with EBUSY). */
+    if (ZSTD_gpuMfRemote_wanted())
+        return ZSTD_gpuMfRemote_create(gpuMF, cParams, srcSize);
     if (!ZSTD_cudaAvailable()) return ERROR(GPU_cudaNotAvailable);
     /* POC: at most one GPU match finder per process. The claim must be atomic:
      * in multithreaded compression several worker contexts are initialized
@@ -1029,6 +1037,7 @@ size_t ZSTD_createGpuMatchFinder(
             return ERROR(GPU_allocationFailed);
         }
 
+        mf->remoteFd = -1;   /* G43 : local context (remote ones are built by ZSTD_gpuMfRemote_create) */
         mf->params = *cParams;
         mf->hashLog = cParams->hashLog;
         mf->minMatch = cParams->minMatch ? cParams->minMatch : 5;
@@ -1219,6 +1228,12 @@ static void gpuProfReport(const ZSTD_GpuMatchFinder* mf)
 size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
 {
     if (!gpuMF) return 0;
+    /* G43 phase 2b : a remote context owns no local CUDA resource and took
+     * no G8 claim ; release the daemon session and the struct. */
+    if (gpuMF->remoteFd >= 0) {
+        ZSTD_gpuMfRemote_release(gpuMF);
+        return 0;
+    }
     gpuProfReport(gpuMF);
     ZSTD_gpuHostProfReport();   /* G20 : host-side phases, if enabled */
     /* Drain any in-flight work before freeing the buffers it touches
@@ -1293,6 +1308,10 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
 size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
 {
     if (!gpuMF) return 0;
+    /* G43 phase 2b : the daemon owns the state ; mirror the reset over IPC.
+     * The daemon's MF_RESET handler calls this same function, so the two
+     * sides' state evolves identically across frames. */
+    if (gpuMF->remoteFd >= 0) return ZSTD_gpuMfRemote_reset(gpuMF);
     /* G38 : order the table clear after every insert enqueued so far. The
      * side-stream inserts of the previous job may still be in flight; an
      * unordered memset would race them (a stale atomicMax landing on the
@@ -1894,6 +1913,8 @@ static size_t gpuChunk_submitBatch(ZSTD_GpuMatchFinder* gpuMF)
 size_t ZSTD_gpuChunk_begin(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t srcSize)
 {
     if (!gpuMF || !src) return ERROR(GPU_invalidParameter);
+    /* G43 phase 2b : hand the chunk to the daemon's chunk pipeline. */
+    if (gpuMF->remoteFd >= 0) return ZSTD_gpuMfRemote_chunkBegin(gpuMF, src, srcSize);
     {
         unsigned const stagedUpTo = gpuMF->curBatchStart + gpuMF->batchCount;
         unsigned const firstBlock = (stagedUpTo > gpuMF->chunkEndBlock)
@@ -1981,6 +2002,9 @@ size_t ZSTD_gpuChunk_processBlock(ZSTD_GpuMatchFinder* gpuMF, ZSTD_GpuSequence* 
                                   size_t dstCapacity)
 {
     if (!gpuMF || !dst) return ERROR(GPU_invalidParameter);
+    /* G43 phase 2b : the daemon's chunk pipeline produces this block's
+     * sequences (the look-ahead and the pipeline live daemon-side). */
+    if (gpuMF->remoteFd >= 0) return ZSTD_gpuMfRemote_nextBlock(gpuMF, dst, dstCapacity);
     {
         unsigned const g = gpuMF->nextWait;
         double const p0 = ZSTD_gpuHostNow();
@@ -2036,6 +2060,11 @@ size_t ZSTD_compressBlock_gpu(
     (void)rep; (void)repOut;   /* the GPU path never emits repcodes */
     if (!gpuMF || !src) return ERROR(GPU_invalidParameter);
     if (srcSize < 4) return 0;
+    /* G43 phase 2b : the daemon compresses this block synchronously. */
+    if (gpuMF->remoteFd >= 0)
+        /* the dst cast mirrors this function's own (ZSTD_GpuSequence*)dst
+         * use of the sequence buffer : records are 12 bytes either way. */
+        return ZSTD_gpuMfRemote_block(gpuMF, (ZSTD_GpuSequence*)dst, dstCapacity, src, srcSize);
     {
         int const inBatch = ZSTD_gpuBatch_addBlock(gpuMF, src, srcSize);
         if (inBatch < 0) return ERROR(GPU_allocationFailed);

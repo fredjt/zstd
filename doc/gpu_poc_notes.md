@@ -1335,3 +1335,82 @@ multiple sequential sessions (a SIGPIPE on write-after-client-disconnect used
 to kill it; it now ignores SIGPIPE), and `SHUTDOWN` tears it down cleanly
 (replies BYE, removes the socket, exits). Routing the *library* through the
 daemon is Phase 2b; the default (no-daemon) path is untouched.
+
+**Phase 2b result.** The library is now a daemon client : when
+`ZSTD_GPU_SERVER` is set (non-empty, not `0`), `zstd --gpu` compresses
+through the persistent GPU server and the client process **never
+initializes CUDA**. The pieces :
+
+- `lib/compress/zstd_gpu_mf_remote.c/.h` - the transport (pure C + POSIX
+  sockets, links no CUDA) : connect, `MF_CREATE` / `MF_CHUNK_BEGIN` /
+  `MF_NEXT_BLOCK` / `MF_BLOCK` / `MF_RESET` / `MF_FREE`, response framing,
+  and error mapping. The match finder grows one field, `remoteFd`
+  (-1 local, >= 0 a daemon session) ; `ZSTD_createGpuMatchFinder` dispatches
+  to the remote create when the env gate is on, and the `.cu`'s
+  free/reset/chunk/process/block paths dispatch on `remoteFd >= 0`. The
+  protocol header moved next to the library
+  (`lib/compress/zstd_gpu_server_proto.h`) ; `gpu_server/gpu_server_proto.h`
+  is now a forwarder so the daemon and tools keep their include.
+- **Floor-avoiding gate order** : every gate tests the remote path *before*
+  `ZSTD_cudaAvailable()` - its first call pays the per-process context-init
+  floor (G39) even on a GPU machine, so a `cudaAvailable() || wanted()`
+  order would have kept the ~95-180 ms floor and made the feature moot.
+  A remote session now short-circuits every CUDA probe
+  (zstd_compress.c x2, fileio.c, the wrapper's `ZSTD_shouldUseGpu`).
+- **Daemon parity fix** : `MF_RESET` calls `ZSTD_resetGpuMatchFinder` - the
+  library's own per-frame reset - not `ZSTD_gpuMatchFinder_reset` : the
+  daemon's state must evolve identically to the in-process path's, quirks
+  included (multi-frame streams reuse the match finder).
+- **Error contract** : new `ZSTD_error_GPU_serverUnreachable` (125) for
+  transport failures (unreachable daemon, session died mid-flight,
+  malformed reply) ; the daemon's `ZSRV_EBUSY` (another session owns the
+  match finder) maps to `GPU_cudaNotAvailable`. Both land in the existing
+  one-time warning + CPU fallback, so a frame is always valid and the
+  G8 contract is unchanged. Sends use `MSG_NOSIGNAL` (a daemon death
+  mid-session degrades to the fallback instead of killing the client).
+- **Build** : the transport compiles into `zstd_gpu_shared` (CMake) and
+  into `libzstd.a` (Makefile, `ZSTD_GPU_MATCH` only) - the shared target
+  stays self-contained (same pattern as `error_private.c` : the main
+  library hides its internal symbols, so the `.cu`'s remote references
+  resolve inside the target), and the main library resolves the transport
+  at runtime through its `zstd_gpu_shared` dependency (the proven
+  `ZSTD_createGpuMatchFinder` pattern). Daemon/tool builds link no-op
+  stubs (`gpu_mf_stubs.c`), unreachable by construction : the stub's
+  `wanted()` returns 0 and every daemon-side match finder has
+  `remoteFd == -1`.
+
+**Verification.** Bit-identity matrix against the local GPU path :
+{1 MB rep, 8 MB rep, 2 MB random, 2 MB periodic} x {levels 1, 3, 5} x
+{async chunk, sync} = **24/24 bit-identical**, every remote frame passes
+`-t` and roundtrips. Multi-frame archive (CCtx/MF reuse -> the reset
+path) : identical. Dictionary : file mode and stdin streaming, with and
+without `-D` : identical (the G35b prime/prefetch path is
+sequence-neutral - the daemon never sees prime input, and priming does
+not change the sequences). **`CUDA_VISIBLE_DEVICES=` with the remote env
+set : frames identical and no warning** - the client provably never
+touches CUDA, which is the point of the phase. Daemon down +
+`ZSTD_GPU_SERVER=1` : one-time warning, CPU fallback, valid frame, no
+hang. G5 suite : **36/36 local and 36/36 remote** (suite wall 9 s -> 4 s);
+the fallback-contract case now runs under `env -u ZSTD_GPU_SERVER` so it
+tests the no-service contract even while a daemon is live. The Phase 2a
+tools re-verified after the daemon rebuild : 8 MB chunk + sync dumps
+still bit-identical with 0 CUDA calls in the client. Timing (min-of-3,
+L3 async, rep) : 64 KB 198 -> **33 ms**, 1 MB 183 -> **33 ms** - the
+per-process context floor (~95 ms after G39, ~150-180 ms raw) is gone;
+what remains is IPC round-trips. Daemon log after the full run : zero
+errors, one create/release pair per session.
+
+**Usage.** Build and start the daemon (`sh gpu_server/build.sh`, then
+`ZSTD_GPU_SERVER_SOCK=/path/to/sock zstd_gpu_server &`), then compress
+with `ZSTD_GPU_SERVER=1 zstd --gpu ...` as usual; `ZSTD_GPU_SERVER_SOCK`
+selects a non-default socket. Nothing else changes - no daemon, no env,
+no behaviour change.
+
+**Scope / Phase 3 notes.** One session per match finder (the daemon's
+one-session cap -> `EBUSY` -> CPU fallback) ; the daemon is
+single-threaded (multi-client concurrency is Phase 3). Remote mode needs
+no local GPU - the daemon does the work, verified with no visible device.
+A daemon death mid-session surfaces as an error -> the one-time CPU
+fallback (frame stays valid). The transport's request/response buffers
+are static and process-lifetime (single-threaded GPU path, see the file
+header). Prime fields are not transferred (sequence-neutral, above).

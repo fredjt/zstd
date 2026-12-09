@@ -150,11 +150,14 @@ endif
 GREP = grep $(GREP_OPTIONS)
 
 ZSTD_COMMON_FILES := $(sort $(wildcard $(LIB_SRCDIR)/common/*.c))
-# The CUDA wrapper is excluded from the source list by default.
-# It references symbols defined in zstd_cuda_matchfinder.cu, which is only
-# built when the CUDA path is enabled (see the GPU section below); leaving
-# it in the list would break plain (non-CUDA) program builds at link time.
-ZSTD_COMPRESS_FILES := $(filter-out $(LIB_SRCDIR)/compress/zstd_cuda_matchfinder_wrapper.c, $(sort $(wildcard $(LIB_SRCDIR)/compress/*.c)))
+# The CUDA wrapper and the G43 remote match-finder transport are excluded
+# from the source list by default. The wrapper references symbols defined in
+# zstd_cuda_matchfinder.cu, which is only built when the CUDA path is enabled
+# (see the GPU section below); leaving it in the list would break plain
+# (non-CUDA) program builds at link time. The remote transport is CUDA-build-
+# only as well : nothing outside the GPU path references it, and its POSIX
+# socket headers do not exist on every platform zstd builds on.
+ZSTD_COMPRESS_FILES := $(filter-out $(LIB_SRCDIR)/compress/zstd_cuda_matchfinder_wrapper.c $(LIB_SRCDIR)/compress/zstd_gpu_mf_remote.c, $(sort $(wildcard $(LIB_SRCDIR)/compress/*.c)))
 ZSTD_DECOMPRESS_FILES := $(sort $(wildcard $(LIB_SRCDIR)/decompress/*.c))
 ZSTD_DICTBUILDER_FILES := $(sort $(wildcard $(LIB_SRCDIR)/dictBuilder/*.c))
 ZSTD_DEPRECATED_FILES := $(sort $(wildcard $(LIB_SRCDIR)/deprecated/*.c))
@@ -232,6 +235,10 @@ ifneq ($(ZSTD_CUDA), 0)
 
       # Add the C wrapper back to the source list (excluded by default above)
       ZSTD_COMPRESS_FILES += $(LIB_SRCDIR)/compress/zstd_cuda_matchfinder_wrapper.c
+      # G43 phase 2b : the remote (daemon-hosted) match-finder transport.
+      # The .cu dispatches remote contexts to it, and the GPU gates in
+      # zstd_compress.c / fileio.c ask it whether the daemon is configured.
+      ZSTD_COMPRESS_FILES += $(LIB_SRCDIR)/compress/zstd_gpu_mf_remote.c
 
       # C-side GPU code paths (zstd_compress.c, fileio.c, zstdcli.c) are
       # enabled through this define ; the wrapper also needs the CUDA headers

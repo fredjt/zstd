@@ -356,7 +356,14 @@ static int gpu_server_session(int c)
             if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
             if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
             {
-                size_t const err = ZSTD_gpuMatchFinder_reset(g_mf);
+                /* G43 phase 2b : the library's per-frame reset is
+                 * ZSTD_resetGpuMatchFinder ; call exactly that so the
+                 * daemon's match-finder state evolves identically to the
+                 * in-process path's (bit-identical frames across frames).
+                 * ZSTD_gpuMatchFinder_reset clears more chunk-pipeline
+                 * state than the library's reset does - mirroring the
+                 * library, quirks included, is the parity contract. */
+                size_t const err = ZSTD_resetGpuMatchFinder(g_mf);
                 if (err) zsrv_send_err(c, zsrv_err_code(err));
                 else     zsrv_send_ok(c);
             }

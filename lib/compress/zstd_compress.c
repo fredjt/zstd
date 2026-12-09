@@ -33,6 +33,7 @@
 #include  "../common/bits.h"      /* ZSTD_highbit32, ZSTD_rotateRight_U64 */
 #ifdef ZSTD_CUDA
 #include "zstd_cuda_matchfinder.h"
+#include "zstd_gpu_mf_remote.h"   /* G43 phase 2b : remote (daemon-hosted) match finder gate */
 #endif
 
 /* ***************************************************************
@@ -2316,7 +2317,13 @@ static size_t ZSTD_resetCCtx_internal(ZSTD_CCtx* zc,
                 zc->gpuPrimeLoaded = NULL;
             } else {
                 static int gpuWarned = 0;
-                if (ZSTD_cudaAvailable()) {
+                /* G43 phase 2b : a remote (daemon-hosted) match finder needs
+                 * no local CUDA device - ZSTD_createGpuMatchFinder routes to
+                 * the daemon session when ZSTD_GPU_SERVER is set. If the
+                 * daemon is unreachable the create fails and the one-time
+                 * warning below falls back to the CPU, as before. */
+                /* G43 2b : wanted() first - cudaAvailable()'s first call pays the G39 init floor. */
+                if (ZSTD_gpuMfRemote_wanted() || ZSTD_cudaAvailable()) {
                     size_t const gpuErr = ZSTD_initGpuMatchFinderForCtx(zc);
                     if (ZSTD_isError(gpuErr) && !gpuWarned) {
                         fprintf(stderr, "zstd: GPU match finder initialization failed; using the CPU match finder.\n");
@@ -3320,7 +3327,11 @@ static size_t ZSTD_buildSeqStore(ZSTD_CCtx* zc, const void* src, size_t srcSize)
      * lookahead, backward extension) and stay on the CPU : the frame is
      * valid either way. See doc/gpu_poc_notes.md for the design notes. */
 #ifdef ZSTD_CUDA
-    if (zc->gpuMF && ZSTD_cudaAvailable() &&
+    /* G43 phase 2b : a remote match finder (remoteFd >= 0) is served by the
+     * daemon, so it passes this gate without a local CUDA device. */
+    /* G43 2b : remoteFd first - a remote MF never pays the G39 init floor. */
+    if (zc->gpuMF && (((ZSTD_GpuMatchFinder*)zc->gpuMF)->remoteFd >= 0 ||
+                      ZSTD_cudaAvailable()) &&
         (zc->appliedParams.cParams.strategy == ZSTD_fast ||
          zc->appliedParams.cParams.strategy == ZSTD_dfast ||
          zc->appliedParams.cParams.strategy == ZSTD_greedy)) {

@@ -102,6 +102,14 @@ typedef struct {
  */
 struct ZSTD_GpuMatchFinder_s {
     ZSTD_GpuCompressionParameters params;
+    /* G43 phase 2b : remote (daemon-hosted) match finder. When >= 0 this is a
+     * connected AF_UNIX session to the persistent GPU server (gpu_server/);
+     * every match-finder operation dispatches to zstd_gpu_mf_remote.c and no
+     * local CUDA context is ever created (so the per-process context-init
+     * floor of G39 is not paid by the client). Set to -1 by the local
+     * ZSTD_createGpuMatchFinder ; a remote context is only ever built by
+     * ZSTD_gpuMfRemote_create. */
+    int remoteFd;
     unsigned windowSize;   /**< sliding window in bytes (capped at 1 MB) */
     unsigned hashLog;
     unsigned minMatch;

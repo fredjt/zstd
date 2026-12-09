@@ -38,6 +38,9 @@ file(GLOB CommonSources ${LIBRARY_DIR}/common/*.c)
 file(GLOB CompressSources ${LIBRARY_DIR}/compress/*.c)
 list(FILTER CompressSources EXCLUDE REGEX "zstd_cuda_matchfinder_wrapper\\.c$")
 list(FILTER CompressSources EXCLUDE REGEX "zstd_cuda_matchfinder\\.cu$")
+# G43 phase 2b : the remote match-finder transport is GPU-build-only (it is
+# compiled into zstd_gpu_shared below when ZSTD_BUILD_GPU is on).
+list(FILTER CompressSources EXCLUDE REGEX "zstd_gpu_mf_remote\\.c$")
 file(GLOB DecompressSources ${LIBRARY_DIR}/decompress/*.c)
 if (MSVC)
     add_compile_options(-DZSTD_DISABLE_ASM)
@@ -101,10 +104,32 @@ if (ZSTD_BUILD_GPU)
         # Build the CUDA runtime as a separate shared library.
         # error_private.c is compiled in as well : the .cu's host section uses
         # FORWARD_IF_ERROR, which references ERR_getErrorString at runtime.
+        # G43 phase 2b : zstd_gpu_mf_remote.c (the daemon-hosted remote match
+        # finder transport) is compiled in too. The .cu dispatches remote
+        # contexts to it, and this target stays self-contained - the main
+        # library hides its internal symbols (the reason error_private.c is
+        # here), so the .cu's references to the transport must resolve inside
+        # this target. The main library resolves the transport's symbols
+        # through this target at runtime, like it already does for
+        # ZSTD_createGpuMatchFinder.
         add_library(zstd_gpu_shared SHARED ${LIBRARY_DIR}/compress/zstd_cuda_matchfinder.cu
+            ${LIBRARY_DIR}/compress/zstd_gpu_mf_remote.c
             ${LIBRARY_DIR}/common/error_private.c)
         target_include_directories(zstd_gpu_shared PUBLIC $<BUILD_INTERFACE:${LIBRARY_DIR}> $<BUILD_INTERFACE:${LIBRARY_DIR}/common>)
         target_compile_definitions(zstd_gpu_shared PUBLIC ZSTD_CUDA)
+        # G43 phase 2b : the remote transport is a C file in this target and
+        # includes zstd_cuda_matchfinder.h, which pulls <cuda_runtime.h> under
+        # ZSTD_CUDA - nvcc adds the CUDA include dir for .cu sources only.
+        if (TARGET CUDA::cudart)
+            get_target_property(ZSTD_CUDART_INC CUDA::cudart INTERFACE_INCLUDE_DIRECTORIES)
+            if (ZSTD_CUDART_INC AND NOT ZSTD_CUDART_INC MATCHES "NOTFOUND")
+                target_include_directories(zstd_gpu_shared PRIVATE ${ZSTD_CUDART_INC})
+            endif()
+        else()
+            get_filename_component(ZSTD_CUDA_ROOT ${CMAKE_CUDA_COMPILER} DIRECTORY)
+            get_filename_component(ZSTD_CUDA_ROOT ${ZSTD_CUDA_ROOT} DIRECTORY)
+            target_include_directories(zstd_gpu_shared PRIVATE ${ZSTD_CUDA_ROOT}/include)
+        endif()
         # Use full path to cudart to avoid linker path issues on transitive deps
         if(CUDA_cudart_LIBRARY)
             set(CUDART_LIB ${CUDA_cudart_LIBRARY})

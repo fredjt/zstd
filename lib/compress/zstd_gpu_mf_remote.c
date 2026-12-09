@@ -1,0 +1,334 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under both the BSD-style license (found in the
+ * LICENSE file in the root directory of this source tree) and the GPLv2 (found
+ * in the COPYING file in the root directory of this source tree).
+ * You may select, at your option, one of the above-listed licenses.
+ */
+
+/*
+ * zstd_gpu_mf_remote.c - G43 phase 2b : transport of the remote match
+ * finder (see zstd_gpu_mf_remote.h).
+ *
+ * Pure C + POSIX sockets : this file links no CUDA, so a daemon-served
+ * compression never initializes a local CUDA context and never pays the
+ * per-process context-init floor (G39) - the point of hosting the match
+ * finder in the persistent GPU server (gpu_server/).
+ *
+ * Wire protocol : zstd_gpu_server_proto.h (shared with the daemon). One
+ * session per connection ; the daemon owns the match finder (G8) and
+ * serves one session at a time (a second MF_CREATE gets ZSRV_EBUSY).
+ *
+ * Threading : the library's GPU path is single-threaded (the CLI pins
+ * --gpu to nbWorkers=0, and G8 allows one match finder per process), so
+ * the static request/response buffers below need no lock. They live for
+ * the process lifetime, like the wrapper's statics.
+ *
+ * Error mapping : the daemon reports failures as i64 codes - zstd error
+ * codes pass through unchanged (bit-identical, ZSTD_isError stays true),
+ * its own small-negative ZSRV_E* codes map to the closest GPU error, and
+ * any transport failure (unreachable daemon, session died mid-flight,
+ * malformed reply) is ERROR(GPU_serverUnreachable), which the caller
+ * (ZSTD_buildSeqStore) turns into its one-time CPU fallback.
+ */
+
+#include "zstd_compress_internal.h"   /* ERROR(), ZSTD_isError, memcpy */
+#include "zstd_gpu_mf_remote.h"
+#include "zstd_gpu_server_proto.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+/* ---- process-wide env gate (cached, like the wrapper's host-prof gate) ---- */
+
+static int g_wanted = -1;
+
+int ZSTD_gpuMfRemote_wanted(void)
+{
+    if (g_wanted < 0) {
+        const char* const e = getenv("ZSTD_GPU_SERVER");
+        g_wanted = (e != NULL && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+    }
+    return g_wanted;
+}
+
+/* ---- static request/response buffers (single-threaded contract, see top) ---- */
+
+static unsigned char* g_req     = NULL;
+static size_t         g_reqCap  = 0;
+static unsigned char* g_resp    = NULL;
+static size_t         g_respCap = 0;
+static size_t         g_respLen = 0;   /* payload length of the last remote_recv */
+
+/* Grow a static buffer to at least n bytes ; NULL when allocation failed. */
+static unsigned char* remote_buf(unsigned char** buf, size_t* cap, size_t n)
+{
+    if (*cap >= n) return *buf;
+    {
+        unsigned char* const nb = (unsigned char*)realloc(*buf, n);
+        if (!nb) return NULL;
+        *buf = nb; *cap = n;
+    }
+    return *buf;
+}
+
+/* ---- minimal socket io (mirrors gpu_server/gpu_mf_probe.c, with
+ *      MSG_NOSIGNAL : a daemon that died mid-session must surface as a
+ *      write error -> CPU fallback, never as a SIGPIPE kill) ---- */
+
+static int remote_write_full(int fd, const void* data, size_t n)
+{
+    const unsigned char* p = (const unsigned char*)data;
+    while (n > 0) {
+        ssize_t const w = send(fd, p, n, MSG_NOSIGNAL);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        if (w == 0) return -1;
+        p += (size_t)w; n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int remote_read_full(int fd, void* buf, size_t n)
+{
+    unsigned char* p = (unsigned char*)buf;
+    while (n > 0) {
+        ssize_t const r = read(fd, p, n);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        if (r == 0) return -1;   /* peer closed mid-message */
+        p += (size_t)r; n -= (size_t)r;
+    }
+    return 0;
+}
+
+static int remote_connect(void)
+{
+    const char* sockPath = getenv("ZSTD_GPU_SERVER_SOCK");
+    struct sockaddr_un addr;
+    int fd;
+    if (sockPath == NULL || *sockPath == '\0') sockPath = ZSRV_SOCK_DEFAULT;
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, sockPath, sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Send one tagged message. Payload may be NULL when length == 0. */
+static int remote_send(int fd, uint32_t tag, const void* payload, uint64_t length)
+{
+    zsrv_msg_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic   = ZSRV_MAGIC;
+    h.version = ZSRV_PROTO_VERSION;
+    h.tag     = tag;
+    h.length  = length;
+    if (remote_write_full(fd, &h, sizeof(h))) return -1;
+    if (length && remote_write_full(fd, payload, (size_t)length)) return -1;
+    return 0;
+}
+
+/* Receive one response. Returns its tag, 0 on a transport or framing
+ * error. The payload is left in the static response buffer (g_respLen
+ * bytes) ; an ERR/PONG code is stored through *errCode when given. */
+static uint32_t remote_recv(int fd, long long* errCode)
+{
+    zsrv_msg_t h;
+    if (errCode) *errCode = 0;
+    g_respLen = 0;
+    if (remote_read_full(fd, &h, sizeof(h))) return 0;
+    if (h.magic != ZSRV_MAGIC || h.version != ZSRV_PROTO_VERSION) return 0;
+    if (h.length > 0) {
+        unsigned char* const p = remote_buf(&g_resp, &g_respCap, (size_t)h.length);
+        if (!p) return 0;
+        if (remote_read_full(fd, p, (size_t)h.length)) return 0;
+        g_respLen = (size_t)h.length;
+    }
+    if ((h.tag == ZSRV_TAG_ERR || h.tag == ZSRV_TAG_PONG) && h.length >= 8 && errCode) {
+        int64_t code;
+        memcpy(&code, g_resp, 8);
+        *errCode = (long long)code;
+    }
+    return h.tag;
+}
+
+/* Map a daemon reply (tag + i64 code) to a zstd error : 0 on OK. */
+static size_t remote_map_reply(uint32_t tag, long long code)
+{
+    if (tag == ZSRV_TAG_OK) return 0;
+    if (tag != ZSRV_TAG_ERR) return ERROR(GPU_serverUnreachable);  /* transport/framing error */
+    switch (code) {
+        case ZSRV_EBUSY:      return ERROR(GPU_cudaNotAvailable);  /* another session owns the match finder */
+        case ZSRV_EPROTOCOL:
+        case ZSRV_ENOSESSION: return ERROR(GPU_invalidParameter);  /* client/daemon disagreement */
+        case ZSRV_EINTERNAL:  return ERROR(GPU_allocationFailed);  /* daemon-side allocation failure */
+        default: break;
+    }
+    if (code < -1000) return (size_t)code;   /* a zstd error code : pass it through unchanged */
+    return ERROR(GPU_serverUnreachable);
+}
+
+/* Send a message and wait for its OK/ERR reply. Returns 0 or a zstd error. */
+static size_t remote_request(int fd, uint32_t tag, const void* payload, uint64_t length)
+{
+    long long code = 0;
+    uint32_t replyTag;
+    if (remote_send(fd, tag, payload, length)) return ERROR(GPU_serverUnreachable);
+    replyTag = remote_recv(fd, &code);
+    return remote_map_reply(replyTag, code);
+}
+
+/* Receive the SEQS reply of an MF_NEXT_BLOCK / MF_BLOCK request : copy the
+ * records into dst and return their count, or a zstd error (dstCapacity
+ * overrun -> GPU_allocationFailed, mirroring the local
+ * ZSTD_gpuBatch_waitBlock ; a malformed reply -> GPU_serverUnreachable).
+ * dstCapacity is a RECORD count, as everywhere in this API. */
+static size_t remote_recv_seqs(int fd, ZSTD_GpuSequence* dst, size_t dstCapacity)
+{
+    long long code = 0;
+    uint32_t const tag = remote_recv(fd, &code);
+    uint64_t nb;
+    if (tag == ZSRV_TAG_ERR) return remote_map_reply(tag, code);
+    if (tag != ZSRV_TAG_SEQS) return ERROR(GPU_serverUnreachable);
+    if (g_respLen < 8) return ERROR(GPU_serverUnreachable);
+    memcpy(&nb, g_resp, 8);
+    if (nb > dstCapacity) return ERROR(GPU_allocationFailed);
+    if (g_respLen != 8 + (size_t)nb * sizeof(ZSTD_GpuSequence))
+        return ERROR(GPU_serverUnreachable);
+    if (nb) memcpy(dst, g_resp + 8, (size_t)nb * sizeof(ZSTD_GpuSequence));
+    return (size_t)nb;
+}
+
+/* ---- the operations (see zstd_gpu_mf_remote.h) ---- */
+
+size_t ZSTD_gpuMfRemote_create(ZSTD_GpuMatchFinder** outMF,
+                               ZSTD_GpuCompressionParameters const* cParams,
+                               size_t srcSizeHint)
+{
+    if (!outMF || !cParams) return ERROR(GPU_invalidParameter);
+    *outMF = NULL;
+    {
+        int const fd = remote_connect();
+        size_t err;
+        if (fd < 0) return ERROR(GPU_serverUnreachable);
+        /* MF_CREATE : the params struct followed by the u64 srcSizeHint.
+         * The daemon memcpy's sizeof(ZSTD_GpuCompressionParameters) bytes
+         * out of the payload (six unsigned fields, no padding surprises),
+         * and both sides pass the same srcSizeHint the in-process path
+         * uses (ZSTD_BLOCKSIZE_MAX). */
+        {
+            unsigned char* const msg = remote_buf(&g_req, &g_reqCap,
+                                                 sizeof(*cParams) + sizeof(uint64_t));
+            uint64_t const hint = (uint64_t)srcSizeHint;
+            if (!msg) { close(fd); return ERROR(GPU_allocationFailed); }
+            memcpy(msg, cParams, sizeof(*cParams));
+            memcpy(msg + sizeof(*cParams), &hint, sizeof(hint));
+            err = remote_request(fd, ZSRV_TAG_MF_CREATE, msg,
+                                 sizeof(*cParams) + sizeof(uint64_t));
+        }
+        if (ZSTD_isError(err)) { close(fd); return err; }
+        {
+            ZSTD_GpuMatchFinder* const mf = (ZSTD_GpuMatchFinder*)calloc(1, sizeof(*mf));
+            if (!mf) { close(fd); return ERROR(GPU_allocationFailed); }
+            mf->remoteFd = fd;
+            mf->params = *cParams;
+            /* The daemon derives all pipeline geometry (radix plan, batch
+             * sizing, device buffers, window) from params itself. The
+             * client-side scalars below are mirrored from the local
+             * ZSTD_createGpuMatchFinder so debugging output stays
+             * meaningful ; none of them drives the remote path. No local
+             * CUDA resource exists, so no G8 claim is taken. */
+            mf->hashLog = cParams->hashLog;
+            mf->minMatch = cParams->minMatch ? cParams->minMatch : 5;
+            mf->mls = mf->minMatch;
+            if (mf->mls < 4) mf->mls = 4;
+            if (mf->mls > 8) mf->mls = 8;
+            {
+                size_t w = (cParams->windowLog > 0) ? ((size_t)1 << cParams->windowLog) : ZSTD_GPU_WINDOW_MAX;
+                if (w > ZSTD_GPU_WINDOW_MAX) w = ZSTD_GPU_WINDOW_MAX;
+                mf->windowSize = (unsigned)w;
+            }
+            *outMF = mf;
+        }
+        return 0;
+    }
+}
+
+size_t ZSTD_gpuMfRemote_chunkBegin(ZSTD_GpuMatchFinder* gpuMF,
+                                   void const* src, size_t srcSize)
+{
+    if (!gpuMF || !src) return ERROR(GPU_invalidParameter);   /* mirrors the local ZSTD_gpuChunk_begin */
+    if (gpuMF->remoteFd < 0) return ERROR(GPU_invalidParameter);
+    if (srcSize > ZSRV_MAX_PAYLOAD) return ERROR(GPU_blockTooLarge);
+    {
+        unsigned char* const msg = remote_buf(&g_req, &g_reqCap, sizeof(uint64_t) + srcSize);
+        uint64_t const n = (uint64_t)srcSize;
+        size_t err;
+        if (!msg) return ERROR(GPU_allocationFailed);
+        memcpy(msg, &n, sizeof(n));
+        if (srcSize) memcpy(msg + sizeof(n), src, srcSize);
+        err = remote_request(gpuMF->remoteFd, ZSRV_TAG_MF_CHUNK_BEGIN, msg, sizeof(n) + srcSize);
+        return err;
+    }
+}
+
+size_t ZSTD_gpuMfRemote_nextBlock(ZSTD_GpuMatchFinder* gpuMF,
+                                  ZSTD_GpuSequence* dst, size_t dstCapacity)
+{
+    if (!gpuMF || !dst) return ERROR(GPU_invalidParameter);
+    if (gpuMF->remoteFd < 0) return ERROR(GPU_invalidParameter);
+    if (remote_send(gpuMF->remoteFd, ZSRV_TAG_MF_NEXT_BLOCK, NULL, 0))
+        return ERROR(GPU_serverUnreachable);
+    return remote_recv_seqs(gpuMF->remoteFd, dst, dstCapacity);
+}
+
+size_t ZSTD_gpuMfRemote_block(ZSTD_GpuMatchFinder* gpuMF,
+                              ZSTD_GpuSequence* dst, size_t dstCapacity,
+                              void const* src, size_t srcSize)
+{
+    if (!gpuMF || !src) return ERROR(GPU_invalidParameter);
+    if (gpuMF->remoteFd < 0) return ERROR(GPU_invalidParameter);
+    if (srcSize < 4) return 0;   /* mirrors the local ZSTD_compressBlock_gpu */
+    if (srcSize > ZSRV_MAX_PAYLOAD) return ERROR(GPU_blockTooLarge);
+    {
+        unsigned char* const msg = remote_buf(&g_req, &g_reqCap, sizeof(uint64_t) + srcSize);
+        uint64_t const n = (uint64_t)srcSize;
+        if (!msg) return ERROR(GPU_allocationFailed);
+        memcpy(msg, &n, sizeof(n));
+        memcpy(msg + sizeof(n), src, srcSize);
+        if (remote_send(gpuMF->remoteFd, ZSRV_TAG_MF_BLOCK, msg, sizeof(n) + srcSize))
+            return ERROR(GPU_serverUnreachable);
+        return remote_recv_seqs(gpuMF->remoteFd, dst, dstCapacity);
+    }
+}
+
+size_t ZSTD_gpuMfRemote_reset(ZSTD_GpuMatchFinder* gpuMF)
+{
+    if (!gpuMF) return 0;   /* mirrors the local ZSTD_resetGpuMatchFinder */
+    if (gpuMF->remoteFd < 0) return ERROR(GPU_invalidParameter);
+    return remote_request(gpuMF->remoteFd, ZSRV_TAG_MF_RESET, NULL, 0);
+}
+
+void ZSTD_gpuMfRemote_release(ZSTD_GpuMatchFinder* gpuMF)
+{
+    if (!gpuMF) return;
+    if (gpuMF->remoteFd >= 0) {
+        /* Best effort : the reply is not read. The daemon releases the
+         * match finder on disconnect as well, so a daemon that died
+         * mid-session cannot leak it, and a failed MF_FREE is harmless. */
+        (void)remote_send(gpuMF->remoteFd, ZSRV_TAG_MF_FREE, NULL, 0);
+        close(gpuMF->remoteFd);
+        gpuMF->remoteFd = -1;
+    }
+    free(gpuMF);
+}

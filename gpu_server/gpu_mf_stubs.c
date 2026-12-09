@@ -20,6 +20,10 @@
  */
 
 #include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "zstd_gpu_mf_remote.h"   /* G43 phase 2b : the seven remote-transport entry points */
 
 double ZSTD_gpuHostNow(void)
 {
@@ -35,4 +39,77 @@ void ZSTD_gpuHostProfPhase(unsigned phase, double t0, double t1)
 
 void ZSTD_gpuHostProfReport(void)
 {
+}
+
+/* ------------------------------------------------------------------------
+ * G43 phase 2b : the remote match-finder transport
+ * (lib/compress/zstd_gpu_mf_remote.c) is library-only. The daemon and the
+ * comparison tools compile zstd_cuda_matchfinder.cu directly, and since
+ * phase 2b the .cu dispatches remote contexts through these entry points ;
+ * these builds never create one - the daemon hosts the real match finder,
+ * gpu_mf_local is the in-process reference - so ZSTD_gpuMfRemote_wanted()
+ * returns 0 and every match finder here has remoteFd == -1 : the stubs
+ * below keep the link whole and are unreachable. Should one ever be
+ * reached, they report and degrade quietly (create yields a NULL match
+ * finder -> the caller falls back to the CPU) ; nothing here may abort a
+ * daemon that is serving live sessions.
+ * ---------------------------------------------------------------------- */
+
+static void remote_stub_unreachable(const char* op)
+{
+    fprintf(stderr, "zstd: internal error : %s reached in a daemon/tool build "
+                    "(the remote match finder is library-only)\n", op);
+}
+
+int ZSTD_gpuMfRemote_wanted(void)
+{
+    return 0;   /* these builds never act as a remote client */
+}
+
+size_t ZSTD_gpuMfRemote_create(ZSTD_GpuMatchFinder** outMF,
+                               ZSTD_GpuCompressionParameters const* cParams,
+                               size_t srcSizeHint)
+{
+    (void)cParams; (void)srcSizeHint;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_create");
+    if (outMF) *outMF = NULL;   /* NULL match finder -> the caller falls back to the CPU */
+    return 0;
+}
+
+size_t ZSTD_gpuMfRemote_chunkBegin(ZSTD_GpuMatchFinder* gpuMF,
+                                   void const* src, size_t srcSize)
+{
+    (void)gpuMF; (void)src; (void)srcSize;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_chunkBegin");
+    return 0;
+}
+
+size_t ZSTD_gpuMfRemote_nextBlock(ZSTD_GpuMatchFinder* gpuMF,
+                                  ZSTD_GpuSequence* dst, size_t dstCapacity)
+{
+    (void)gpuMF; (void)dst; (void)dstCapacity;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_nextBlock");
+    return 0;
+}
+
+size_t ZSTD_gpuMfRemote_block(ZSTD_GpuMatchFinder* gpuMF,
+                              ZSTD_GpuSequence* dst, size_t dstCapacity,
+                              void const* src, size_t srcSize)
+{
+    (void)gpuMF; (void)dst; (void)dstCapacity; (void)src; (void)srcSize;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_block");
+    return 0;
+}
+
+size_t ZSTD_gpuMfRemote_reset(ZSTD_GpuMatchFinder* gpuMF)
+{
+    (void)gpuMF;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_reset");
+    return 0;
+}
+
+void ZSTD_gpuMfRemote_release(ZSTD_GpuMatchFinder* gpuMF)
+{
+    remote_stub_unreachable("ZSTD_gpuMfRemote_release");
+    free(gpuMF);   /* match the real release's ownership : the caller's MF is gone */
 }

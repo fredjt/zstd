@@ -303,8 +303,10 @@ fi
 
 # --- CPU-fallback contract (G8) : --gpu without a CUDA device must warn and
 #     still produce a valid frame (runs in every mode) --------------------------
+# G43 phase 2b : the case tests the no-GPU-service contract, so a live GPU
+# daemon must not answer it - the remote env is stripped for this run.
 gen fb_src 1048576 repeated
-if CUDA_VISIBLE_DEVICES= "$ZSTD_BIN" -v3 -3 --gpu -f "$WORKDIR/fb_src" -o "$WORKDIR/fb.zst" > "$WORKDIR/fb.log" 2>&1 \
+if env -u ZSTD_GPU_SERVER CUDA_VISIBLE_DEVICES= "$ZSTD_BIN" -v3 -3 --gpu -f "$WORKDIR/fb_src" -o "$WORKDIR/fb.zst" > "$WORKDIR/fb.log" 2>&1 \
    && grep -q "CUDA not available\|no CUDA device" "$WORKDIR/fb.log" \
    && "$ZSTD_BIN" -q -t "$WORKDIR/fb.zst" \
    && "$ZSTD_BIN" -q -d -f "$WORKDIR/fb.zst" -o "$WORKDIR/fb.out" \

@@ -72,6 +72,7 @@ const char* ERR_getErrorString(ERR_enum code)
     case PREFIX(GPU_cudaMemcpyFailed): return "GPU match finder: cudaMemcpy failed";
     case PREFIX(GPU_kernelLaunchFailed): return "GPU match finder: kernel launch failed";
     case PREFIX(GPU_blockTooLarge): return "GPU match finder: block too large";
+    case PREFIX(GPU_serverUnreachable): return "GPU match finder: GPU server unreachable";
     case PREFIX(maxCode):
     default: return notErrorCode;
     }

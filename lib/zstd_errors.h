@@ -107,7 +107,8 @@ typedef enum {
   ZSTD_error_GPU_cudaMemcpyFailed = 122,
   ZSTD_error_GPU_kernelLaunchFailed = 123,
   ZSTD_error_GPU_blockTooLarge = 124,
-  ZSTD_error_maxCode = 125  /* never EVER use this value directly, it can change in future versions! Use ZSTD_isError() instead */
+  ZSTD_error_GPU_serverUnreachable = 125,   /* G43 : the persistent GPU server (daemon-hosted match finder) could not be reached, or the session died mid-flight */
+  ZSTD_error_maxCode = 126  /* never EVER use this value directly, it can change in future versions! Use ZSTD_isError() instead */
 } ZSTD_ErrorCode;
 
 ZSTDERRORLIB_API const char* ZSTD_getErrorString(ZSTD_ErrorCode code);   /**< Same as ZSTD_getErrorName, but using a `ZSTD_ErrorCode` enum argument */

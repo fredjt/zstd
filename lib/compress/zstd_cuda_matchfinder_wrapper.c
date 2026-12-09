@@ -146,8 +146,13 @@ size_t ZSTD_initGpuMatchFinderForCtx(ZSTD_CCtx* zc)
 int ZSTD_shouldUseGpu(ZSTD_CCtx const* zc)
 {
     if (!zc) return 0;
-    if (!ZSTD_cudaAvailable()) return 0;
     if (!zc->gpuMF) return 0;
+    /* G43 phase 2b : a remote (daemon-hosted) match finder needs no local
+     * CUDA device ; only a local one does. The remoteFd test comes first so a
+     * remote context never triggers the per-process context-init floor (G39)
+     * that ZSTD_cudaAvailable()'s first call pays on a GPU machine. */
+    if (((ZSTD_GpuMatchFinder*)zc->gpuMF)->remoteFd >= 0) return 1;
+    if (!ZSTD_cudaAvailable()) return 0;
     return 1;
 }
 

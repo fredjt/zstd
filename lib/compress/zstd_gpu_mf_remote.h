@@ -1,0 +1,113 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under both the BSD-style license (found in the
+ * LICENSE file in the root directory of this source tree) and the GPLv2 (found
+ * in the COPYING file in the root directory of this source tree).
+ * You may select, at your option, one of the above-listed licenses.
+ */
+
+/*
+ * zstd_gpu_mf_remote.h - G43 phase 2b : remote (daemon-hosted) GPU match
+ * finder transport.
+ *
+ * When ZSTD_GPU_SERVER is set (any non-empty value other than '0'), the
+ * library's GPU match finder is served by the persistent GPU server
+ * (gpu_server/zstd_gpu_server) over the AF_UNIX protocol of
+ * zstd_gpu_server_proto.h instead of a local CUDA context : the client
+ * process never initializes CUDA, so it never pays the per-process
+ * context-init floor (G39, ~0.10 s) that dominates small inputs, and a
+ * machine with no CUDA toolchain stack loaded still gets GPU match
+ * finding.
+ *
+ * A remote match finder is an ordinary ZSTD_GpuMatchFinder with
+ * remoteFd >= 0 ; the library's public match-finder API
+ * (zstd_cuda_matchfinder.cu) dispatches to the operations below per
+ * context. The sequences the daemon produces are bit-identical to the
+ * local path's (verified in G43 phase 2a), so frames are byte-identical
+ * between the two backends.
+ *
+ * Only built when the CUDA path is enabled. The daemon and the
+ * comparison tools compile zstd_cuda_matchfinder.cu without this module
+ * and link no-op stubs instead (gpu_server/gpu_mf_stubs.c) : they never
+ * create a remote context.
+ */
+
+#ifndef ZSTD_GPU_MF_REMOTE_H
+#define ZSTD_GPU_MF_REMOTE_H
+
+#include "zstd_cuda_matchfinder.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * ZSTD_gpuMfRemote_wanted:
+ * 1 when this process should use a daemon-hosted match finder
+ * (ZSTD_GPU_SERVER set to a non-empty, non-'0' value). The result is
+ * cached : the environment is read once.
+ */
+int ZSTD_gpuMfRemote_wanted(void);
+
+/**
+ * ZSTD_gpuMfRemote_create:
+ * Connect to the daemon, MF_CREATE with the given parameters, and return
+ * a ZSTD_GpuMatchFinder with remoteFd >= 0 in *outMF. On failure *outMF
+ * is NULL and a zstd error is returned ; no local CUDA resource is
+ * touched, so no G8 device claim is taken (the daemon enforces its own
+ * one-session cap, refusing a second MF_CREATE with ZSRV_EBUSY).
+ */
+size_t ZSTD_gpuMfRemote_create(ZSTD_GpuMatchFinder** outMF,
+                               ZSTD_GpuCompressionParameters const* cParams,
+                               size_t srcSizeHint);
+
+/**
+ * ZSTD_gpuMfRemote_chunkBegin:
+ * MF_CHUNK_BEGIN - hand the frame chunk's bytes to the daemon's chunk
+ * pipeline. Mirrors ZSTD_gpuChunk_begin (same NULL-src rejection).
+ */
+size_t ZSTD_gpuMfRemote_chunkBegin(ZSTD_GpuMatchFinder* gpuMF,
+                                   void const* src, size_t srcSize);
+
+/**
+ * ZSTD_gpuMfRemote_nextBlock:
+ * MF_NEXT_BLOCK - the current block's sequences from the daemon's chunk
+ * pipeline. Mirrors ZSTD_gpuChunk_processBlock (dstCapacity overrun ->
+ * GPU_allocationFailed, as the local waitBlock does).
+ */
+size_t ZSTD_gpuMfRemote_nextBlock(ZSTD_GpuMatchFinder* gpuMF,
+                                  ZSTD_GpuSequence* dst, size_t dstCapacity);
+
+/**
+ * ZSTD_gpuMfRemote_block:
+ * MF_BLOCK - one block's sequences, synchronous path. Mirrors
+ * ZSTD_compressBlock_gpu (srcSize < 4 -> 0 ; the GPU path never emits
+ * repcodes, so no repcodes are transferred).
+ */
+size_t ZSTD_gpuMfRemote_block(ZSTD_GpuMatchFinder* gpuMF,
+                              ZSTD_GpuSequence* dst, size_t dstCapacity,
+                              void const* src, size_t srcSize);
+
+/**
+ * ZSTD_gpuMfRemote_reset:
+ * MF_RESET - reset the daemon's match finder for a new frame. The daemon
+ * applies ZSTD_resetGpuMatchFinder, the same function the in-process
+ * path calls, so both sides' state evolves identically across frames.
+ */
+size_t ZSTD_gpuMfRemote_reset(ZSTD_GpuMatchFinder* gpuMF);
+
+/**
+ * ZSTD_gpuMfRemote_release:
+ * MF_FREE (best effort) + close + free the remote match finder. The
+ * daemon also releases the match finder on disconnect, so a daemon that
+ * died mid-session cannot leak it.
+ */
+void ZSTD_gpuMfRemote_release(ZSTD_GpuMatchFinder* gpuMF);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ZSTD_GPU_MF_REMOTE_H */
