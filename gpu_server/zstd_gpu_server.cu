@@ -41,6 +41,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <cuda_runtime.h>
@@ -209,9 +210,36 @@ static long long zsrv_err_code(size_t err)
 /* Match-finder session                                                    */
 /* ====================================================================== */
 
+/* G43 phase 3 : optional per-message timing (ZSRV_TIME=1). The daemon is
+ * the only place the server-side cost is visible : where a session's wall
+ * time goes (MF_CREATE device allocation, chunk upload, the per-block
+ * NEXT_BLOCK round-trips) is exactly what the phase-3 optimizations
+ * target, so the numbers get measured, not guessed. NEXT_BLOCK fires once
+ * per block, so it is aggregated instead of logged per message ; the
+ * aggregate prints when the session closes. Times are ms since daemon
+ * start (monotonic). */
+static int    g_timeLog = 0;
+static double g_tSess = 0, g_tPrev = 0;
+static unsigned g_nbNext = 0;
+static double g_msNext = 0, g_msNextMax = 0;
+
+static double zsrv_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+#define ZSRV_T_MARK(name)   do { double const tN_ = zsrv_now_ms(); \
+        fprintf(stderr, "zstd-gpu-server: [t] %7.2f ms (+%7.2f) %s\n", \
+                tN_ - g_tSess, tN_ - g_tPrev, name); fflush(stderr); \
+        g_tPrev = tN_; } while (0)
+
 /* Returns 0 : keep accepting. Returns 1 : SHUTDOWN was requested. */
 static int gpu_server_session(int c)
 {
+    g_tSess = g_tPrev = zsrv_now_ms();
+    g_nbNext = 0; g_msNext = 0; g_msNextMax = 0;
     for (;;) {
         zsrv_msg_t h;
         unsigned char* payload = NULL;
@@ -242,6 +270,7 @@ static int gpu_server_session(int c)
         }
 
         case ZSRV_TAG_MF_CREATE: {
+            if (g_timeLog) ZSRV_T_MARK("recv MF_CREATE");
             if (h.length != 6 * sizeof(uint32_t) + sizeof(uint64_t)) {
                 zsrv_send_err(c, ZSRV_EPROTOCOL);
                 return 0;
@@ -266,6 +295,7 @@ static int gpu_server_session(int c)
                     fprintf(stderr, "zstd-gpu-server: match finder created "
                             "(hashLog %u, minMatch %u, strategy %u, windowLog %u)\n",
                             p.hashLog, p.minMatch, p.strategy, p.windowLog);
+                    if (g_timeLog) ZSRV_T_MARK("MF_CREATE done");
                     zsrv_send_ok(c);
                 }
             }
@@ -290,6 +320,7 @@ static int gpu_server_session(int c)
                     memcpy(g_chunkBuf, payload + sizeof(srcSize), (size_t)srcSize);
                 {
                     size_t const err = ZSTD_gpuChunk_begin(g_mf, g_chunkBuf, (size_t)srcSize);
+                    if (g_timeLog) ZSRV_T_MARK("MF_CHUNK_BEGIN done");
                     if (err) zsrv_send_err(c, zsrv_err_code(err));
                     else     zsrv_send_ok(c);
                 }
@@ -344,8 +375,14 @@ static int gpu_server_session(int c)
                 if (!g_seqBuf) { zsrv_send_err(c, ZSRV_EINTERNAL); break; }
             }
             {
+                double const tB = g_timeLog ? zsrv_now_ms() : 0;
                 size_t const nb = ZSTD_gpuChunk_processBlock(
                     g_mf, g_seqBuf, ZSTD_GPU_MAX_SEQUENCES);
+                if (g_timeLog) {
+                    double const d_ = zsrv_now_ms() - tB;
+                    g_nbNext++; g_msNext += d_;
+                    if (d_ > g_msNextMax) g_msNextMax = d_;
+                }
                 if (ZSTD_isError(nb)) zsrv_send_err(c, zsrv_err_code(nb));
                 else                  zsrv_send_seqs(c, (uint64_t)nb, g_seqBuf);
             }
@@ -376,6 +413,7 @@ static int gpu_server_session(int c)
             ZSTD_freeGpuMatchFinder(g_mf);
             g_mf = NULL;
             fprintf(stderr, "zstd-gpu-server: match finder released\n");
+            if (g_timeLog) ZSRV_T_MARK("MF_FREE done");
             zsrv_send_ok(c);
             break;
         }
@@ -417,6 +455,11 @@ int main(void)
     char const* sock_path = getenv("ZSTD_GPU_SERVER_SOCK");
     if (sock_path == NULL || *sock_path == '\0')
         sock_path = ZSRV_SOCK_DEFAULT;
+
+    {
+        char const* const t = getenv("ZSRV_TIME");
+        g_timeLog = (t != NULL && t[0] == '1') ? 1 : 0;
+    }
 
     /* Bring the context up once. This is the cost every client avoids. */
     cudaError_t err = cudaFree(0);
@@ -468,6 +511,15 @@ int main(void)
         fprintf(stderr, "zstd-gpu-server: session open\n"); fflush(stderr);
         int const done = gpu_server_session(c);
         close(c);
+        if (g_timeLog) {
+            /* the aggregate the per-message marks cannot show : NEXT_BLOCK
+             * fires once per block (64 per 8 MB chunk at 128 KB blocks) */
+            fprintf(stderr,
+                    "zstd-gpu-server: [t] session total %7.2f ms : NEXT_BLOCK "
+                    "x%u = %7.2f ms (max %6.2f)\n",
+                    zsrv_now_ms() - g_tSess, g_nbNext, g_msNext, g_msNextMax);
+            fflush(stderr);
+        }
         fprintf(stderr, "zstd-gpu-server: session closed (done=%d)\n", done); fflush(stderr);
         if (done) break;
     }
