@@ -36,6 +36,20 @@
 
 #include "gpu_server_proto.h"
 
+/* G43 phase 3b : shared-memory chunk payloads (memfd over SCM_RIGHTS), the
+ * same transport the library uses. The probe honours the same gates
+ * (ZSRV_SHM, ZSRV_SHM_MIN) and only uses the path when the daemon advertised
+ * ZSRV_CAP_SHM, so a probe run against an older daemon still works inline. */
+#ifdef __linux__
+# include <sys/syscall.h>
+# ifdef SYS_memfd_create
+#  define ZSRV_HAVE_MEMFD 1
+#  ifndef MFD_CLOEXEC
+#   define MFD_CLOEXEC 0x0001U
+#  endif
+# endif
+#endif
+
 static double gpu_mf_probe_now_ms(void)
 {
     struct timespec ts;
@@ -96,6 +110,7 @@ static int gpu_mf_probe_send(int fd, uint32_t tag, const void* payload,
  * static buffer reachable via gpu_mf_probe_resp(). */
 static unsigned char* g_respPayload = NULL;
 static size_t         g_respCap = 0;
+static size_t         g_respLen = 0;   /* G43 phase 3b : payload length of the last recv */
 
 static uint32_t gpu_mf_probe_recv(int fd, long long* errCode)
 {
@@ -108,9 +123,11 @@ static uint32_t gpu_mf_probe_recv(int fd, long long* errCode)
         if (!g_respPayload) return 0;
         g_respCap = (size_t)h.length;
     }
+    g_respLen = 0;
     if (h.length > 0 &&
         gpu_mf_probe_read_full(fd, g_respPayload, (size_t)h.length))
         return 0;
+    g_respLen = (size_t)h.length;
     if (errCode) *errCode = 0;
     /* PONG carries the warm-kernel result and ERR the error code in the
      * first 8 payload bytes; both are reported through the out-param. */
@@ -123,6 +140,65 @@ static uint32_t gpu_mf_probe_recv(int fd, long long* errCode)
 }
 
 static const unsigned char* gpu_mf_probe_resp(void) { return g_respPayload; }
+
+/* G43 phase 3b : capability bitmask from the MF_CREATE OK reply (an older
+ * daemon replies with an empty OK -> caps 0). */
+static uint64_t g_caps = 0;
+
+#ifdef ZSRV_HAVE_MEMFD
+/* G43 phase 3b : use the shm path for a payload of this length ? Same gates
+ * as the library transport (client env + daemon-advertised capability). */
+static int gpu_mf_probe_shm_wanted(uint64_t length)
+{
+    char const* const e = getenv("ZSRV_SHM");
+    uint64_t min = ZSRV_SHM_MIN_DEFAULT;
+    char const* const m = getenv("ZSRV_SHM_MIN");
+    if (e != NULL && e[0] == '0') return 0;
+    if (m != NULL && m[0] != '\0') {
+        char* end = NULL;
+        unsigned long long const v = strtoull(m, &end, 10);
+        if (end != m) min = (uint64_t)v;
+    }
+    return (g_caps & ZSRV_CAP_SHM) != 0 && length >= min;
+}
+
+/* One sendmsg : [header][u64 length] + the memfd over SCM_RIGHTS. */
+static int gpu_mf_probe_send_shm(int fd, uint32_t tag, const void* data, uint64_t length)
+{
+    int const mfd = (int)syscall(SYS_memfd_create, "zstd-gpu-chunk", MFD_CLOEXEC);
+    zsrv_msg_t h;
+    struct msghdr mh;
+    struct cmsghdr* cm;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    struct iovec iov[2];
+    size_t done = 0;
+    ssize_t w;
+    if (mfd < 0) return -1;
+    if (ftruncate(mfd, (off_t)length) != 0) { close(mfd); return -1; }
+    while (done < length) {
+        w = write(mfd, (const char*)data + done, (size_t)(length - done));
+        if (w < 0) { if (errno == EINTR) continue; close(mfd); return -1; }
+        if (w == 0) { close(mfd); return -1; }
+        done += (size_t)w;
+    }
+    memset(&h, 0, sizeof(h));
+    h.magic = ZSRV_MAGIC; h.version = ZSRV_PROTO_VERSION; h.tag = tag;
+    h.length = sizeof(uint64_t);
+    memset(&mh, 0, sizeof(mh));
+    iov[0].iov_base = &h;      iov[0].iov_len = sizeof(h);
+    iov[1].iov_base = (void*)&length; iov[1].iov_len = sizeof(length);
+    mh.msg_iov = iov; mh.msg_iovlen = 2;
+    mh.msg_control = cbuf; mh.msg_controllen = sizeof(cbuf);
+    cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = SOL_SOCKET; cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &mfd, sizeof(mfd));
+    w = sendmsg(fd, &mh, MSG_NOSIGNAL);
+    close(mfd);
+    if (w != (ssize_t)(sizeof(h) + sizeof(length))) return -1;
+    return 0;
+}
+#endif
 
 /* ---- dump comparison ---- */
 
@@ -311,6 +387,10 @@ int main(int argc, char** argv)
             fprintf(stderr, "gpu_mf_probe: MF_CREATE failed (code %lld)\n", code);
             close(s); free(buf); return 1;
         }
+        /* G43 phase 3b : the OK payload (when present) is the daemon's
+         * capability bitmask. */
+        g_caps = 0;
+        if (g_respLen >= sizeof(uint64_t)) memcpy(&g_caps, g_respPayload, sizeof(g_caps));
     }
 
     FILE* const dump = fopen(dumpPath, "wb");
@@ -328,6 +408,7 @@ int main(int argc, char** argv)
     uint64_t totalSeqs = 0;
     uint64_t nBlocks = 0;
     int failed = 0;
+    unsigned usedShm = 0;   /* G43 phase 3b : messages that rode the memfd path */
     double const t1 = gpu_mf_probe_now_ms();
 
     if (sync) {
@@ -335,15 +416,26 @@ int main(int argc, char** argv)
              off += (size_t)ZSRV_MF_SRC_SIZE_HINT) {
             size_t const sz = (N - off < (size_t)ZSRV_MF_SRC_SIZE_HINT)
                             ? (N - off) : (size_t)ZSRV_MF_SRC_SIZE_HINT;
-            unsigned char* const msg = (unsigned char*)malloc(8 + sz);
-            if (!msg) { failed = 1; break; }
-            uint64_t const sz64 = (uint64_t)sz;
-            memcpy(msg, &sz64, 8);
-            memcpy(msg + 8, buf + off, sz);
-            if (gpu_mf_probe_send(s, ZSRV_TAG_MF_BLOCK, msg, 8 + sz)) {
-                free(msg); failed = 1; break;
+#ifdef ZSRV_HAVE_MEMFD
+            if (gpu_mf_probe_shm_wanted((uint64_t)sz)) {
+                if (gpu_mf_probe_send_shm(s, ZSRV_TAG_MF_BLOCK_SHM, buf + off, (uint64_t)sz)) {
+                    fprintf(stderr, "gpu_mf_probe: MF_BLOCK_SHM send failed\n");
+                    failed = 1; break;
+                }
+                usedShm++;
+            } else
+#endif
+            {
+                unsigned char* const msg = (unsigned char*)malloc(8 + sz);
+                if (!msg) { failed = 1; break; }
+                uint64_t const sz64 = (uint64_t)sz;
+                memcpy(msg, &sz64, 8);
+                memcpy(msg + 8, buf + off, sz);
+                if (gpu_mf_probe_send(s, ZSRV_TAG_MF_BLOCK, msg, 8 + sz)) {
+                    free(msg); failed = 1; break;
+                }
+                free(msg);
             }
-            free(msg);
             long long code = 0;
             uint32_t const t = gpu_mf_probe_recv(s, &code);
             if (t != ZSRV_TAG_SEQS) {
@@ -362,17 +454,31 @@ int main(int argc, char** argv)
         }
     } else {
         /* MF_CHUNK_BEGIN : the whole input in one message (the one-shot
-         * frame-chunk shape; the streaming shape sends one per frame chunk). */
+         * frame-chunk shape; the streaming shape sends one per frame chunk).
+         * G43 phase 3b : above the shm threshold the bytes ride in a memfd
+         * passed over SCM_RIGHTS instead of the socket payload. */
         {
+            int sentShm = 0;
             unsigned char* const msg = (unsigned char*)malloc(8 + N);
             if (!msg) { failed = 1; }
             else {
                 uint64_t const n64 = (uint64_t)N;
-                memcpy(msg, &n64, 8);
-                if (N > 0) memcpy(msg + 8, buf, N);
-                if (gpu_mf_probe_send(s, ZSRV_TAG_MF_CHUNK_BEGIN, msg, 8 + N))
-                    failed = 1;
+#ifdef ZSRV_HAVE_MEMFD
+                if (gpu_mf_probe_shm_wanted((uint64_t)N)) {
+                    if (gpu_mf_probe_send_shm(s, ZSRV_TAG_MF_CHUNK_BEGIN_SHM, buf, (uint64_t)N)) {
+                        fprintf(stderr, "gpu_mf_probe: MF_CHUNK_BEGIN_SHM send failed\n");
+                        failed = 1;
+                    } else sentShm = 1;
+                } else
+#endif
+                {
+                    memcpy(msg, &n64, 8);
+                    if (N > 0) memcpy(msg + 8, buf, N);
+                    if (gpu_mf_probe_send(s, ZSRV_TAG_MF_CHUNK_BEGIN, msg, 8 + N))
+                        failed = 1;
+                }
                 free(msg);
+                if (sentShm) usedShm++;
                 if (!failed) {
                     long long code = 0;
                     uint32_t const t = gpu_mf_probe_recv(s, &code);
@@ -422,11 +528,11 @@ int main(int argc, char** argv)
     if (failed) return 1;
 
     printf("gpu_mf_probe: %s -> %s : %llu blocks, %llu sequences, "
-           "daemon ping %.3f ms (kernel %lld), session %.1f ms (%s mode), "
-           "CUDA calls in this process: 0\n",
+           "daemon ping %.3f ms (kernel %lld), session %.1f ms (%s mode, "
+           "%u shm messages), CUDA calls in this process: 0\n",
            inputPath, dumpPath,
            (unsigned long long)nBlocks, (unsigned long long)totalSeqs,
-           pingMs, kernelResult, sessionMs, sync ? "sync" : "chunk");
+           pingMs, kernelResult, sessionMs, sync ? "sync" : "chunk", usedShm);
 
     if (expectedPath) {
         int const r = gpu_mf_probe_compare(dumpPath, expectedPath);

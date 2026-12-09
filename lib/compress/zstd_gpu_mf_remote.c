@@ -45,6 +45,19 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+/* G43 phase 3b : shared-memory chunk payloads (memfd over SCM_RIGHTS).
+ * Linux-only by nature ; anywhere else the transport simply keeps the inline
+ * socket path. ZSRV_HAVE_MEMFD gates every piece of the shm code. */
+#ifdef __linux__
+# include <sys/syscall.h>
+# ifdef SYS_memfd_create
+#  define ZSRV_HAVE_MEMFD 1
+#  ifndef MFD_CLOEXEC
+#   define MFD_CLOEXEC 0x0001U
+#  endif
+# endif
+#endif
+
 /* ---- process-wide env gate (cached, like the wrapper's host-prof gate) ---- */
 
 static int g_wanted = -1;
@@ -57,6 +70,92 @@ int ZSTD_gpuMfRemote_wanted(void)
     }
     return g_wanted;
 }
+
+/* ---- G43 phase 3b : shm gates (parsed once, at create) ----
+ *
+ * ZSRV_SHM=0      disables the shm path on the client (the daemon's own
+ *                 ZSRV_SHM=0 stops it advertising the capability ; either
+ *                 side alone degrades to the inline path).
+ * ZSRV_SHM_MIN    payload size at/above which the shm path is used ;
+ *                 default ZSRV_SHM_MIN_DEFAULT (below it the memfd syscalls
+ *                 and first-touch page faults cost more than the socket). */
+
+static uint64_t g_caps   = 0;                  /* daemon capability bitmask */
+static int      g_shmOn  = 1;                  /* ZSRV_SHM client gate */
+static uint64_t g_shmMin = ZSRV_SHM_MIN_DEFAULT;
+
+static void remote_init_shm_gates(void)
+{
+    char const* const e = getenv("ZSRV_SHM");
+    g_shmOn = (e != NULL && e[0] == '0') ? 0 : 1;
+    {
+        char const* const m = getenv("ZSRV_SHM_MIN");
+        if (m != NULL && m[0] != '\0') {
+            char* end = NULL;
+            unsigned long long const v = strtoull(m, &end, 10);
+            if (end != m) g_shmMin = (uint64_t)v;
+        }
+    }
+}
+
+#ifdef ZSRV_HAVE_MEMFD
+/* Use the shm path for a payload of this length ? Needs the OS support, the
+ * client gate, the daemon's advertised capability, and the size threshold. */
+static int remote_shm_wanted(uint64_t length)
+{
+    return g_shmOn && (g_caps & ZSRV_CAP_SHM) != 0 && length >= g_shmMin;
+}
+
+/* Write data into a fresh memfd and hand it to the daemon in one sendmsg :
+ * [header][u64 length] with the fd attached over SCM_RIGHTS (the kernel
+ * delivers the fd with the daemon's first recvmsg over those bytes). The
+ * client's fd is closed right after - the daemon's received reference keeps
+ * the memfd (and its pages) alive for as long as it needs the mapping. */
+static int remote_send_shm(int fd, uint32_t tag, const void* data, uint64_t length)
+{
+    int const mfd = (int)syscall(SYS_memfd_create, "zstd-gpu-chunk", MFD_CLOEXEC);
+    zsrv_msg_t h;
+    struct msghdr mh;
+    struct cmsghdr* cm;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    struct iovec iov[2];
+    size_t done = 0;
+    ssize_t w;
+    if (mfd < 0) return -1;
+    if (ftruncate(mfd, (off_t)length) != 0) { close(mfd); return -1; }
+    while (done < length) {
+        w = write(mfd, (const char*)data + done, (size_t)(length - done));
+        if (w < 0) { if (errno == EINTR) continue; close(mfd); return -1; }
+        if (w == 0) { close(mfd); return -1; }
+        done += (size_t)w;
+    }
+    memset(&h, 0, sizeof(h));
+    h.magic   = ZSRV_MAGIC;
+    h.version = ZSRV_PROTO_VERSION;
+    h.tag     = tag;
+    h.length  = sizeof(uint64_t);
+    memset(&mh, 0, sizeof(mh));
+    iov[0].iov_base = &h;
+    iov[0].iov_len  = sizeof(h);
+    iov[1].iov_base = (void*)&length;
+    iov[1].iov_len  = sizeof(length);
+    mh.msg_iov = iov;
+    mh.msg_iovlen = 2;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+    cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type  = SCM_RIGHTS;
+    cm->cmsg_len   = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &mfd, sizeof(mfd));
+    w = sendmsg(fd, &mh, MSG_NOSIGNAL);
+    close(mfd);
+    /* 32 bytes on an AF_UNIX stream never partially send in practice ; a
+     * short write here means the socket is in trouble -> transport error. */
+    if (w != (ssize_t)(sizeof(h) + sizeof(length))) return -1;
+    return 0;
+}
+#endif /* ZSRV_HAVE_MEMFD */
 
 /* ---- static request/response buffers (single-threaded contract, see top) ---- */
 
@@ -237,6 +336,12 @@ size_t ZSTD_gpuMfRemote_create(ZSTD_GpuMatchFinder** outMF,
                                  sizeof(*cParams) + sizeof(uint64_t));
         }
         if (ZSTD_isError(err)) { close(fd); return err; }
+        /* G43 phase 3b : the OK payload (when present) is the daemon's
+         * capability bitmask ; an older daemon replies with an empty OK and
+         * the client keeps the inline path. */
+        g_caps = 0;
+        if (g_respLen >= sizeof(uint64_t)) memcpy(&g_caps, g_resp, sizeof(g_caps));
+        remote_init_shm_gates();
         {
             ZSTD_GpuMatchFinder* const mf = (ZSTD_GpuMatchFinder*)calloc(1, sizeof(*mf));
             if (!mf) { close(fd); return ERROR(GPU_allocationFailed); }
@@ -271,14 +376,27 @@ size_t ZSTD_gpuMfRemote_chunkBegin(ZSTD_GpuMatchFinder* gpuMF,
     if (gpuMF->remoteFd < 0) return ERROR(GPU_invalidParameter);
     if (srcSize > ZSRV_MAX_PAYLOAD) return ERROR(GPU_blockTooLarge);
     {
-        unsigned char* const msg = remote_buf(&g_req, &g_reqCap, sizeof(uint64_t) + srcSize);
-        uint64_t const n = (uint64_t)srcSize;
-        size_t err;
-        if (!msg) return ERROR(GPU_allocationFailed);
-        memcpy(msg, &n, sizeof(n));
-        if (srcSize) memcpy(msg + sizeof(n), src, srcSize);
-        err = remote_request(gpuMF->remoteFd, ZSRV_TAG_MF_CHUNK_BEGIN, msg, sizeof(n) + srcSize);
-        return err;
+        long long code = 0;
+        uint32_t replyTag;
+#ifdef ZSRV_HAVE_MEMFD
+        if (remote_shm_wanted((uint64_t)srcSize)) {
+            if (remote_send_shm(gpuMF->remoteFd, ZSRV_TAG_MF_CHUNK_BEGIN_SHM,
+                                src, (uint64_t)srcSize))
+                return ERROR(GPU_serverUnreachable);
+            replyTag = remote_recv(gpuMF->remoteFd, &code);
+            return remote_map_reply(replyTag, code);
+        }
+#endif
+        {
+            unsigned char* const msg = remote_buf(&g_req, &g_reqCap, sizeof(uint64_t) + srcSize);
+            uint64_t const n = (uint64_t)srcSize;
+            size_t err;
+            if (!msg) return ERROR(GPU_allocationFailed);
+            memcpy(msg, &n, sizeof(n));
+            if (srcSize) memcpy(msg + sizeof(n), src, srcSize);
+            err = remote_request(gpuMF->remoteFd, ZSRV_TAG_MF_CHUNK_BEGIN, msg, sizeof(n) + srcSize);
+            return err;
+        }
     }
 }
 
@@ -301,14 +419,24 @@ size_t ZSTD_gpuMfRemote_block(ZSTD_GpuMatchFinder* gpuMF,
     if (srcSize < 4) return 0;   /* mirrors the local ZSTD_compressBlock_gpu */
     if (srcSize > ZSRV_MAX_PAYLOAD) return ERROR(GPU_blockTooLarge);
     {
-        unsigned char* const msg = remote_buf(&g_req, &g_reqCap, sizeof(uint64_t) + srcSize);
-        uint64_t const n = (uint64_t)srcSize;
-        if (!msg) return ERROR(GPU_allocationFailed);
-        memcpy(msg, &n, sizeof(n));
-        memcpy(msg + sizeof(n), src, srcSize);
-        if (remote_send(gpuMF->remoteFd, ZSRV_TAG_MF_BLOCK, msg, sizeof(n) + srcSize))
-            return ERROR(GPU_serverUnreachable);
-        return remote_recv_seqs(gpuMF->remoteFd, dst, dstCapacity);
+#ifdef ZSRV_HAVE_MEMFD
+        if (remote_shm_wanted((uint64_t)srcSize)) {
+            if (remote_send_shm(gpuMF->remoteFd, ZSRV_TAG_MF_BLOCK_SHM,
+                                src, (uint64_t)srcSize))
+                return ERROR(GPU_serverUnreachable);
+            return remote_recv_seqs(gpuMF->remoteFd, dst, dstCapacity);
+        }
+#endif
+        {
+            unsigned char* const msg = remote_buf(&g_req, &g_reqCap, sizeof(uint64_t) + srcSize);
+            uint64_t const n = (uint64_t)srcSize;
+            if (!msg) return ERROR(GPU_allocationFailed);
+            memcpy(msg, &n, sizeof(n));
+            memcpy(msg + sizeof(n), src, srcSize);
+            if (remote_send(gpuMF->remoteFd, ZSRV_TAG_MF_BLOCK, msg, sizeof(n) + srcSize))
+                return ERROR(GPU_serverUnreachable);
+            return remote_recv_seqs(gpuMF->remoteFd, dst, dstCapacity);
+        }
     }
 }
 

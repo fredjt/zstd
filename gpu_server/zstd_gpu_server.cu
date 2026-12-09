@@ -48,6 +48,8 @@
 #include <time.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/mman.h>   /* G43 phase 3b : mmap the client's memfd chunk */
+#include <sys/stat.h>   /* G43 phase 3b : fstat the received fd */
 #include <cuda_runtime.h>
 
 #include "gpu_server_proto.h"
@@ -106,6 +108,25 @@ static size_t         g_chunkCap = 0;
 static unsigned char* g_blkBuf   = NULL;     /* MF_BLOCK (sync path) staging */
 static size_t         g_blkCap   = 0;
 
+/* G43 phase 3b : shared-memory chunk staging. The current chunk's bytes may
+ * live in a mapping of a memfd the client passed over SCM_RIGHTS instead of
+ * g_chunkBuf (the MF reads chunkSrc during per-block staging, so the mapping
+ * must outlive the CHUNK_BEGIN call - the same contract g_chunkBuf has).
+ * At most one mapping is live : a new CHUNK_BEGIN (either kind) replaces it,
+ * MF_FREE and the session end release it. ZSRV_SHM=0 turns the feature off
+ * (the daemon then advertises no caps and refuses the *_SHM tags). */
+static void*  g_shmMap  = NULL;
+static size_t g_shmLen  = 0;
+static int    g_shmFd   = -1;
+static int    g_shmSupported = 1;
+static unsigned char g_emptyByte = 0;   /* valid non-NULL src for srcSize == 0 */
+
+static void zsrv_shm_release(void)
+{
+    if (g_shmMap) { munmap(g_shmMap, g_shmLen); g_shmMap = NULL; g_shmLen = 0; }
+    if (g_shmFd >= 0) { close(g_shmFd); g_shmFd = -1; }
+}
+
 /* Output staging : nbSeq (u64) + sequences, sent as one SEQS payload. */
 static unsigned char* g_outBuf = NULL;
 static size_t         g_outCap = 0;
@@ -151,6 +172,50 @@ static int zsrv_read_full(int fd, void* buf, size_t n)
         if (r == 0) return -1;   /* EOF */
         done += (size_t)r;
     }
+    return 0;
+}
+
+/* G43 phase 3b : read one message header, capturing an fd the client attached
+ * with SCM_RIGHTS (the *_SHM tags carry their chunk in a memfd). The kernel
+ * delivers the fd with the first recvmsg that consumes bytes from the
+ * sendmsg that carried it, so every iteration of this loop offers a control
+ * buffer and the first fd seen wins. Messages without an fd simply leave
+ * *outFd at -1. Returns 0 on success, -1 on EOF / error. */
+static int zsrv_recv_header(int c, zsrv_msg_t* h, int* outFd)
+{
+    unsigned char buf[sizeof(zsrv_msg_t)];
+    size_t done = 0;
+    *outFd = -1;
+    while (done < sizeof(buf)) {
+        struct msghdr mh;
+        struct cmsghdr* cm;
+        char cbuf[CMSG_SPACE(sizeof(int))];
+        struct iovec iov;
+        memset(&mh, 0, sizeof(mh));
+        memset(cbuf, 0, sizeof(cbuf));
+        iov.iov_base = buf + done;
+        iov.iov_len  = sizeof(buf) - done;
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = cbuf;
+        mh.msg_controllen = sizeof(cbuf);
+        ssize_t const r = recvmsg(c, &mh, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;   /* EOF */
+        done += (size_t)r;
+        for (cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+                cm->cmsg_len >= CMSG_LEN(sizeof(int)) && *outFd < 0) {
+                int fd;
+                memcpy(&fd, CMSG_DATA(cm), sizeof(fd));
+                *outFd = fd;
+            }
+        }
+    }
+    memcpy(h, buf, sizeof(*h));
     return 0;
 }
 
@@ -202,6 +267,14 @@ static int zsrv_ensure(unsigned char** buf, size_t* cap, size_t need)
     if (!*buf) { *cap = 0; return -1; }
     *cap = need;
     return 0;
+}
+
+/* G43 phase 3b : the MF_CREATE OK reply carries the daemon's capability
+ * bitmask (u64) so the client knows whether the *_SHM tags exist. An older
+ * client reads exactly h.length payload bytes and ignores the content. */
+static int zsrv_send_ok_caps(int fd, uint64_t caps)
+{
+    return zsrv_send(fd, ZSRV_TAG_OK, &caps, sizeof(caps));
 }
 
 /* Build and send a SEQS reply : u64 nbSeq + the records. */
@@ -261,14 +334,23 @@ static int gpu_server_session(int c)
     for (;;) {
         zsrv_msg_t h;
         unsigned char* payload = NULL;
-        if (zsrv_read_full(c, &h, sizeof(h))) return 0;   /* EOF / error */
+        int recvFd = -1;   /* G43 phase 3b : SCM_RIGHTS fd, *_SHM tags only */
+        if (zsrv_recv_header(c, &h, &recvFd)) return 0;   /* EOF / error */
         if (h.magic != ZSRV_MAGIC || h.version != ZSRV_PROTO_VERSION) {
+            if (recvFd >= 0) close(recvFd);
             zsrv_send_err(c, ZSRV_EPROTOCOL);
             return 0;
         }
         if (zsrv_read_payload(c, h.length, &payload)) {
+            if (recvFd >= 0) close(recvFd);
             zsrv_send_err(c, ZSRV_EINTERNAL);
             return 0;
+        }
+        /* Only the *_SHM tags carry an fd ; close any stray one so a
+         * misbehaving client cannot leak daemon fds. */
+        if (h.tag != ZSRV_TAG_MF_CHUNK_BEGIN_SHM && h.tag != ZSRV_TAG_MF_BLOCK_SHM) {
+            if (recvFd >= 0) close(recvFd);
+            recvFd = -1;
         }
 
         switch (h.tag) {
@@ -353,7 +435,9 @@ static int gpu_server_session(int c)
                 g_mfOwned = 1;
                 g_mfOwner = c;
                 if (g_timeLog) ZSRV_T_MARK(reused ? "MF_CREATE done (reuse)" : "MF_CREATE done");
-                zsrv_send_ok(c);
+                /* G43 phase 3b : advertise capabilities (SHM chunk payloads).
+                 * An older client reads the 8 bytes and ignores them. */
+                zsrv_send_ok_caps(c, g_shmSupported ? ZSRV_CAP_SHM : 0);
             }
             break;
         }
@@ -378,7 +462,115 @@ static int gpu_server_session(int c)
                     size_t const err = ZSTD_gpuChunk_begin(g_mf, g_chunkBuf, (size_t)srcSize);
                     if (g_timeLog) ZSRV_T_MARK("MF_CHUNK_BEGIN done");
                     if (err) zsrv_send_err(c, zsrv_err_code(err));
-                    else     zsrv_send_ok(c);
+                    else {
+                        /* G43 phase 3b : chunkSrc is g_chunkBuf now ; any shm
+                         * mapping from a previous CHUNK_BEGIN is unreferenced. */
+                        zsrv_shm_release();
+                        zsrv_send_ok(c);
+                    }
+                }
+            }
+            break;
+        }
+
+        /* G43 phase 3b : the shared-memory variants. Payload = u64 srcSize ;
+         * the chunk / block bytes ride in the memfd passed over SCM_RIGHTS
+         * with the message header. The daemon maps it read-only and hands
+         * that pointer to the match finder. */
+        case ZSRV_TAG_MF_CHUNK_BEGIN_SHM: {
+            if (!g_shmSupported) { zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); break; }
+            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); close(recvFd); break; }
+            if (h.length != sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return 0; }
+            if (recvFd < 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); break; }   /* no fd attached */
+            {
+                uint64_t srcSize;
+                memcpy(&srcSize, payload, sizeof(srcSize));
+                if (srcSize > ZSRV_MAX_PAYLOAD) {
+                    zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return 0;
+                }
+                {
+                    struct stat st;
+                    if (fstat(recvFd, &st) != 0 || (uint64_t)st.st_size < srcSize) {
+                        fprintf(stderr, "zstd-gpu-server: CHUNK_BEGIN_SHM memfd too small\n");
+                        zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); break;
+                    }
+                }
+                void* map = NULL;
+                if (srcSize > 0) {
+                    map = mmap(NULL, (size_t)srcSize, PROT_READ, MAP_PRIVATE, recvFd, 0);
+                    if (map == MAP_FAILED) {
+                        fprintf(stderr, "zstd-gpu-server: CHUNK_BEGIN_SHM mmap failed : %s\n", strerror(errno));
+                        zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
+                    }
+                }
+                void* const src = map ? map : (void*)&g_emptyByte;
+                size_t const err = ZSTD_gpuChunk_begin(g_mf, src, (size_t)srcSize);
+                if (g_timeLog) ZSRV_T_MARK("MF_CHUNK_BEGIN_SHM done");
+                if (err) {
+                    if (map) munmap(map, (size_t)srcSize);
+                    close(recvFd);
+                    zsrv_send_err(c, zsrv_err_code(err));
+                    break;
+                }
+                /* Success : chunkSrc is the new mapping ; release the previous
+                 * one (its chunk is fully consumed - the library only starts a
+                 * new chunk after the previous one's last block was served). */
+                zsrv_shm_release();
+                g_shmMap = map;
+                g_shmLen = (size_t)srcSize;
+                g_shmFd = recvFd;
+                recvFd = -1;   /* consumed */
+                zsrv_send_ok(c);
+            }
+            break;
+        }
+
+        case ZSRV_TAG_MF_BLOCK_SHM: {
+            if (!g_shmSupported) { zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); break; }
+            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); close(recvFd); break; }
+            if (h.length != sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return 0; }
+            if (recvFd < 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); break; }
+            {
+                uint64_t srcSize;
+                memcpy(&srcSize, payload, sizeof(srcSize));
+                if (srcSize > ZSRV_MAX_PAYLOAD) {
+                    zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return 0;
+                }
+                {
+                    struct stat st;
+                    if (fstat(recvFd, &st) != 0 || (uint64_t)st.st_size < srcSize) {
+                        zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); break;
+                    }
+                }
+                void* map = NULL;
+                if (srcSize > 0) {
+                    map = mmap(NULL, (size_t)srcSize, PROT_READ, MAP_PRIVATE, recvFd, 0);
+                    if (map == MAP_FAILED) {
+                        zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
+                    }
+                }
+                void* const src = map ? map : (void*)&g_emptyByte;
+                if (!g_seqBuf) {
+                    g_seqBuf = (ZSTD_GpuSequence*)malloc(
+                        ZSTD_GPU_MAX_SEQUENCES * sizeof(ZSTD_GpuSequence));
+                    if (!g_seqBuf) {
+                        if (map) munmap(map, (size_t)srcSize);
+                        zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
+                    }
+                }
+                {
+                    /* Synchronous single-block path : the call completes (and
+                     * the staging memcpy out of the mapping finishes) before it
+                     * returns, so the mapping is released right after. */
+                    unsigned rep[ZSTD_REP_NUM] = {0, 0, 0};
+                    size_t const nb = ZSTD_compressBlock_gpu(
+                        g_mf, (ZSTD_Sequence*)g_seqBuf, ZSTD_GPU_MAX_SEQUENCES,
+                        src, (size_t)srcSize, rep, rep);
+                    if (map) munmap(map, (size_t)srcSize);
+                    close(recvFd);
+                    recvFd = -1;
+                    if (ZSTD_isError(nb)) zsrv_send_err(c, zsrv_err_code(nb));
+                    else                  zsrv_send_seqs(c, (uint64_t)nb, g_seqBuf);
                 }
             }
             break;
@@ -474,6 +666,10 @@ static int gpu_server_session(int c)
              * ZSRV_KEEPALIVE=0 it is freed here (phase-2b behaviour). */
             g_mfOwned = 0;
             g_mfOwner = -1;
+            /* G43 phase 3b : the session is done with its chunk ; drop the
+             * mapping (the retained match finder's chunkSrc is cleared by the
+             * next session's fresh-state reset before any read). */
+            zsrv_shm_release();
             if (!g_keepalive) {
                 ZSTD_freeGpuMatchFinder(g_mf);
                 g_mf = NULL;
@@ -533,6 +729,12 @@ int main(void)
          * the match finder on MF_FREE / disconnect (phase-2b behaviour). */
         char const* const k = getenv("ZSRV_KEEPALIVE");
         g_keepalive = (k != NULL && k[0] == '0') ? 0 : 1;
+    }
+    {
+        /* G43 phase 3b : shared-memory chunk payloads are on by default ;
+         * ZSRV_SHM=0 turns them off (no caps advertised, *_SHM tags refused). */
+        char const* const s = getenv("ZSRV_SHM");
+        g_shmSupported = (s != NULL && s[0] == '0') ? 0 : 1;
     }
 
     /* Bring the context up once. This is the cost every client avoids. */
@@ -603,6 +805,10 @@ int main(void)
         if (g_mfOwned && g_mfOwner == c) {
             g_mfOwned = 0;
             g_mfOwner = -1;
+            /* G43 phase 3b : the dead session's chunk mapping is unreferenced
+             * once ownership is released ; drop it (the retained match finder's
+             * chunkSrc is cleared by the next session's fresh-state reset). */
+            zsrv_shm_release();
             if (!g_keepalive) {
                 ZSTD_freeGpuMatchFinder(g_mf);
                 g_mf = NULL;
@@ -622,6 +828,7 @@ int main(void)
         ZSTD_freeGpuMatchFinder(g_mf);
         g_mf = NULL;
     }
+    zsrv_shm_release();
     free(g_chunkBuf);
     free(g_blkBuf);
     free(g_outBuf);

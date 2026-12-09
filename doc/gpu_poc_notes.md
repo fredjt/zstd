@@ -1505,16 +1505,85 @@ Phase 3a verification (all bit-identity or contract checks) :
   MF and back ("parameters changed" logged 69 times across the test
   session, every frame still identical).
 
+Phase 3b : shared-memory chunk payloads (memfd over SCM_RIGHTS) (done)
+--------------------------------------------------------------------
+
+The phase-3a measurement left the 8 MB CHUNK_BEGIN (20.8 ms) as the
+dominant server cost - almost all of it socket transfer plus the
+daemon-side copy into g_chunkBuf. Phase 3b moves the chunk bytes off
+the socket entirely :
+
+- Client : for payloads >= ZSRV_SHM_MIN (default 256 KB), the transport
+  writes the chunk into a fresh memfd (MFD_CLOEXEC) and passes the fd
+  over SCM_RIGHTS in the same sendmsg that carries the 24-byte header
+  and the 8-byte u64 srcSize. An 8 MB chunk crosses the socket as 32
+  bytes. The client closes its fd right after the sendmsg ; the daemon
+  holds its own SCM_RIGHTS reference.
+- Daemon : the session loop reads every message header with recvmsg
+  (control buffer), capturing an optional fd ; the 8-byte payload is
+  then a plain read. A stray fd on a non-SHM tag is closed (no fd
+  leaks). The new ZSRV_TAG_MF_CHUNK_BEGIN_SHM (16) / ZSRV_TAG_MF_BLOCK_SHM
+  (17) handlers fstat the memfd (must be >= srcSize), mmap it
+  PROT_READ/MAP_PRIVATE, and hand that pointer straight to
+  ZSTD_gpuChunk_begin / ZSTD_compressBlock_gpu - no daemon-side copy.
+- Protocol : no version bump. The daemon advertises ZSRV_CAP_SHM in the
+  MF_CREATE OK reply (u64 payload, length 8) ; an older daemon's empty
+  OK reads as caps 0 and a new client degrades to the inline path, and
+  an older client ignores the extra OK bytes (it reads exactly
+  h.length). ZSRV_SHM=0 (both sides) and ZSRV_SHM_MIN are the A/B knobs.
+- Lifetime : ZSTD_gpuBatch_addBlock copies src into the pinned
+  h_staging during per-block staging, so the match finder reads the
+  chunk across the NEXT_BLOCK calls, not just at CHUNK_BEGIN. The daemon
+  therefore keeps the mapping (and the fd) until the next CHUNK_BEGIN
+  (either kind), MF_FREE, session end, or shutdown - exactly the
+  g_chunkBuf lifetime contract. The sync MF_BLOCK path is fully
+  synchronous, so it munmaps + closes right after the call. Draining is
+  safe : the last block's D2H-event synchronize orders every H2D of the
+  chunk, and the device copies read h_staging, never the mapping.
+- Empirical SCM_RIGHTS notes (a small fork test on this box) : the fd is
+  delivered with the first recvmsg that consumes bytes from the sendmsg
+  that attached it, and a following plain read() is unaffected ; sending
+  the fd in a separate zero-payload sendmsg does NOT deliver it. Hence
+  header+payload+fd in one sendmsg, header read by recvmsg.
+- The client still copies once (src -> memfd page cache). True
+  zero-copy would need the producer (G42 feed ring) to allocate
+  memfd-backed buffers and pass those - a follow-up, not this phase.
+
+Phase 3b measurements (same box, ZSRV_TIME daemon marks, 8 MB rep) :
+
+- CHUNK_BEGIN : inline 9.4 / 8.6 ms -> SHM 4.8 / 5.0 ms (~45% off).
+- 20 MB rep : inline 17.5-28.8 ms -> SHM 11.1-11.4 ms ; session total
+  27.2-58.6 ms -> 26.9-32.0 ms.
+- NEXT_BLOCK aggregate unchanged (7.7-7.9 ms / 153 blocks) : the
+  staging reads simply come from the mapping now - no regression.
+- Sync mode with ZSRV_SHM_MIN=0 (153 x 128 KB memfd messages) : 80.1 ms
+  vs 32.6 ms local drive - the per-message memfd syscalls and first-touch
+  faults do not pay at block size, which is why the 256 KB default
+  threshold keeps the sync path inline.
+
+Phase 3b verification (all bit-identity or contract checks) :
+
+- gpu_mf_probe vs gpu_mf_local, chunk and sync modes, random and
+  repeated 20 MB inputs, SHM forced on (ZSRV_SHM_MIN=0 for sync) :
+  PASS, sequences bit-identical ; probe logs "N shm messages".
+- Library matrix (4 contents x 3 levels, local GPU vs remote SHM vs
+  round-trip decode) : 12/12 identical.
+- G5 suite with the daemon env (remote SHM path) : 36/36 (4 s).
+- 256 MB rep (/tmp/g32_rep256m.bin) : local == remote(SHM) == the
+  documented reference md5 c51a6bff590dd33be9c87f2a80e1567e.
+- Keep-alive / orphan contracts under 65 sessions (126 SHM chunks
+  served) : MF_CREATE reuse and orphan release both log correctly, no
+  EBUSY, no fd leaks (stray-fd close path exercised by the probe's
+  inline runs against the same daemon).
+
 Phase 3 remaining (not started) :
 
-- 3b : shared-memory zero-copy for the CHUNK_BEGIN / MF_BLOCK payloads.
-  The 8 MB CHUNK_BEGIN (20.8 ms : socket transfer plus the copy into
-  g_chunkBuf) is now the dominant server cost at large inputs. A memfd
-  passed over SCM_RIGHTS would let the daemon map the client's chunk in
-  place.
 - 3c : multi-client (threaded daemon or a session queue ; G8's one-MF
   rule means concurrent sessions need either a queue or N match
   finders).
+- 3d (optional, from 3b) : make the producer's chunk buffers
+  memfd-backed (G42 feed ring) so the client-side copy disappears too -
+  true end-to-end zero-copy.
 - The retained match finder holds its device buffers for the daemon's
   lifetime (~tens of MB of VRAM). Fine for the explicit-start POC
   daemon ; an idle-free timeout would be polite on a shared machine.

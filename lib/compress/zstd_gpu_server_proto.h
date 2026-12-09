@@ -71,6 +71,39 @@ typedef struct {
 #define ZSRV_TAG_MF_RESET      14u /* c->d : len 0                          -> OK | ERR */
 #define ZSRV_TAG_MF_FREE       15u /* c->d : len 0                          -> OK | ERR */
 
+/* ---- shared-memory chunk payload (G43 phase 3b) ----
+ * Same shape as the inline tags above, but the chunk / block bytes are NOT
+ * in the message payload : the client puts them in a memfd and passes the fd
+ * over SCM_RIGHTS in the same sendmsg that carries the 8-byte u64 srcSize
+ * payload. The daemon maps the memfd read-only and uses that pointer as the
+ * match finder's src, so an 8 MB chunk crosses the socket as 32 bytes instead
+ * of 8 MB (the 20.8 ms CHUNK_BEGIN of the phase-3a measurement was almost all
+ * socket transfer + the daemon-side copy). The fd travels with the first
+ * recvmsg that consumes the sendmsg's bytes ; the daemon therefore reads the
+ * message header with recvmsg (control buffer) and the 8-byte payload with a
+ * plain read. Lifetime : the daemon keeps the mapping until the next
+ * CHUNK_BEGIN (either kind), MF_FREE, or session end - the match finder reads
+ * the chunk during per-block staging (ZSTD_gpuBatch_addBlock), so it must
+ * outlive the CHUNK_BEGIN call, exactly like the inline g_chunkBuf. */
+#define ZSRV_TAG_MF_CHUNK_BEGIN_SHM 16u /* c->d : u64 srcSize + SCM_RIGHTS memfd -> OK | ERR */
+#define ZSRV_TAG_MF_BLOCK_SHM       17u /* c->d : u64 srcSize + SCM_RIGHTS memfd -> SEQS | ERR */
+
+/* ---- capabilities (G43 phase 3b) ----
+ * The daemon advertises what it supports in the MF_CREATE OK reply : a u64
+ * bitmask when the OK payload length is 8, or an empty OK (caps = 0) for an
+ * older daemon that does not know the concept. A client only uses a feature
+ * the daemon advertised, so a new client against an old daemon degrades to the
+ * inline path instead of failing, and an old client ignores the extra OK bytes
+ * (it reads exactly h.length of them). */
+#define ZSRV_CAP_SHM (1ull << 0)  /* daemon accepts ZSRV_TAG_MF_*_SHM (memfd over SCM_RIGHTS) */
+
+/* Client-side default : the SHM path carries payloads at or above this size ;
+ * below it the inline socket path is cheaper (the memfd syscalls and first-touch
+ * page faults do not pay for themselves on a few KB). Overridable with the
+ * ZSRV_SHM_MIN environment variable ; ZSRV_SHM=0 disables the SHM path entirely
+ * (an A/B control against the inline path). */
+#define ZSRV_SHM_MIN_DEFAULT ((uint64_t)256 << 10)
+
 /* ---- results ---- */
 #define ZSRV_TAG_OK           20u /* d->c : len 0                          */
 #define ZSRV_TAG_ERR          21u /* d->c : i64 code (zstd error bit pattern, or a ZSRV_E* below) */
