@@ -82,12 +82,20 @@ int ZSTD_gpuMfRemote_wanted(void)
 
 static uint64_t g_caps   = 0;                  /* daemon capability bitmask */
 static int      g_shmOn  = 1;                  /* ZSRV_SHM client gate */
+static int      g_borrowOn = 1;                /* ZSRV_BORROW client gate (3d) */
 static uint64_t g_shmMin = ZSRV_SHM_MIN_DEFAULT;
 
 static void remote_init_shm_gates(void)
 {
     char const* const e = getenv("ZSRV_SHM");
     g_shmOn = (e != NULL && e[0] == '0') ? 0 : 1;
+    {
+        /* G43 phase 3d : ZSRV_BORROW=0 keeps the phase-3b copy path even for
+         * registered feed-ring buffers (A/B control against the zero-copy
+         * borrow path ; the daemon side is identical either way). */
+        char const* const b = getenv("ZSRV_BORROW");
+        g_borrowOn = (b != NULL && b[0] == '0') ? 0 : 1;
+    }
     {
         char const* const m = getenv("ZSRV_SHM_MIN");
         if (m != NULL && m[0] != '\0') {
@@ -153,6 +161,51 @@ static int remote_send_shm(int fd, uint32_t tag, const void* data, uint64_t leng
     /* 32 bytes on an AF_UNIX stream never partially send in practice ; a
      * short write here means the socket is in trouble -> transport error. */
     if (w != (ssize_t)(sizeof(h) + sizeof(length))) return -1;
+    return 0;
+}
+
+/* G43 phase 3d : borrow an ALREADY-EXISTING memfd (a registered feed-ring
+ * buffer) instead of copying into a fresh one. Wire shape as remote_send_shm :
+ * [header][u64 length] with the fd attached over SCM_RIGHTS - plus a second
+ * u64 offset when offset != 0 (the daemon advertised ZSRV_CAP_SHM_OFF ; the
+ * caller gates that). The ring owns @memfd : it stays open until the ring
+ * stops, and the daemon's received SCM_RIGHTS reference is independent, so
+ * this function must NOT close it. */
+static int remote_send_shm_borrow(int fd, uint32_t tag, int memfd,
+                                  uint64_t offset, uint64_t length)
+{
+    uint64_t payload[2];
+    zsrv_msg_t h;
+    struct msghdr mh;
+    struct cmsghdr* cm;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    struct iovec iov[2];
+    size_t const plen = (offset != 0) ? sizeof(payload) : sizeof(uint64_t);
+    ssize_t w;
+    payload[0] = length;
+    if (offset != 0) payload[1] = offset;
+    memset(&h, 0, sizeof(h));
+    h.magic   = ZSRV_MAGIC;
+    h.version = ZSRV_PROTO_VERSION;
+    h.tag     = tag;
+    h.length  = plen;
+    memset(&mh, 0, sizeof(mh));
+    iov[0].iov_base = &h;
+    iov[0].iov_len  = sizeof(h);
+    iov[1].iov_base = payload;
+    iov[1].iov_len  = plen;
+    mh.msg_iov = iov;
+    mh.msg_iovlen = 2;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+    cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type  = SCM_RIGHTS;
+    cm->cmsg_len   = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &memfd, sizeof(memfd));
+    w = sendmsg(fd, &mh, MSG_NOSIGNAL);
+    /* no close(memfd) : the ring owns it (see above) */
+    if (w != (ssize_t)(sizeof(h) + plen)) return -1;
     return 0;
 }
 #endif /* ZSRV_HAVE_MEMFD */
@@ -380,6 +433,20 @@ size_t ZSTD_gpuMfRemote_chunkBegin(ZSTD_GpuMatchFinder* gpuMF,
         uint32_t replyTag;
 #ifdef ZSRV_HAVE_MEMFD
         if (remote_shm_wanted((uint64_t)srcSize)) {
+            /* G43 phase 3d : a registered feed-ring buffer is handed over
+             * as-is : the daemon mmaps the reader's own pages. A chunk always
+             * starts at offset 0 of its ring slot, so no CAP_SHM_OFF needed
+             * here ; anything else (non-ring src, borrow gated off, lookup
+             * miss) keeps the phase-3b copy path. */
+            size_t ringOff = 0;
+            int const ringFd = g_borrowOn ? ZSTD_gpuRing_lookup(src, (size_t)srcSize, &ringOff) : -1;
+            if (ringFd >= 0 && ringOff == 0) {
+                if (remote_send_shm_borrow(gpuMF->remoteFd, ZSRV_TAG_MF_CHUNK_BEGIN_SHM,
+                                           ringFd, 0, (uint64_t)srcSize))
+                    return ERROR(GPU_serverUnreachable);
+                replyTag = remote_recv(gpuMF->remoteFd, &code);
+                return remote_map_reply(replyTag, code);
+            }
             if (remote_send_shm(gpuMF->remoteFd, ZSRV_TAG_MF_CHUNK_BEGIN_SHM,
                                 src, (uint64_t)srcSize))
                 return ERROR(GPU_serverUnreachable);
@@ -421,6 +488,18 @@ size_t ZSTD_gpuMfRemote_block(ZSTD_GpuMatchFinder* gpuMF,
     {
 #ifdef ZSRV_HAVE_MEMFD
         if (remote_shm_wanted((uint64_t)srcSize)) {
+            /* G43 phase 3d : sync-path blocks live INSIDE ring slots at a
+             * non-zero offset ; borrowing needs the daemon's ZSRV_CAP_SHM_OFF
+             * (16-byte payload). Offset 0 borrows against any SHM daemon ;
+             * everything else keeps the copy path. */
+            size_t ringOff = 0;
+            int const ringFd = g_borrowOn ? ZSTD_gpuRing_lookup(src, (size_t)srcSize, &ringOff) : -1;
+            if (ringFd >= 0 && (ringOff == 0 || (g_caps & ZSRV_CAP_SHM_OFF) != 0)) {
+                if (remote_send_shm_borrow(gpuMF->remoteFd, ZSRV_TAG_MF_BLOCK_SHM,
+                                           ringFd, ringOff, (uint64_t)srcSize))
+                    return ERROR(GPU_serverUnreachable);
+                return remote_recv_seqs(gpuMF->remoteFd, dst, dstCapacity);
+            }
             if (remote_send_shm(gpuMF->remoteFd, ZSRV_TAG_MF_BLOCK_SHM,
                                 src, (uint64_t)srcSize))
                 return ERROR(GPU_serverUnreachable);

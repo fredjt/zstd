@@ -1475,6 +1475,40 @@ ZSTDLIB_API size_t ZSTD_CCtx_setGpuNextInput(ZSTD_CCtx* zc,
 }
 #endif
 
+/* ZSTD_gpuRing_* (GPU POC, G43 phase 3d)
+ * Memfd-backed feed-ring buffers for the persistent-GPU-server transport.
+ * A caller that feeds compression from a ring of reusable buffers (the CLI's
+ * --gpu prefetch ring) allocates them with ZSTD_gpuRing_alloc() instead of
+ * malloc() : each buffer becomes a mapping of its own memfd, registered in
+ * the library. When the daemon-served path then sends such a buffer, the
+ * transport passes the ring's own fd over SCM_RIGHTS and the daemon mmaps
+ * the very pages the producer filled - the chunk crosses the socket as a
+ * 32-byte message instead of being memcpy'd into a fresh memfd first.
+ * ZSTD_gpuRing_lookup() is the transport-side half (pointer -> fd+offset);
+ * ZSTD_gpuRing_release() unregisters and frees one buffer.
+ * Outside Linux (no memfd) alloc fails and lookup always misses, so callers
+ * keep their plain-malloc / copy-path behaviour. Not a stable API.
+ * Threading : call all three from the thread that drives compression ; the
+ * registry is lock-free (the GPU path is single-threaded per process). */
+#if defined(__cplusplus)
+extern "C" {
+#endif
+/* Allocate a cap-byte memfd-backed buffer and register it.
+ * @return : 0 on success (*outBuf set, registered), -1 on any failure
+ *           (*outBuf untouched ; the caller falls back to malloc()). */
+ZSTDLIB_API int ZSTD_gpuRing_alloc(size_t cap, void** outBuf);
+/* Release one buffer allocated by ZSTD_gpuRing_alloc() (unregister,
+ * munmap, close). @return : 1 if @buf was a registered ring buffer (now
+ * released), 0 if it is unknown here (the caller frees it itself). */
+ZSTDLIB_API int ZSTD_gpuRing_release(void* buf);
+/* Look up the ring buffer holding [@ptr, @ptr+@length).
+ * @return : the buffer's memfd, and *outOffset = @ptr - buffer base,
+ *           or -1 when @ptr is not (fully) inside a registered buffer. */
+ZSTDLIB_API int ZSTD_gpuRing_lookup(const void* ptr, size_t length, size_t* outOffset);
+#if defined(__cplusplus)
+}
+#endif
+
 #endif  /* ZSTD_H_235446 */
 
 

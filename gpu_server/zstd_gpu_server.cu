@@ -208,6 +208,50 @@ static void zsrv_sess_shm_release(zsrv_session_t* S)
     if (S->shmFd >= 0) { close(S->shmFd); S->shmFd = -1; }
 }
 
+/* G43 phase 3d : map [offset, offset+srcSize) of a received memfd read-only.
+ * The mapping length is rounded up to a page and may extend past the file's
+ * end (the kernel zero-fills the tail page ; nothing beyond offset+srcSize
+ * is ever read - the caller has fstat-validated the range). Returns NULL
+ * when srcSize == 0 (the caller uses the empty-byte stand-in), MAP_FAILED on
+ * error. *outMapLen receives the length for the matching munmap. With a
+ * borrowed feed-ring fd (3d) the mapping is over the client's OWN pages :
+ * the client may refill the memfd afterwards, but only after the daemon has
+ * staged every block that reads it (the ring protocol guarantees that). */
+static void* zsrv_shm_map(int fd, uint64_t offset, uint64_t srcSize, size_t* outMapLen)
+{
+    size_t const page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t len;
+    void* map;
+    *outMapLen = 0;
+    if (srcSize == 0) return NULL;
+    len = (size_t)(((offset + srcSize) + page - 1) / page * page);
+    map = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) return MAP_FAILED;
+    *outMapLen = len;
+    return map;
+}
+
+/* G43 phase 3d : parse a *_SHM payload - u64 srcSize, plus u64 offset when
+ * the message carries 16 bytes (a client only sends those against a daemon
+ * that advertised ZSRV_CAP_SHM_OFF). @return : 0 on success, else the error
+ * code to send (framing error - the session loop treats it like a bad
+ * length : ERR then disconnect, as before 3d). */
+static int zsrv_shm_parse_payload(const unsigned char* payload, uint64_t hLength,
+                                  uint64_t* outSrcSize, uint64_t* outOffset)
+{
+    if (hLength == sizeof(uint64_t)) {
+        memcpy(outSrcSize, payload, sizeof(uint64_t));
+        *outOffset = 0;
+        return 0;
+    }
+    if (hLength == 2 * sizeof(uint64_t)) {
+        memcpy(outSrcSize, payload, sizeof(uint64_t));
+        memcpy(outOffset, payload + sizeof(uint64_t), sizeof(uint64_t));
+        return 0;
+    }
+    return ZSRV_EPROTOCOL;
+}
+
 static void zsrv_sess_free(zsrv_session_t* S)
 {
     zsrv_sess_shm_release(S);
@@ -684,8 +728,10 @@ static void zsrv_session_run(zsrv_session_t* S)
                     }
                     if (g_timeLog) ZSRV_T_MARK(S, reused ? "MF_CREATE done (reuse)" : "MF_CREATE done");
                     /* G43 phase 3b : advertise capabilities (SHM chunk payloads).
-                     * An older client reads the 8 bytes and ignores them. */
-                    zsrv_send_ok_caps(c, g_shmSupported ? ZSRV_CAP_SHM : 0);
+                     * An older client reads the 8 bytes and ignores them.
+                     * G43 phase 3d : + ZSRV_CAP_SHM_OFF (16-byte payload with a
+                     * u64 offset, for sync-path blocks inside ring slots). */
+                    zsrv_send_ok_caps(c, g_shmSupported ? (ZSRV_CAP_SHM | ZSRV_CAP_SHM_OFF) : 0);
                 }
             }
             break;
@@ -729,11 +775,18 @@ static void zsrv_session_run(zsrv_session_t* S)
         case ZSRV_TAG_MF_CHUNK_BEGIN_SHM: {
             if (!g_shmSupported) { zsrv_send_err(c, ZSRV_EPROTOCOL); if (recvFd >= 0) close(recvFd); break; }
             if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); if (recvFd >= 0) close(recvFd); break; }
-            if (h.length != sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); if (recvFd >= 0) close(recvFd); return; }
             if (recvFd < 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); break; }   /* no fd attached */
             {
-                uint64_t srcSize;
-                memcpy(&srcSize, payload, sizeof(srcSize));
+                uint64_t srcSize = 0, offset = 0;
+                /* G43 phase 3d : 8-byte payload (offset 0) or 16-byte one ;
+                 * a chunk always starts at offset 0 of its memfd (a ring
+                 * slot holds exactly one chunk), so a non-zero offset here
+                 * is a protocol violation. Framing errors keep the pre-3d
+                 * treatment : ERR then disconnect. */
+                if (zsrv_shm_parse_payload(payload, h.length, &srcSize, &offset) != 0
+                    || offset != 0) {
+                    zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return;
+                }
                 if (srcSize > ZSRV_MAX_PAYLOAD) {
                     zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return;
                 }
@@ -744,19 +797,17 @@ static void zsrv_session_run(zsrv_session_t* S)
                         zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); break;
                     }
                 }
-                void* map = NULL;
-                if (srcSize > 0) {
-                    map = mmap(NULL, (size_t)srcSize, PROT_READ, MAP_PRIVATE, recvFd, 0);
-                    if (map == MAP_FAILED) {
-                        fprintf(stderr, "zstd-gpu-server: [s%d] CHUNK_BEGIN_SHM mmap failed : %s\n", S->id, strerror(errno));
-                        zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
-                    }
+                size_t mapLen = 0;
+                void* map = zsrv_shm_map(recvFd, offset, srcSize, &mapLen);
+                if (map == MAP_FAILED) {
+                    fprintf(stderr, "zstd-gpu-server: [s%d] CHUNK_BEGIN_SHM mmap failed : %s\n", S->id, strerror(errno));
+                    zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
                 }
                 void* const src = map ? map : (void*)&g_emptyByte;
                 size_t const err = ZSTD_gpuChunk_begin(g_mf, src, (size_t)srcSize);
                 if (g_timeLog) ZSRV_T_MARK(S, "MF_CHUNK_BEGIN_SHM done");
                 if (err) {
-                    if (map) munmap(map, (size_t)srcSize);
+                    if (map) munmap(map, mapLen);
                     close(recvFd);
                     zsrv_send_err(c, zsrv_err_code(err));
                     break;
@@ -766,7 +817,7 @@ static void zsrv_session_run(zsrv_session_t* S)
                  * new chunk after the previous one's last block was served). */
                 zsrv_sess_shm_release(S);
                 S->shmMap = map;
-                S->shmLen = (size_t)srcSize;
+                S->shmLen = mapLen;   /* G43 3d : the rounded mapping length */
                 S->shmFd = recvFd;
                 recvFd = -1;   /* consumed */
                 zsrv_send_ok(c);
@@ -777,33 +828,38 @@ static void zsrv_session_run(zsrv_session_t* S)
         case ZSRV_TAG_MF_BLOCK_SHM: {
             if (!g_shmSupported) { zsrv_send_err(c, ZSRV_EPROTOCOL); if (recvFd >= 0) close(recvFd); break; }
             if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); if (recvFd >= 0) close(recvFd); break; }
-            if (h.length != sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); if (recvFd >= 0) close(recvFd); return; }
             if (recvFd < 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); break; }
             {
-                uint64_t srcSize;
-                memcpy(&srcSize, payload, sizeof(srcSize));
-                if (srcSize > ZSRV_MAX_PAYLOAD) {
+                uint64_t srcSize = 0, offset = 0;
+                /* G43 phase 3d : 8-byte payload (offset 0) or 16-byte one
+                 * with the block's offset inside the memfd - sync-path
+                 * blocks live mid-ring-slot, so this is where borrowing a
+                 * feed-ring buffer needs the offset. */
+                if (zsrv_shm_parse_payload(payload, h.length, &srcSize, &offset) != 0) {
+                    zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return;
+                }
+                if (srcSize > ZSRV_MAX_PAYLOAD || offset > ZSRV_MAX_PAYLOAD) {
                     zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return;
                 }
                 {
                     struct stat st;
-                    if (fstat(recvFd, &st) != 0 || (uint64_t)st.st_size < srcSize) {
+                    if (fstat(recvFd, &st) != 0 ||
+                        (uint64_t)st.st_size < offset + srcSize) {
+                        fprintf(stderr, "zstd-gpu-server: [s%d] MF_BLOCK_SHM memfd too small (offset+size past EOF)\n", S->id);
                         zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); break;
                     }
                 }
-                void* map = NULL;
-                if (srcSize > 0) {
-                    map = mmap(NULL, (size_t)srcSize, PROT_READ, MAP_PRIVATE, recvFd, 0);
-                    if (map == MAP_FAILED) {
-                        zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
-                    }
+                size_t mapLen = 0;
+                void* map = zsrv_shm_map(recvFd, offset, srcSize, &mapLen);
+                if (map == MAP_FAILED) {
+                    zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
                 }
-                void* const src = map ? map : (void*)&g_emptyByte;
+                void* const src = map ? (void*)((char*)map + offset) : (void*)&g_emptyByte;
                 if (!S->seqBuf) {
                     S->seqBuf = (ZSTD_GpuSequence*)malloc(
                         ZSTD_GPU_MAX_SEQUENCES * sizeof(ZSTD_GpuSequence));
                     if (!S->seqBuf) {
-                        if (map) munmap(map, (size_t)srcSize);
+                        if (map) munmap(map, mapLen);
                         zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
                     }
                 }
@@ -815,7 +871,7 @@ static void zsrv_session_run(zsrv_session_t* S)
                     size_t const nb = ZSTD_compressBlock_gpu(
                         g_mf, (ZSTD_Sequence*)S->seqBuf, ZSTD_GPU_MAX_SEQUENCES,
                         src, (size_t)srcSize, rep, rep);
-                    if (map) munmap(map, (size_t)srcSize);
+                    if (map) munmap(map, mapLen);
                     close(recvFd);
                     recvFd = -1;
                     if (ZSTD_isError(nb)) zsrv_send_err(c, zsrv_err_code(nb));

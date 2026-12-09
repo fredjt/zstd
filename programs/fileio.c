@@ -455,6 +455,8 @@ typedef struct {
     int      ready[FIO_PF_MAXBUF];  /* G35b : 1 once loaded[i] is final and the bytes are stable (atomic) */
     int      eof;             /* reader saw a short read / EOF */
     int      readErr;         /* reader saw ferror() */
+    int      shmSlots;        /* G43 3d : slots allocated memfd-backed (registered
+                               * for the daemon transport's zero-copy borrow) */
 } FIO_FeedPrefetcher;
 
 static void* FIO_FeedPrefetcher_thread(void* arg)
@@ -525,6 +527,17 @@ static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t ca
     pf->kickTo = (long long)d - 1;
     pf->doneSeq = -1;
     for (j = 0; j < d; j++) {
+        /* G43 phase 3d : a memfd-backed slot when the library can give us
+         * one (ZSTD_gpuRing_alloc registers it, so the remote transport can
+         * hand the daemon the ring's own pages - no per-chunk copy) ; plain
+         * malloc otherwise. To the reader thread and the compress loop both
+         * shapes are ordinary readable/writable buffers. */
+        void* ringBuf = NULL;
+        if (ZSTD_gpuRing_alloc(cap, &ringBuf) == 0) {
+            pf->buf[j] = (U8*)ringBuf;
+            pf->shmSlots++;
+            continue;
+        }
         pf->buf[j] = (U8*)malloc(cap);
         if (pf->buf[j] == NULL)
             goto _end;
@@ -550,7 +563,9 @@ _end_mutex:
     pthread_mutex_destroy(&(pf->mx));
 _end:
     for (j = 0; j < pf->depth; j++) {
-        free(pf->buf[j]);
+        /* registered memfd slots release themselves (unregister+munmap+close) */
+        if (!ZSTD_gpuRing_release((void*)pf->buf[j]))
+            free(pf->buf[j]);
         pf->buf[j] = NULL;
     }
     return 0;
@@ -619,7 +634,12 @@ static void FIO_FeedPrefetcher_stop(FIO_FeedPrefetcher* pf)
     pthread_cond_destroy(&(pf->cvReady));
     pthread_mutex_destroy(&(pf->mx));
     for (j = 0; j < pf->depth; j++) {
-        free(pf->buf[j]);
+        /* G43 3d : memfd-backed slots go through the registry's release ;
+         * malloc'd ones (and NULLs) through free(). The daemon may still
+         * hold a mapping of a released slot - its SCM_RIGHTS reference and
+         * mapping keep the memfd alive ; it never reads consumed bytes. */
+        if (!ZSTD_gpuRing_release((void*)pf->buf[j]))
+            free(pf->buf[j]);
         pf->buf[j] = NULL;
     }
     pf->thStarted = 0;
@@ -2236,8 +2256,9 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
              * the prefetcher's buffers die with this call's stack frame). */
             ZSTD_CCtx_setGpuNextInput(ress->cctx, NULL, 0, NULL, NULL);
         }
-        DISPLAYLEVEL(6, "gpu feed prefetch : %s, prime : %s \n",
-                    pfOn ? "on" : "off", primeOn ? "on" : "off");
+        DISPLAYLEVEL(6, "gpu feed prefetch : %s (%d/%d memfd slots), prime : %s \n",
+                    pfOn ? "on" : "off", pfOn ? pf.shmSlots : 0, pfOn ? pf.depth : 0,
+                    primeOn ? "on" : "off");
     }
 #endif
 

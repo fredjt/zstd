@@ -99,7 +99,13 @@ typedef struct {
  * the chunk during per-block staging (ZSTD_gpuBatch_addBlock), so it must
  * outlive the CHUNK_BEGIN call, exactly like the inline g_chunkBuf. */
 #define ZSRV_TAG_MF_CHUNK_BEGIN_SHM 16u /* c->d : u64 srcSize + SCM_RIGHTS memfd -> OK | ERR */
-#define ZSRV_TAG_MF_BLOCK_SHM       17u /* c->d : u64 srcSize + SCM_RIGHTS memfd -> SEQS | ERR */
+#define ZSRV_TAG_MF_BLOCK_SHM       17u /* c->d : u64 srcSize + SCM_RIGHTS memfd -> SEQS | ERR
+                                     * G43 phase 3d : the payload may also be
+                                     * u64 srcSize + u64 offset (16 bytes) when
+                                     * the daemon advertised ZSRV_CAP_SHM_OFF -
+                                     * the bytes then sit at [offset,
+                                     * offset+srcSize) of the memfd. An 8-byte
+                                     * payload means offset 0. */
 
 /* ---- capabilities (G43 phase 3b) ----
  * The daemon advertises what it supports in the MF_CREATE OK reply : a u64
@@ -109,6 +115,11 @@ typedef struct {
  * inline path instead of failing, and an old client ignores the extra OK bytes
  * (it reads exactly h.length of them). */
 #define ZSRV_CAP_SHM (1ull << 0)  /* daemon accepts ZSRV_TAG_MF_*_SHM (memfd over SCM_RIGHTS) */
+#define ZSRV_CAP_SHM_OFF (1ull << 1) /* G43 phase 3d : the *_SHM payload may carry a
+                                      * u64 offset (16-byte payload) ; the daemon maps
+                                      * the memfd and uses map+offset as src. Without
+                                      * this cap a client must only send offset-0
+                                      * payloads (8 bytes) or copy into a fresh memfd. */
 
 /* Client-side default : the SHM path carries payloads at or above this size ;
  * below it the inline socket path is cheaper (the memfd syscalls and first-touch
@@ -116,6 +127,23 @@ typedef struct {
  * ZSRV_SHM_MIN environment variable ; ZSRV_SHM=0 disables the SHM path entirely
  * (an A/B control against the inline path). */
 #define ZSRV_SHM_MIN_DEFAULT ((uint64_t)256 << 10)
+
+/* ---- borrowed fds (G43 phase 3d) ----
+ * Phase 3b's client copied every chunk into a FRESH memfd (one 8 MB memcpy
+ * per chunk). When the source buffer is a registered feed-ring buffer
+ * (ZSTD_gpuRing_alloc in the library ; the CLI's G42 prefetch ring allocates
+ * its slots memfd-backed), the transport can instead pass the ring's OWN fd
+ * over SCM_RIGHTS : the chunk crosses to the daemon with no copy at all.
+ * Wire-identical to phase 3b - the daemon cannot tell a borrowed fd from a
+ * fresh one ; only the client's close() discipline differs (a borrowed fd
+ * stays open : the ring owns it until the ring stops, and the daemon's
+ * SCM_RIGHTS reference is independent). Safety : the daemon may still hold
+ * the mapping of an already-consumed chunk while the reader refills that
+ * ring slot, but it never READS consumed bytes again - the ring protocol
+ * authorizes a slot's refill only after the chunk that last used it has
+ * been fully served (all its blocks staged), one _next() before the slot
+ * can be picked up again. ZSRV_BORROW=0 on the client forces the phase-3b
+ * copy path (A/B control). */
 
 /* ---- results ---- */
 #define ZSRV_TAG_OK           20u /* d->c : len 0                          */
