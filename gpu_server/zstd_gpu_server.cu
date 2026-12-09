@@ -30,9 +30,27 @@
  * phase 3, keep-alive - on by default, ZSRV_KEEPALIVE=0 to disable) the
  * match finder itself is retained, so the next session with identical
  * parameters reuses it after a full fresh-state reset instead of paying
- * the create/free device-allocation storms. The daemon exits on an
- * explicit SHUTDOWN. Single-threaded in this phase : one session at a time,
- * PING waits behind an active session (multi-client is Phase 3).
+ * the create/free device-allocation storms.
+ *
+ * G43 phase 3c : multi-client. The daemon is threaded - one detached
+ * session thread per accepted connection, up to ZSRV_MAX_SESSIONS - so a
+ * PING or a SHUTDOWN no longer waits behind an active session and a
+ * client that dies mid-protocol cannot stall the daemon. G8 still allows
+ * ONE match finder in the process, so an MF_CREATE that arrives while
+ * another session owns the match finder QUEUES : the waiting session's
+ * thread blocks until the owner releases (MF_FREE, disconnect/orphan) and
+ * then proceeds with the keep-alive reuse path, exactly like the
+ * single-threaded daemon served it back-to-back. The wait is bounded by
+ * ZSRV_MF_WAITSEC (seconds, default 0 = wait as long as the owner holds
+ * it); on timeout the client gets ZSRV_EBUSY and falls back as before.
+ * A waiter whose client disconnected leaves quietly. Host-side concurrency
+ * is I/O only : the match-finder calls themselves stay single-threaded
+ * (one owner, exclusive), so the GPU pipeline sees exactly the call
+ * sequence it saw in the single-threaded daemon - bit-identity is
+ * unaffected. SHUTDOWN sweeps every live connection (shutdown(2) wakes
+ * their blocked reads), drains the session threads, then exits; active
+ * sessions are cut, and their clients fall back - an explicit shutdown is
+ * explicit.
  *
  * Design and phasing : doc/gpu_poc_notes.md, section G43.
  * The socket path defaults to /tmp/zstd_gpu_server.sock and can be
@@ -43,9 +61,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
 #include <time.h>
+#include <poll.h>     /* G43 phase 3c : is a queued MF_CREATE's client still there ? */
+#include <pthread.h>  /* G43 phase 3c : one session thread per connection */
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/mman.h>   /* G43 phase 3b : mmap the client's memfd chunk */
@@ -80,63 +101,122 @@ static long long gpu_server_run_warm_kernel(void)
 }
 
 /* ====================================================================== */
-/* Daemon-global match-finder state (G8 : one match finder per process)    */
+/* Daemon-global state                                                     */
 /* ====================================================================== */
 
+/* ---- the one match finder (G8 : one per process) ----
+ * Every field below is only read or written while g_mfLock is held. The
+ * match finder survives its owning session (keep-alive, phase 3) ; MF_FREE
+ * and the disconnect/orphan path release ownership and broadcast
+ * g_mfCond, which is what wakes the MF_CREATE waiters (phase 3c). */
 static ZSTD_GpuMatchFinder* g_mf = NULL;     /* NULL until the first session creates one */
 
 /* G43 phase 3 : keep-alive. The match finder (and its device buffers) now
  * outlives its session : MF_FREE and disconnect release ownership but
  * retain it, and the next MF_CREATE with identical parameters reuses it
- * after ZSTD_gpuMatchFinder_reset (full fresh state) instead of paying the
- * ~23 ms cudaMalloc storm (create) and the ~11-21 ms cudaFree storm (free)
- * that the ZSRV_TIME measurements showed dominating a session's
+ * after ZSTD_gpuMatchFinder_reset (full fresh state) instead of paying
+ * the ~23 ms cudaMalloc storm (create) and the ~11-21 ms cudaFree storm
+ * (free) that the ZSRV_TIME measurements showed dominating a session's
  * server-side time. Different parameters mean different pipeline geometry :
  * free + recreate. ZSRV_KEEPALIVE=0 restores the phase-2b behaviour (free
  * on MF_FREE / disconnect). */
 static ZSTD_GpuCompressionParameters g_mfParams;  /* params g_mf was created with */
 static int g_mfOwned = 0;     /* 1 while an active session owns g_mf */
-static int g_mfOwner = -1;    /* connection fd of the owning session */
+static int g_mfOwner = -1;    /* session id of the owning session, -1 when free */
 static int g_keepalive = 1;
+static pthread_mutex_t g_mfLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_mfCond;               /* CLOCK_MONOTONIC, init in main */
 
-/* Input staging. The MF keeps chunkSrc pointing into g_chunkBuf between
- * CHUNK_BEGIN and the next CHUNK_BEGIN/reset/free, so the buffer outlives
- * the call that filled it (realloc only at the next CHUNK_BEGIN, and the
- * MF never reads chunkSrc outside a staging call). */
-static unsigned char* g_chunkBuf = NULL;
-static size_t         g_chunkCap = 0;
-static unsigned char* g_blkBuf   = NULL;     /* MF_BLOCK (sync path) staging */
-static size_t         g_blkCap   = 0;
+/* G43 phase 3c : how long an MF_CREATE queues for a busy match finder, in
+ * seconds. 0 (default) = wait as long as the owner holds it - the old
+ * single-threaded daemon blocked the same way, except that now the rest of
+ * the daemon stays responsive. > 0 bounds the wait ; on timeout the client
+ * gets ZSRV_EBUSY (the library maps that to its CPU fallback). */
+static double g_mfWaitSec = 0;
 
-/* G43 phase 3b : shared-memory chunk staging. The current chunk's bytes may
- * live in a mapping of a memfd the client passed over SCM_RIGHTS instead of
- * g_chunkBuf (the MF reads chunkSrc during per-block staging, so the mapping
- * must outlive the CHUNK_BEGIN call - the same contract g_chunkBuf has).
- * At most one mapping is live : a new CHUNK_BEGIN (either kind) replaces it,
- * MF_FREE and the session end release it. ZSRV_SHM=0 turns the feature off
- * (the daemon then advertises no caps and refuses the *_SHM tags). */
-static void*  g_shmMap  = NULL;
-static size_t g_shmLen  = 0;
-static int    g_shmFd   = -1;
+/* G43 phase 3b : shared-memory chunk payloads. ZSRV_SHM=0 turns the
+ * feature off (the daemon then advertises no caps and refuses the *_SHM
+ * tags). The per-session mapping lives in zsrv_session_t. */
 static int    g_shmSupported = 1;
 static unsigned char g_emptyByte = 0;   /* valid non-NULL src for srcSize == 0 */
 
-static void zsrv_shm_release(void)
+/* Output staging helper state is per-session now (zsrv_session_t). */
+
+static volatile int g_shutdown = 0;   /* set under g_mfLock by the SHUTDOWN handler */
+static int g_srvFd = -1;              /* listener, swept on SHUTDOWN to wake accept */
+static int g_timeLog = 0;             /* ZSRV_TIME=1 : per-message marks */
+
+/* ====================================================================== */
+/* Session registry (G43 phase 3c)                                          */
+/* ====================================================================== */
+
+/* Fixed-size registry of live sessions : the SHUTDOWN sweep needs every
+ * live fd to wake it, and the drain after the sweep needs to know when the
+ * last session thread is out. A thread clears its slot on the way out ;
+ * slots are only reused once free, and a session's fd stays open for the
+ * whole session, so nothing races. */
+#define ZSRV_MAX_SESSIONS 64
+typedef struct {
+    int inUse;
+    int fd;
+    int id;
+} zsrv_slot_t;
+static zsrv_slot_t      g_sess[ZSRV_MAX_SESSIONS];
+static pthread_mutex_t  g_sessLock = PTHREAD_MUTEX_INITIALIZER;
+static int              g_nextSessId = 0;
+
+/* Per-session state. Everything the old single-threaded daemon kept in
+ * globals lived here instead : the message scratch buffers (inBuf/outBuf),
+ * the match-finder result staging (seqBuf), the chunk staging the MF reads
+ * chunkSrc from (chunkBuf inline, shmMap/shmFd via SCM_RIGHTS), and the
+ * ZSRV_TIME accumulators. Only the session that owns the match finder uses
+ * chunkBuf/blkBuf/shmMap, and ownership is exclusive, so these need no
+ * lock ; the MF slot itself is guarded by g_mfLock. */
+typedef struct zsrv_session_s {
+    int  id;        /* unique, monotonic ; log prefix and MF ownership token */
+    int  slot;      /* index in g_sess */
+    int  fd;
+    /* message scratch */
+    unsigned char* inBuf;
+    size_t         inCap;
+    unsigned char* outBuf;
+    size_t         outCap;
+    /* match-finder result staging : the largest sequence count a 128 KB
+     * block can produce is ZSTD_GPU_BLOCKSIZE/4; ZSTD_GPU_MAX_SEQUENCES is
+     * the cap the in-process wrapper itself passes. */
+    ZSTD_GpuSequence* seqBuf;
+    /* chunk staging (inline path), used only while this session owns the MF */
+    unsigned char* chunkBuf;
+    size_t         chunkCap;
+    unsigned char* blkBuf;      /* MF_BLOCK (sync path) staging */
+    size_t         blkCap;
+    /* G43 phase 3b : shm chunk staging (mapping of the client's memfd).
+     * At most one mapping is live : a new CHUNK_BEGIN (either kind)
+     * replaces it, MF_FREE and the session end release it. */
+    void*  shmMap;
+    size_t shmLen;
+    int    shmFd;
+    /* ZSRV_TIME accumulators (phase 3 prep) */
+    double   tSess, tPrev;
+    unsigned nbNext;
+    double   msNext, msNextMax;
+} zsrv_session_t;
+
+static void zsrv_sess_shm_release(zsrv_session_t* S)
 {
-    if (g_shmMap) { munmap(g_shmMap, g_shmLen); g_shmMap = NULL; g_shmLen = 0; }
-    if (g_shmFd >= 0) { close(g_shmFd); g_shmFd = -1; }
+    if (S->shmMap) { munmap(S->shmMap, S->shmLen); S->shmMap = NULL; S->shmLen = 0; }
+    if (S->shmFd >= 0) { close(S->shmFd); S->shmFd = -1; }
 }
 
-/* Output staging : nbSeq (u64) + sequences, sent as one SEQS payload. */
-static unsigned char* g_outBuf = NULL;
-static size_t         g_outCap = 0;
-
-/* Match-finder result staging : the largest sequence count a 128 KB block
- * can produce is ZSTD_GPU_BLOCKSIZE/4; ZSTD_GPU_MAX_SEQUENCES is the cap
- * the in-process wrapper itself passes (zc->seqStore.maxNbSeq is >= it). */
-static ZSTD_GpuSequence* g_seqBuf = NULL;
-
-static volatile int g_shutdown = 0;
+static void zsrv_sess_free(zsrv_session_t* S)
+{
+    zsrv_sess_shm_release(S);
+    free(S->inBuf);
+    free(S->outBuf);
+    free(S->seqBuf);
+    free(S->chunkBuf);
+    free(S->blkBuf);
+}
 
 /* ====================================================================== */
 /* Framed I/O helpers                                                      */
@@ -240,22 +320,19 @@ static int zsrv_send_err(int fd, long long code)
     return zsrv_send(fd, ZSRV_TAG_ERR, &u, sizeof(u));
 }
 
-/* Growable per-message input buffer (the daemon is single-threaded). */
-static unsigned char* g_inBuf = NULL;
-static size_t         g_inCap = 0;
-
-static int zsrv_read_payload(int fd, uint64_t length, unsigned char** out)
+/* Growable per-session message input buffer. */
+static int zsrv_read_payload(zsrv_session_t* S, uint64_t length, unsigned char** out)
 {
     *out = NULL;
     if (length > ZSRV_MAX_PAYLOAD) return -1;
-    if (length > g_inCap) {
-        free(g_inBuf);
-        g_inBuf = (unsigned char*)malloc((size_t)length);
-        if (!g_inBuf) return -1;
-        g_inCap = (size_t)length;
+    if (length > S->inCap) {
+        free(S->inBuf);
+        S->inBuf = (unsigned char*)malloc((size_t)length);
+        if (!S->inBuf) return -1;
+        S->inCap = (size_t)length;
     }
-    if (length > 0 && zsrv_read_full(fd, g_inBuf, (size_t)length)) return -1;
-    *out = g_inBuf;
+    if (length > 0 && zsrv_read_full(S->fd, S->inBuf, (size_t)length)) return -1;
+    *out = S->inBuf;
     return 0;
 }
 
@@ -278,14 +355,14 @@ static int zsrv_send_ok_caps(int fd, uint64_t caps)
 }
 
 /* Build and send a SEQS reply : u64 nbSeq + the records. */
-static int zsrv_send_seqs(int fd, uint64_t nbSeq, const ZSTD_GpuSequence* seqs)
+static int zsrv_send_seqs(zsrv_session_t* S, uint64_t nbSeq, const ZSTD_GpuSequence* seqs)
 {
     size_t const need = sizeof(uint64_t) + (size_t)nbSeq * sizeof(ZSTD_GpuSequence);
-    if (zsrv_ensure(&g_outBuf, &g_outCap, need)) return zsrv_send_err(fd, ZSRV_EINTERNAL);
-    memcpy(g_outBuf, &nbSeq, sizeof(nbSeq));
+    if (zsrv_ensure(&S->outBuf, &S->outCap, need)) return zsrv_send_err(S->fd, ZSRV_EINTERNAL);
+    memcpy(S->outBuf, &nbSeq, sizeof(nbSeq));
     if (nbSeq > 0)
-        memcpy(g_outBuf + sizeof(uint64_t), seqs, (size_t)nbSeq * sizeof(ZSTD_GpuSequence));
-    return zsrv_send(fd, ZSRV_TAG_SEQS, g_outBuf, (uint64_t)need);
+        memcpy(S->outBuf + sizeof(uint64_t), seqs, (size_t)nbSeq * sizeof(ZSTD_GpuSequence));
+    return zsrv_send(S->fd, ZSRV_TAG_SEQS, S->outBuf, (uint64_t)need);
 }
 
 /* Forward a zstd size_t error (or a ZSRV_E* daemon code) as i64. */
@@ -308,12 +385,7 @@ static long long zsrv_err_code(size_t err)
  * target, so the numbers get measured, not guessed. NEXT_BLOCK fires once
  * per block, so it is aggregated instead of logged per message ; the
  * aggregate prints when the session closes. Times are ms since daemon
- * start (monotonic). */
-static int    g_timeLog = 0;
-static double g_tSess = 0, g_tPrev = 0;
-static unsigned g_nbNext = 0;
-static double g_msNext = 0, g_msNextMax = 0;
-
+ * start (monotonic). Per-session accumulators since phase 3c (threads). */
 static double zsrv_now_ms(void)
 {
     struct timespec ts;
@@ -321,30 +393,140 @@ static double zsrv_now_ms(void)
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
 }
 
-#define ZSRV_T_MARK(name)   do { double const tN_ = zsrv_now_ms(); \
-        fprintf(stderr, "zstd-gpu-server: [t] %7.2f ms (+%7.2f) %s\n", \
-                tN_ - g_tSess, tN_ - g_tPrev, name); fflush(stderr); \
-        g_tPrev = tN_; } while (0)
+#define ZSRV_T_MARK(S_, name_)   do { double const tN_ = zsrv_now_ms(); \
+        fprintf(stderr, "zstd-gpu-server: [s%d] [t] %7.2f ms (+%7.2f) %s\n", \
+                (S_)->id, tN_ - (S_)->tSess, tN_ - (S_)->tPrev, name_); \
+        fflush(stderr); \
+        (S_)->tPrev = tN_; } while (0)
 
-/* Returns 0 : keep accepting. Returns 1 : SHUTDOWN was requested. */
-static int gpu_server_session(int c)
+/* G43 phase 3c : 1 when this session may use the match finder (owns it),
+ * 0 otherwise. The ownership fields only change under g_mfLock, and only
+ * the owning session releases them, so once this check passes the ownership
+ * cannot change under the caller : no other thread can take it (it is
+ * taken), and this thread does not release it mid-operation. */
+static int zsrv_mf_mine(zsrv_session_t* S)
 {
-    g_tSess = g_tPrev = zsrv_now_ms();
-    g_nbNext = 0; g_msNext = 0; g_msNextMax = 0;
+    int ok;
+    pthread_mutex_lock(&g_mfLock);
+    ok = (g_mf != NULL && g_mfOwned && g_mfOwner == S->id);
+    pthread_mutex_unlock(&g_mfLock);
+    return ok;
+}
+
+/* Release the match finder ownership on the session's way out (the orphan
+ * path : the client died, a protocol error ended the session, or SHUTDOWN
+ * cut it). With keep-alive (default) the match finder survives for the
+ * next session ; with ZSRV_KEEPALIVE=0 it is freed here. The session's own
+ * chunk mapping must already be gone (chunkSrc is only read while owned) ;
+ * the caller releases it before this runs, so a woken waiter can never see
+ * the MF as free while its chunkSrc still points into an unmapped buffer. */
+static void zsrv_mf_release_orphan(zsrv_session_t* S)
+{
+    pthread_mutex_lock(&g_mfLock);
+    if (g_mfOwned && g_mfOwner == S->id) {
+        g_mfOwned = 0;
+        g_mfOwner = -1;
+        pthread_cond_broadcast(&g_mfCond);   /* a queued MF_CREATE can proceed */
+        if (!g_keepalive) {
+            ZSTD_freeGpuMatchFinder(g_mf);
+            g_mf = NULL;
+            fprintf(stderr, "zstd-gpu-server: [s%d] orphaned match finder released\n", S->id);
+        } else {
+            fprintf(stderr, "zstd-gpu-server: [s%d] session ended without MF_FREE : "
+                    "match finder retained for reuse\n", S->id);
+        }
+        fflush(stderr);
+    }
+    pthread_mutex_unlock(&g_mfLock);
+}
+
+/* G43 phase 3c : sleep on g_mfCond for up to ms milliseconds. The caller
+ * holds g_mfLock (cond_timedwait releases it while sleeping). The cond is
+ * CLOCK_MONOTONIC (set up in main), so the deadline cannot jump with the
+ * wall clock. */
+static void zsrv_mf_sleep_ms(long ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_nsec += ms * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec  += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+    }
+    pthread_cond_timedwait(&g_mfCond, &g_mfLock, &ts);
+}
+
+/* G43 phase 3c : the session queue. G8 keeps ONE match finder in the
+ * daemon, so an MF_CREATE that arrives while another session owns it waits
+ * for the release instead of failing : the waiting client's request simply
+ * takes longer (the library's MF_CREATE is a blocking request/response, so
+ * its caller waits exactly like it did behind the single-threaded daemon's
+ * head-of-line block - except now the rest of the daemon stays responsive
+ * and this session can be told apart in the logs). While waiting, the
+ * client is polled for a hangup every slice (a waiter whose client died
+ * leaves quietly), and the wait ends in ZSRV_EBUSY after ZSRV_MF_WAITSEC
+ * when that is set. g_mfLock is held on entry and held (or re-taken) on
+ * every exit path ; the caller continues under the lock.
+ * Returns : 0 = the MF is free, proceed with create/reuse (lock held).
+ *           1 = timed out (EBUSY to send, lock NOT held).
+ *           2 = shutdown or the client is gone (lock NOT held, end session
+ *               quietly - no reply : the connection is torn down). */
+static int zsrv_mf_queue_wait(zsrv_session_t* S)
+{
+    double const tWait = zsrv_now_ms();
+    double const deadline = (g_mfWaitSec > 0) ? (tWait + g_mfWaitSec * 1e3) : 0;
+    for (;;) {
+        /* predicate : still owned by someone else, and not shutting down */
+        if (!g_mfOwned || g_shutdown) return 0;
+        zsrv_mf_sleep_ms(200);
+        if (g_shutdown) {
+            fprintf(stderr, "zstd-gpu-server: [s%d] MF_CREATE wait ended : "
+                    "daemon shutting down\n", S->id);
+            fflush(stderr);
+            return 2;
+        }
+        if (!g_mfOwned) return 0;
+        struct pollfd pfd;
+        pfd.fd = S->fd;
+        pfd.events = POLLHUP | POLLERR | POLLNVAL;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            fprintf(stderr, "zstd-gpu-server: [s%d] MF_CREATE wait ended : client "
+                    "hung up (revents 0x%x)\n", S->id, pfd.revents);
+            fflush(stderr);
+            return 2;   /* the waiter's client is gone : leave quietly */
+        }
+        if (deadline && zsrv_now_ms() >= deadline) return 1;
+    }
+}
+
+/* Runs one session to its end (EOF, protocol error, SHUTDOWN, or the
+ * daemon being shut down around it). Everything this function touches is
+ * per-session except the MF slot (g_mfLock) and the registry. */
+static void zsrv_session_run(zsrv_session_t* S)
+{
+    const int c = S->fd;
+    S->tSess = S->tPrev = zsrv_now_ms();
+    S->nbNext = 0; S->msNext = 0; S->msNextMax = 0;
     for (;;) {
         zsrv_msg_t h;
         unsigned char* payload = NULL;
         int recvFd = -1;   /* G43 phase 3b : SCM_RIGHTS fd, *_SHM tags only */
-        if (zsrv_recv_header(c, &h, &recvFd)) return 0;   /* EOF / error */
+        if (zsrv_recv_header(c, &h, &recvFd)) {
+            fprintf(stderr, "zstd-gpu-server: [s%d] session_run : recv failed on fd %d "
+                    "(errno %d = %s)\n", S->id, c, errno, strerror(errno));
+            fflush(stderr);
+            break;   /* EOF / error */
+        }
         if (h.magic != ZSRV_MAGIC || h.version != ZSRV_PROTO_VERSION) {
             if (recvFd >= 0) close(recvFd);
             zsrv_send_err(c, ZSRV_EPROTOCOL);
-            return 0;
+            break;
         }
-        if (zsrv_read_payload(c, h.length, &payload)) {
+        if (zsrv_read_payload(S, h.length, &payload)) {
             if (recvFd >= 0) close(recvFd);
             zsrv_send_err(c, ZSRV_EINTERNAL);
-            return 0;
+            break;
         }
         /* Only the *_SHM tags carry an fd ; close any stray one so a
          * misbehaving client cannot leak daemon fds. */
@@ -356,116 +538,183 @@ static int gpu_server_session(int c)
         switch (h.tag) {
 
         case ZSRV_TAG_PING: {
+            /* Served from any session thread : a PING no longer waits
+             * behind an active match-finder session (phase 3c). The warm
+             * kernel uses its own allocation and the default stream ; the
+             * CUDA runtime is thread-safe, and the MF owner's work runs on
+             * its own NonBlocking streams. */
             long long const result = gpu_server_run_warm_kernel();
             uint64_t u;
             memcpy(&u, &result, sizeof(u));
-            if (zsrv_send(c, ZSRV_TAG_PONG, &u, sizeof(u))) return 0;
+            if (zsrv_send(c, ZSRV_TAG_PONG, &u, sizeof(u))) return;   /* client gone */
             break;
         }
 
         case ZSRV_TAG_SHUTDOWN: {
             zsrv_send(c, ZSRV_TAG_BYE, NULL, 0);
+            /* Set the flag under g_mfLock and broadcast : every MF_CREATE
+             * waiter re-checks g_shutdown under the lock, so none can miss
+             * it. Then sweep : shutdown(2) on every live connection wakes
+             * their blocked reads/writes (they end quietly), and on the
+             * listener so accept() returns. Active sessions are CUT - an
+             * explicit shutdown is explicit ; their clients see a transport
+             * error and fall back. */
+            pthread_mutex_lock(&g_mfLock);
             g_shutdown = 1;
-            return 1;
+            pthread_cond_broadcast(&g_mfCond);
+            pthread_mutex_unlock(&g_mfLock);
+            {
+                int j;
+                pthread_mutex_lock(&g_sessLock);
+                for (j = 0; j < ZSRV_MAX_SESSIONS; j++)
+                    if (g_sess[j].inUse) shutdown(g_sess[j].fd, SHUT_RDWR);
+                pthread_mutex_unlock(&g_sessLock);
+                if (g_srvFd >= 0) shutdown(g_srvFd, SHUT_RDWR);
+            }
+            fprintf(stderr, "zstd-gpu-server: [s%d] SHUTDOWN requested\n", S->id);
+            fflush(stderr);
+            return;   /* this session's fd was swept too : it ends with the daemon */
         }
 
         case ZSRV_TAG_MF_CREATE: {
-            if (g_timeLog) ZSRV_T_MARK("recv MF_CREATE");
+            if (g_timeLog) ZSRV_T_MARK(S, "recv MF_CREATE");
             if (h.length != 6 * sizeof(uint32_t) + sizeof(uint64_t)) {
                 zsrv_send_err(c, ZSRV_EPROTOCOL);
-                return 0;
+                return;
             }
             {
                 ZSTD_GpuCompressionParameters p;
                 uint64_t srcHint;
                 memcpy(&p, payload, sizeof(p));
                 memcpy(&srcHint, payload + sizeof(p), sizeof(srcHint));
-                if (g_mf != NULL && g_mfOwned && g_mfOwner != c) {
-                    /* G8 : another active session owns the match finder. */
-                    fprintf(stderr, "zstd-gpu-server: MF_CREATE refused : match finder already owned\n");
-                    zsrv_send_err(c, ZSRV_EBUSY);
-                    break;
+
+                pthread_mutex_lock(&g_mfLock);
+                /* Malformed : the protocol creates the match finder once
+                 * per session. Refuse BEFORE queueing - a session that
+                 * already owns the MF would otherwise wait for a release
+                 * only it can perform. (The single-threaded daemon leaked
+                 * the first match finder here ; this ends the session.) */
+                if (g_mfOwned && g_mfOwner == S->id) {
+                    pthread_mutex_unlock(&g_mfLock);
+                    fprintf(stderr, "zstd-gpu-server: [s%d] MF_CREATE refused : session already "
+                            "owns the match finder\n", S->id);
+                    zsrv_send_err(c, ZSRV_EPROTOCOL);
+                    return;
                 }
-                int reused = 0;
-                if (g_mf != NULL && !g_mfOwned) {
-                    /* G43 phase 3 : keep-alive reuse. The match finder
-                     * survived its last session ; identical parameters ->
-                     * full fresh-state reset and reuse (the reset restores
-                     * everything ZSTD_createGpuMatchFinder leaves zeroed,
-                     * so the sequences are those of a fresh match finder).
-                     * Different parameters -> the pipeline geometry differs
-                     * : free and recreate. */
-                    if (g_keepalive && memcmp(&p, &g_mfParams, sizeof(p)) == 0) {
-                        size_t const rerr = ZSTD_gpuMatchFinder_reset(g_mf);
-                        if (rerr) {
-                            fprintf(stderr, "zstd-gpu-server: keep-alive reset failed : %zdu - recreating\n", rerr);
+                /* G43 phase 3c : the session queue. G8 allows ONE match
+                 * finder in the process, so a session that finds the MF
+                 * owned by another waits for the release instead of being
+                 * refused (the old single-threaded daemon made it wait by
+                 * construction ; refusing with EBUSY here would push the
+                 * client to the CPU match finder for its whole run, which
+                 * is strictly worse than the wait for anything shorter
+                 * than the owner's remaining session). */
+                double const tQ = zsrv_now_ms();
+                int const queue = zsrv_mf_queue_wait(S);
+                if (queue == 2) {   /* shutdown or client gone */
+                    pthread_mutex_unlock(&g_mfLock);
+                    return;
+                }
+                if (queue == 1) {   /* ZSRV_MF_WAITSEC elapsed : the old EBUSY */
+                    pthread_mutex_unlock(&g_mfLock);
+                    fprintf(stderr, "zstd-gpu-server: [s%d] MF_CREATE refused : match finder "
+                            "still owned after %.0f s (ZSRV_MF_WAITSEC)\n",
+                            S->id, g_mfWaitSec);
+                    zsrv_send_err(c, ZSRV_EBUSY);
+                    break;   /* session continues, as the old EBUSY did */
+                }
+                {
+                    double const tCreate = zsrv_now_ms();
+                    int reused = 0;
+                    if (g_mf != NULL && !g_mfOwned) {
+                        /* G43 phase 3 : keep-alive reuse. The match finder
+                         * survived its last session ; identical parameters ->
+                         * full fresh-state reset and reuse (the reset restores
+                         * everything ZSTD_createGpuMatchFinder leaves zeroed,
+                         * so the sequences are those of a fresh match finder).
+                         * Different parameters -> the pipeline geometry differs
+                         * : free and recreate. */
+                        if (g_keepalive && memcmp(&p, &g_mfParams, sizeof(p)) == 0) {
+                            size_t const rerr = ZSTD_gpuMatchFinder_reset(g_mf);
+                            if (rerr) {
+                                fprintf(stderr, "zstd-gpu-server: [s%d] keep-alive reset failed : %zdu - recreating\n", S->id, rerr);
+                                ZSTD_freeGpuMatchFinder(g_mf);
+                                g_mf = NULL;
+                            } else {
+                                reused = 1;
+                            }
+                        }
+                        if (!reused && g_mf != NULL) {
+                            fprintf(stderr,
+                                    "zstd-gpu-server: [s%d] parameters changed (hashLog %u->%u, minMatch %u->%u, strategy %u->%u, windowLog %u->%u) : recreating match finder\n",
+                                    S->id,
+                                    g_mfParams.hashLog, p.hashLog,
+                                    g_mfParams.minMatch, p.minMatch,
+                                    g_mfParams.strategy, p.strategy,
+                                    g_mfParams.windowLog, p.windowLog);
                             ZSTD_freeGpuMatchFinder(g_mf);
                             g_mf = NULL;
-                        } else {
-                            reused = 1;
                         }
                     }
-                    if (!reused && g_mf != NULL) {
-                        fprintf(stderr,
-                                "zstd-gpu-server: parameters changed (hashLog %u->%u, minMatch %u->%u, strategy %u->%u, windowLog %u->%u) : recreating match finder\n",
-                                g_mfParams.hashLog, p.hashLog,
-                                g_mfParams.minMatch, p.minMatch,
-                                g_mfParams.strategy, p.strategy,
-                                g_mfParams.windowLog, p.windowLog);
-                        ZSTD_freeGpuMatchFinder(g_mf);
-                        g_mf = NULL;
+                    if (!reused) {
+                        ZSTD_GpuMatchFinder* mf = NULL;
+                        size_t const err = ZSTD_createGpuMatchFinder(&mf, &p, (size_t)srcHint);
+                        if (err) {
+                            fprintf(stderr, "zstd-gpu-server: [s%d] MF_CREATE failed : %zdu\n", S->id, err);
+                            pthread_mutex_unlock(&g_mfLock);
+                            zsrv_send_err(c, zsrv_err_code(err));
+                            break;
+                        }
+                        g_mf = mf;
+                        g_mfParams = p;
+                        fprintf(stderr, "zstd-gpu-server: [s%d] match finder created "
+                                "(hashLog %u, minMatch %u, strategy %u, windowLog %u)\n",
+                                S->id, p.hashLog, p.minMatch, p.strategy, p.windowLog);
+                    } else {
+                        fprintf(stderr, "zstd-gpu-server: [s%d] match finder reused (keep-alive)\n", S->id);
                     }
-                }
-                if (!reused) {
-                    ZSTD_GpuMatchFinder* mf = NULL;
-                    size_t const err = ZSTD_createGpuMatchFinder(&mf, &p, (size_t)srcHint);
-                    if (err) {
-                        fprintf(stderr, "zstd-gpu-server: MF_CREATE failed : %zdu\n", err);
-                        zsrv_send_err(c, zsrv_err_code(err));
-                        break;
+                    g_mfOwned = 1;
+                    g_mfOwner = S->id;
+                    pthread_mutex_unlock(&g_mfLock);
+                    {
+                        double const waited = tCreate - tQ;
+                        if (waited >= 1.0)
+                            fprintf(stderr, "zstd-gpu-server: [s%d] MF_CREATE queued %6.2f ms "
+                                    "(waited for the match finder)\n", S->id, waited);
                     }
-                    g_mf = mf;
-                    g_mfParams = p;
-                    fprintf(stderr, "zstd-gpu-server: match finder created "
-                            "(hashLog %u, minMatch %u, strategy %u, windowLog %u)\n",
-                            p.hashLog, p.minMatch, p.strategy, p.windowLog);
-                } else {
-                    fprintf(stderr, "zstd-gpu-server: match finder reused (keep-alive)\n");
+                    if (g_timeLog) ZSRV_T_MARK(S, reused ? "MF_CREATE done (reuse)" : "MF_CREATE done");
+                    /* G43 phase 3b : advertise capabilities (SHM chunk payloads).
+                     * An older client reads the 8 bytes and ignores them. */
+                    zsrv_send_ok_caps(c, g_shmSupported ? ZSRV_CAP_SHM : 0);
                 }
-                g_mfOwned = 1;
-                g_mfOwner = c;
-                if (g_timeLog) ZSRV_T_MARK(reused ? "MF_CREATE done (reuse)" : "MF_CREATE done");
-                /* G43 phase 3b : advertise capabilities (SHM chunk payloads).
-                 * An older client reads the 8 bytes and ignores them. */
-                zsrv_send_ok_caps(c, g_shmSupported ? ZSRV_CAP_SHM : 0);
             }
             break;
         }
 
         case ZSRV_TAG_MF_CHUNK_BEGIN: {
-            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
-            if (h.length < sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length < sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); return; }
             {
                 uint64_t srcSize;
                 memcpy(&srcSize, payload, sizeof(srcSize));
                 if (srcSize > ZSRV_MAX_PAYLOAD || h.length != sizeof(srcSize) + srcSize) {
                     zsrv_send_err(c, ZSRV_EPROTOCOL);
-                    return 0;
+                    return;
                 }
-                if (zsrv_ensure(&g_chunkBuf, &g_chunkCap, (size_t)srcSize ? (size_t)srcSize : 1)) {
+                if (zsrv_ensure(&S->chunkBuf, &S->chunkCap, (size_t)srcSize ? (size_t)srcSize : 1)) {
                     zsrv_send_err(c, ZSRV_EINTERNAL);
                     break;
                 }
                 if (srcSize > 0)
-                    memcpy(g_chunkBuf, payload + sizeof(srcSize), (size_t)srcSize);
+                    memcpy(S->chunkBuf, payload + sizeof(srcSize), (size_t)srcSize);
                 {
-                    size_t const err = ZSTD_gpuChunk_begin(g_mf, g_chunkBuf, (size_t)srcSize);
-                    if (g_timeLog) ZSRV_T_MARK("MF_CHUNK_BEGIN done");
+                    size_t const err = ZSTD_gpuChunk_begin(g_mf, S->chunkBuf, (size_t)srcSize);
+                    if (g_timeLog) ZSRV_T_MARK(S, "MF_CHUNK_BEGIN done");
                     if (err) zsrv_send_err(c, zsrv_err_code(err));
                     else {
-                        /* G43 phase 3b : chunkSrc is g_chunkBuf now ; any shm
+                        /* G43 phase 3b : chunkSrc is S->chunkBuf now ; any shm
                          * mapping from a previous CHUNK_BEGIN is unreferenced. */
-                        zsrv_shm_release();
+                        zsrv_sess_shm_release(S);
                         zsrv_send_ok(c);
                     }
                 }
@@ -478,20 +727,20 @@ static int gpu_server_session(int c)
          * with the message header. The daemon maps it read-only and hands
          * that pointer to the match finder. */
         case ZSRV_TAG_MF_CHUNK_BEGIN_SHM: {
-            if (!g_shmSupported) { zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); break; }
-            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); close(recvFd); break; }
-            if (h.length != sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return 0; }
+            if (!g_shmSupported) { zsrv_send_err(c, ZSRV_EPROTOCOL); if (recvFd >= 0) close(recvFd); break; }
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); if (recvFd >= 0) close(recvFd); break; }
+            if (h.length != sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); if (recvFd >= 0) close(recvFd); return; }
             if (recvFd < 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); break; }   /* no fd attached */
             {
                 uint64_t srcSize;
                 memcpy(&srcSize, payload, sizeof(srcSize));
                 if (srcSize > ZSRV_MAX_PAYLOAD) {
-                    zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return 0;
+                    zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return;
                 }
                 {
                     struct stat st;
                     if (fstat(recvFd, &st) != 0 || (uint64_t)st.st_size < srcSize) {
-                        fprintf(stderr, "zstd-gpu-server: CHUNK_BEGIN_SHM memfd too small\n");
+                        fprintf(stderr, "zstd-gpu-server: [s%d] CHUNK_BEGIN_SHM memfd too small\n", S->id);
                         zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); break;
                     }
                 }
@@ -499,13 +748,13 @@ static int gpu_server_session(int c)
                 if (srcSize > 0) {
                     map = mmap(NULL, (size_t)srcSize, PROT_READ, MAP_PRIVATE, recvFd, 0);
                     if (map == MAP_FAILED) {
-                        fprintf(stderr, "zstd-gpu-server: CHUNK_BEGIN_SHM mmap failed : %s\n", strerror(errno));
+                        fprintf(stderr, "zstd-gpu-server: [s%d] CHUNK_BEGIN_SHM mmap failed : %s\n", S->id, strerror(errno));
                         zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
                     }
                 }
                 void* const src = map ? map : (void*)&g_emptyByte;
                 size_t const err = ZSTD_gpuChunk_begin(g_mf, src, (size_t)srcSize);
-                if (g_timeLog) ZSRV_T_MARK("MF_CHUNK_BEGIN_SHM done");
+                if (g_timeLog) ZSRV_T_MARK(S, "MF_CHUNK_BEGIN_SHM done");
                 if (err) {
                     if (map) munmap(map, (size_t)srcSize);
                     close(recvFd);
@@ -515,10 +764,10 @@ static int gpu_server_session(int c)
                 /* Success : chunkSrc is the new mapping ; release the previous
                  * one (its chunk is fully consumed - the library only starts a
                  * new chunk after the previous one's last block was served). */
-                zsrv_shm_release();
-                g_shmMap = map;
-                g_shmLen = (size_t)srcSize;
-                g_shmFd = recvFd;
+                zsrv_sess_shm_release(S);
+                S->shmMap = map;
+                S->shmLen = (size_t)srcSize;
+                S->shmFd = recvFd;
                 recvFd = -1;   /* consumed */
                 zsrv_send_ok(c);
             }
@@ -526,15 +775,15 @@ static int gpu_server_session(int c)
         }
 
         case ZSRV_TAG_MF_BLOCK_SHM: {
-            if (!g_shmSupported) { zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); break; }
-            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); close(recvFd); break; }
-            if (h.length != sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return 0; }
+            if (!g_shmSupported) { zsrv_send_err(c, ZSRV_EPROTOCOL); if (recvFd >= 0) close(recvFd); break; }
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); if (recvFd >= 0) close(recvFd); break; }
+            if (h.length != sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); if (recvFd >= 0) close(recvFd); return; }
             if (recvFd < 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); break; }
             {
                 uint64_t srcSize;
                 memcpy(&srcSize, payload, sizeof(srcSize));
                 if (srcSize > ZSRV_MAX_PAYLOAD) {
-                    zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return 0;
+                    zsrv_send_err(c, ZSRV_EPROTOCOL); close(recvFd); return;
                 }
                 {
                     struct stat st;
@@ -550,10 +799,10 @@ static int gpu_server_session(int c)
                     }
                 }
                 void* const src = map ? map : (void*)&g_emptyByte;
-                if (!g_seqBuf) {
-                    g_seqBuf = (ZSTD_GpuSequence*)malloc(
+                if (!S->seqBuf) {
+                    S->seqBuf = (ZSTD_GpuSequence*)malloc(
                         ZSTD_GPU_MAX_SEQUENCES * sizeof(ZSTD_GpuSequence));
-                    if (!g_seqBuf) {
+                    if (!S->seqBuf) {
                         if (map) munmap(map, (size_t)srcSize);
                         zsrv_send_err(c, ZSRV_EINTERNAL); close(recvFd); break;
                     }
@@ -564,38 +813,38 @@ static int gpu_server_session(int c)
                      * returns, so the mapping is released right after. */
                     unsigned rep[ZSTD_REP_NUM] = {0, 0, 0};
                     size_t const nb = ZSTD_compressBlock_gpu(
-                        g_mf, (ZSTD_Sequence*)g_seqBuf, ZSTD_GPU_MAX_SEQUENCES,
+                        g_mf, (ZSTD_Sequence*)S->seqBuf, ZSTD_GPU_MAX_SEQUENCES,
                         src, (size_t)srcSize, rep, rep);
                     if (map) munmap(map, (size_t)srcSize);
                     close(recvFd);
                     recvFd = -1;
                     if (ZSTD_isError(nb)) zsrv_send_err(c, zsrv_err_code(nb));
-                    else                  zsrv_send_seqs(c, (uint64_t)nb, g_seqBuf);
+                    else                  zsrv_send_seqs(S, (uint64_t)nb, S->seqBuf);
                 }
             }
             break;
         }
 
         case ZSRV_TAG_MF_BLOCK: {
-            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
-            if (h.length < sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length < sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); break; }
             {
                 uint64_t srcSize;
                 memcpy(&srcSize, payload, sizeof(srcSize));
                 if (srcSize > ZSRV_MAX_PAYLOAD || h.length != sizeof(srcSize) + srcSize) {
                     zsrv_send_err(c, ZSRV_EPROTOCOL);
-                    return 0;
+                    return;
                 }
-                if (zsrv_ensure(&g_blkBuf, &g_blkCap, (size_t)srcSize ? (size_t)srcSize : 1)) {
+                if (zsrv_ensure(&S->blkBuf, &S->blkCap, (size_t)srcSize ? (size_t)srcSize : 1)) {
                     zsrv_send_err(c, ZSRV_EINTERNAL);
                     break;
                 }
                 if (srcSize > 0)
-                    memcpy(g_blkBuf, payload + sizeof(srcSize), (size_t)srcSize);
-                if (!g_seqBuf) {
-                    g_seqBuf = (ZSTD_GpuSequence*)malloc(
+                    memcpy(S->blkBuf, payload + sizeof(srcSize), (size_t)srcSize);
+                if (!S->seqBuf) {
+                    S->seqBuf = (ZSTD_GpuSequence*)malloc(
                         ZSTD_GPU_MAX_SEQUENCES * sizeof(ZSTD_GpuSequence));
-                    if (!g_seqBuf) { zsrv_send_err(c, ZSRV_EINTERNAL); break; }
+                    if (!S->seqBuf) { zsrv_send_err(c, ZSRV_EINTERNAL); break; }
                 }
                 {
                     /* The synchronous single-block path, the same call the
@@ -605,41 +854,41 @@ static int gpu_server_session(int c)
                      * ZSTD_GpuSequence* before writing. */
                     unsigned rep[ZSTD_REP_NUM] = {0, 0, 0};
                     size_t const nb = ZSTD_compressBlock_gpu(
-                        g_mf, (ZSTD_Sequence*)g_seqBuf, ZSTD_GPU_MAX_SEQUENCES,
-                        g_blkBuf, (size_t)srcSize, rep, rep);
+                        g_mf, (ZSTD_Sequence*)S->seqBuf, ZSTD_GPU_MAX_SEQUENCES,
+                        S->blkBuf, (size_t)srcSize, rep, rep);
                     if (ZSTD_isError(nb)) zsrv_send_err(c, zsrv_err_code(nb));
-                    else                  zsrv_send_seqs(c, (uint64_t)nb, g_seqBuf);
+                    else                  zsrv_send_seqs(S, (uint64_t)nb, S->seqBuf);
                 }
             }
             break;
         }
 
         case ZSRV_TAG_MF_NEXT_BLOCK: {
-            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
-            if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
-            if (!g_seqBuf) {
-                g_seqBuf = (ZSTD_GpuSequence*)malloc(
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return; }
+            if (!S->seqBuf) {
+                S->seqBuf = (ZSTD_GpuSequence*)malloc(
                     ZSTD_GPU_MAX_SEQUENCES * sizeof(ZSTD_GpuSequence));
-                if (!g_seqBuf) { zsrv_send_err(c, ZSRV_EINTERNAL); break; }
+                if (!S->seqBuf) { zsrv_send_err(c, ZSRV_EINTERNAL); break; }
             }
             {
                 double const tB = g_timeLog ? zsrv_now_ms() : 0;
                 size_t const nb = ZSTD_gpuChunk_processBlock(
-                    g_mf, g_seqBuf, ZSTD_GPU_MAX_SEQUENCES);
+                    g_mf, S->seqBuf, ZSTD_GPU_MAX_SEQUENCES);
                 if (g_timeLog) {
                     double const d_ = zsrv_now_ms() - tB;
-                    g_nbNext++; g_msNext += d_;
-                    if (d_ > g_msNextMax) g_msNextMax = d_;
+                    S->nbNext++; S->msNext += d_;
+                    if (d_ > S->msNextMax) S->msNextMax = d_;
                 }
                 if (ZSTD_isError(nb)) zsrv_send_err(c, zsrv_err_code(nb));
-                else                  zsrv_send_seqs(c, (uint64_t)nb, g_seqBuf);
+                else                  zsrv_send_seqs(S, (uint64_t)nb, S->seqBuf);
             }
             break;
         }
 
         case ZSRV_TAG_MF_RESET: {
-            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
-            if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return; }
             {
                 /* G43 phase 2b : the library's per-frame reset is
                  * ZSTD_resetGpuMatchFinder ; call exactly that so the
@@ -656,37 +905,88 @@ static int gpu_server_session(int c)
         }
 
         case ZSRV_TAG_MF_FREE: {
-            if (!g_mf || !g_mfOwned || g_mfOwner != c) {
-                zsrv_send_err(c, ZSRV_ENOSESSION);
-                break;
+            {
+                /* The session's chunk mapping must die BEFORE the MF is
+                 * visible as free : a woken waiter may reset/reuse the
+                 * match finder the moment ownership is released, and the
+                 * retained MF's chunkSrc still points into this session's
+                 * buffers until the next fresh-state reset clears it. */
+                zsrv_sess_shm_release(S);
+                pthread_mutex_lock(&g_mfLock);
+                if (!g_mf || !g_mfOwned || g_mfOwner != S->id) {
+                    pthread_mutex_unlock(&g_mfLock);
+                    zsrv_send_err(c, ZSRV_ENOSESSION);
+                    break;   /* session continues, as before */
+                }
+                if (h.length != 0) {
+                    pthread_mutex_unlock(&g_mfLock);
+                    zsrv_send_err(c, ZSRV_EPROTOCOL);
+                    return;
+                }
+                /* G43 phase 3 : release ownership. With keep-alive (default)
+                 * the match finder survives for the next session ; with
+                 * ZSRV_KEEPALIVE=0 it is freed here (phase-2b behaviour).
+                 * Phase 3c : broadcast - a queued MF_CREATE can proceed. */
+                g_mfOwned = 0;
+                g_mfOwner = -1;
+                pthread_cond_broadcast(&g_mfCond);
+                if (!g_keepalive) {
+                    ZSTD_freeGpuMatchFinder(g_mf);
+                    g_mf = NULL;
+                    fprintf(stderr, "zstd-gpu-server: [s%d] match finder released\n", S->id);
+                } else {
+                    fprintf(stderr, "zstd-gpu-server: [s%d] match finder released (retained for reuse)\n", S->id);
+                }
+                fflush(stderr);
+                pthread_mutex_unlock(&g_mfLock);
+                if (g_timeLog) ZSRV_T_MARK(S, "MF_FREE done");
+                zsrv_send_ok(c);
             }
-            if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
-            /* G43 phase 3 : release ownership. With keep-alive (default)
-             * the match finder survives for the next session ; with
-             * ZSRV_KEEPALIVE=0 it is freed here (phase-2b behaviour). */
-            g_mfOwned = 0;
-            g_mfOwner = -1;
-            /* G43 phase 3b : the session is done with its chunk ; drop the
-             * mapping (the retained match finder's chunkSrc is cleared by the
-             * next session's fresh-state reset before any read). */
-            zsrv_shm_release();
-            if (!g_keepalive) {
-                ZSTD_freeGpuMatchFinder(g_mf);
-                g_mf = NULL;
-                fprintf(stderr, "zstd-gpu-server: match finder released\n");
-            } else {
-                fprintf(stderr, "zstd-gpu-server: match finder released (retained for reuse)\n");
-            }
-            if (g_timeLog) ZSRV_T_MARK("MF_FREE done");
-            zsrv_send_ok(c);
             break;
         }
 
         default:
             zsrv_send_err(c, ZSRV_EPROTOCOL);
-            return 0;
+            return;
         }
     }
+}
+
+/* The session thread : runs the session to its end (every exit path of
+ * zsrv_session_run returns here), does the end-of-session cleanup, clears
+ * its registry slot (the shutdown drain waits for exactly this), and frees
+ * the scratch. */
+static void* zsrv_session_thread(void* arg)
+{
+    zsrv_session_t* const S = (zsrv_session_t*)arg;
+    zsrv_session_run(S);
+    /* Session ended (EOF, protocol error, SHUTDOWN sweep, or a write
+     * failure) : if this session still owns the match finder, release it
+     * (the orphan path the single-threaded daemon ran after every
+     * session). The session's own chunk mapping goes first - see
+     * zsrv_mf_release_orphan. */
+    zsrv_sess_shm_release(S);
+    zsrv_mf_release_orphan(S);
+    /* Deregister FIRST, then close : the SHUTDOWN sweep only shuts down
+     * registered fds, so a reused fd number can never be swept by accident
+     * (the original daemon closed c in main after the session returned). */
+    pthread_mutex_lock(&g_sessLock);
+    if (g_sess[S->slot].inUse && g_sess[S->slot].fd == S->fd)
+        g_sess[S->slot].inUse = 0;
+    pthread_mutex_unlock(&g_sessLock);
+    close(S->fd);
+    if (g_timeLog) {
+        /* the aggregate the per-message marks cannot show : NEXT_BLOCK
+         * fires once per block (64 per 8 MB chunk at 128 KB blocks) */
+        fprintf(stderr,
+                "zstd-gpu-server: [s%d] [t] session total %7.2f ms : NEXT_BLOCK "
+                "x%u = %7.2f ms (max %6.2f)\n",
+                S->id, zsrv_now_ms() - S->tSess, S->nbNext, S->msNext, S->msNextMax);
+        fflush(stderr);
+    }
+    zsrv_sess_free(S);
+    free(S);
+    return NULL;
 }
 
 /* Report a fatal signal and exit, so a crash is never silent. Written with
@@ -700,7 +1000,7 @@ static void gpu_server_on_fatal(int sig)
     /* decode sig as decimal */
     buf[n++] = '0' + (sig % 10);
     if (sig >= 10) buf[n++] = '0' + ((sig / 10) % 10);
-    if (sig >= 100) buf[n++] = '0' + (sig / 100);
+    if (sig >= 100) buf[n++] = '0' + ((sig / 100) % 10);
     write(2, buf, (size_t)n);
     write(2, "\n", 1);
     _exit(128 + sig);
@@ -708,6 +1008,23 @@ static void gpu_server_on_fatal(int sig)
 
 int main(void)
 {
+    /* Classic daemon hygiene (what daemon(3) does) : fds 0, 1 and 2 must
+     * all be open. A launcher that leaves stdin closed makes fd 0 the
+     * lowest free number, and it then circulates between sessions, CUDA
+     * and every temporary open - a session whose fd number gets reused
+     * sees phantom hangups (POLLNVAL) and dead connections. Observed in
+     * G43 phase 3c testing : a daemon launched from a shell subshell had
+     * no fd 0, and sessions kept landing on it. */
+    if (fcntl(0, F_GETFD) == -1) {
+        if (open("/dev/null", O_RDONLY) < 0) { /* nothing we can do */ }
+    }
+    if (fcntl(1, F_GETFD) == -1) {
+        if (open("/dev/null", O_WRONLY) < 0) { /* nothing we can do */ }
+    }
+    if (fcntl(2, F_GETFD) == -1) {
+        if (open("/dev/null", O_WRONLY) < 0) { /* nothing we can do */ }
+    }
+
     /* A client that disconnects mid-session must not be able to kill the
      * daemon via SIGPIPE on a subsequent write. */
     signal(SIGPIPE, SIG_IGN);
@@ -735,6 +1052,26 @@ int main(void)
          * ZSRV_SHM=0 turns them off (no caps advertised, *_SHM tags refused). */
         char const* const s = getenv("ZSRV_SHM");
         g_shmSupported = (s != NULL && s[0] == '0') ? 0 : 1;
+    }
+    {
+        /* G43 phase 3c : how long an MF_CREATE queues for a busy match
+         * finder. 0 (default) = wait as long as the owner holds it. */
+        char const* const w = getenv("ZSRV_MF_WAITSEC");
+        if (w != NULL && *w != '\0') {
+            char* end = NULL;
+            double const v = strtod(w, &end);
+            if (end != w && v >= 0) g_mfWaitSec = v;
+        }
+    }
+
+    /* The MF-create condition variable waits on a monotonic deadline
+     * (ZSRV_MF_WAITSEC must not jump with the wall clock). */
+    {
+        pthread_condattr_t attr;
+        pthread_condattr_init(&attr);
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&g_mfCond, &attr);
+        pthread_condattr_destroy(&attr);
     }
 
     /* Bring the context up once. This is the cost every client avoids. */
@@ -769,13 +1106,21 @@ int main(void)
         close(srv);
         return 1;
     }
-    if (listen(srv, 16) < 0) {
+    if (listen(srv, ZSRV_MAX_SESSIONS) < 0) {
         perror("zstd-gpu-server: listen");
         close(srv);
         unlink(sock_path);
         return 1;
     }
+    g_srvFd = srv;
 
+    /* G43 phase 3c : accept loop spawns one detached session thread per
+     * connection. The old single-threaded loop served one session at a
+     * time : a second client's PING (or SHUTDOWN) waited behind an active
+     * match-finder session, and a client that died holding the connection
+     * stalled everything until its socket gave up. Threads now serve the
+     * connections concurrently ; the match finder itself stays single-
+     * threaded by ownership (G8), with MF_CREATE queueing for it. */
     while (!g_shutdown) {
         int c = accept(srv, NULL, NULL);
         if (c < 0) {
@@ -784,56 +1129,102 @@ int main(void)
             perror("zstd-gpu-server: accept");
             break;
         }
-        fprintf(stderr, "zstd-gpu-server: session open\n"); fflush(stderr);
-        int const done = gpu_server_session(c);
-        close(c);
-        if (g_timeLog) {
-            /* the aggregate the per-message marks cannot show : NEXT_BLOCK
-             * fires once per block (64 per 8 MB chunk at 128 KB blocks) */
-            fprintf(stderr,
-                    "zstd-gpu-server: [t] session total %7.2f ms : NEXT_BLOCK "
-                    "x%u = %7.2f ms (max %6.2f)\n",
-                    zsrv_now_ms() - g_tSess, g_nbNext, g_msNext, g_msNextMax);
-            fflush(stderr);
-        }
-        /* G43 phase 3 : a session that ends without MF_FREE (client crash,
-         * kill, protocol error) releases ownership here. The match finder
-         * itself is retained for the next session unless ZSRV_KEEPALIVE=0.
-         * This also fixes the phase-2b orphan : a dead client used to leave
-         * g_mf set forever, so every later MF_CREATE got EBUSY and the
-         * daemon degraded to a permanent CPU fallback. */
-        if (g_mfOwned && g_mfOwner == c) {
-            g_mfOwned = 0;
-            g_mfOwner = -1;
-            /* G43 phase 3b : the dead session's chunk mapping is unreferenced
-             * once ownership is released ; drop it (the retained match finder's
-             * chunkSrc is cleared by the next session's fresh-state reset). */
-            zsrv_shm_release();
-            if (!g_keepalive) {
-                ZSTD_freeGpuMatchFinder(g_mf);
-                g_mf = NULL;
-                fprintf(stderr, "zstd-gpu-server: orphaned match finder released\n");
-            } else {
-                fprintf(stderr, "zstd-gpu-server: session ended without MF_FREE : match finder retained for reuse\n");
+        /* Register the session : a slot holds the fd for the sweep, and
+         * the id is the log prefix and the MF ownership token. At the cap
+         * the connection is refused (closed) - the client's connect
+         * already succeeded, so it sees the close as a transport error
+         * and falls back. */
+        int slot = -1, id = 0;
+        pthread_mutex_lock(&g_sessLock);
+        {
+            int j;
+            for (j = 0; j < ZSRV_MAX_SESSIONS; j++)
+                if (!g_sess[j].inUse) { slot = j; break; }
+            if (slot >= 0) {
+                id = ++g_nextSessId;
+                g_sess[slot].inUse = 1;
+                g_sess[slot].fd = c;
+                g_sess[slot].id = id;
             }
+        }
+        pthread_mutex_unlock(&g_sessLock);
+        if (slot < 0) {
+            fprintf(stderr, "zstd-gpu-server: connection refused : %d sessions open (cap)\n",
+                    ZSRV_MAX_SESSIONS);
+            fflush(stderr);
+            close(c);
+            continue;
+        }
+        {
+            zsrv_session_t* const S = (zsrv_session_t*)calloc(1, sizeof(*S));
+            pthread_t th;
+            if (!S) {
+                pthread_mutex_lock(&g_sessLock);
+                g_sess[slot].inUse = 0;
+                pthread_mutex_unlock(&g_sessLock);
+                close(c);
+                continue;
+            }
+            S->id = id;
+            S->slot = slot;
+            S->fd = c;
+            /* G43 phase 3c : shmFd must be -1, not calloc's 0 - the release
+             * path closes it on >= 0, so an uninitialised 0 closes fd 0
+             * (/dev/null, or the session's own connection when fd 0 was
+             * the lowest free number). Observed : every SHM session after
+             * the first died with EBADF on its own fd. */
+            S->shmFd = -1;
+            if (pthread_create(&th, NULL, zsrv_session_thread, S) != 0) {
+                fprintf(stderr, "zstd-gpu-server: session thread create failed\n");
+                fflush(stderr);
+                pthread_mutex_lock(&g_sessLock);
+                g_sess[slot].inUse = 0;
+                pthread_mutex_unlock(&g_sessLock);
+                close(c);
+                free(S);
+                continue;
+            }
+            pthread_detach(th);
+            fprintf(stderr, "zstd-gpu-server: [s%d] session open (fd %d)\n", id, c);
             fflush(stderr);
         }
-        fprintf(stderr, "zstd-gpu-server: session closed (done=%d)\n", done); fflush(stderr);
-        if (done) break;
     }
 
-    /* A match finder still owned at shutdown (the client died without
-     * MF_FREE) is released here. */
+    /* G43 phase 3c : SHUTDOWN (or an accept failure). The sweep already
+     * woke every session thread ; wait for the last one to clear its slot
+     * so nothing is still touching the match finder or the scratch buffers
+     * when the daemon tears down. Bounded : every thread ends within one
+     * message or GPU call (ms) of the sweep ; after 5 s something is stuck
+     * and the daemon exits anyway (the process teardown reclaims what is
+     * left - the retained match finder is deliberately NOT freed then, to
+     * avoid racing a thread that may still be inside it). */
+    {
+        int drained = 0;
+        int i;
+        for (i = 0; i < 500; i++) {
+            int active = 0, j;
+            pthread_mutex_lock(&g_sessLock);
+            for (j = 0; j < ZSRV_MAX_SESSIONS; j++) active += g_sess[j].inUse;
+            pthread_mutex_unlock(&g_sessLock);
+            if (!active) { drained = 1; break; }
+            usleep(10 * 1000);
+        }
+        if (!drained) {
+            fprintf(stderr, "zstd-gpu-server: shutdown drain timed out : exiting with "
+                    "session threads still active\n");
+            fflush(stderr);
+            close(srv);
+            unlink(sock_path);
+            _exit(0);
+        }
+    }
+
+    /* A match finder still retained at shutdown is released here (no
+     * session thread is running any more). */
     if (g_mf) {
         ZSTD_freeGpuMatchFinder(g_mf);
         g_mf = NULL;
     }
-    zsrv_shm_release();
-    free(g_chunkBuf);
-    free(g_blkBuf);
-    free(g_outBuf);
-    free(g_inBuf);
-    free(g_seqBuf);
     close(srv);
     unlink(sock_path);
     fprintf(stderr, "zstd-gpu-server: shut down\n");

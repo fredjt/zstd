@@ -27,9 +27,19 @@
  * the client disconnects, a session-ending error, or SHUTDOWN (which stops
  * the daemon). Match-finder state lives in the daemon (G8 : one match
  * finder per process); a session owns it from MF_CREATE until MF_FREE or
- * disconnect. The daemon is single-threaded in this phase : a PING sent
- * while another client holds a long session waits for it (multi-client
- * concurrency is Phase 3).
+ * disconnect.
+ *
+ * G43 phase 3c : the daemon is threaded - one session thread per
+ * connection (up to ZSRV_MAX_SESSIONS = 64) - so PING and SHUTDOWN no
+ * longer wait behind an active match-finder session. G8 still allows ONE
+ * match finder, so an MF_CREATE that arrives while another session owns it
+ * QUEUES : the daemon holds the request until the owner releases (MF_FREE,
+ * disconnect/orphan) and then answers it, exactly like the single-threaded
+ * daemon served the requests back-to-back. The wait is bounded by
+ * ZSRV_MF_WAITSEC (daemon-side, seconds, default 0 = wait as long as the
+ * owner holds it); on timeout the client gets ZSRV_EBUSY, which the
+ * library maps to its CPU fallback. SHUTDOWN sweeps every live connection
+ * and exits; active sessions are cut and their clients fall back.
  *
  * Sequence records are ZSTD_GpuSequence { u32 position; u32 offset;
  * u32 matchLength; } - 12 bytes, POD, byte-identical on both sides.
@@ -62,7 +72,10 @@ typedef struct {
  * The daemon hosts the real ZSTD_GpuMatchFinder and executes the same
  * calls the in-process library path would, so the sequences it returns
  * are bit-identical to the local GPU path's. */
-#define ZSRV_TAG_MF_CREATE     10u /* c->d : 6*u32 params + u64 srcSizeHint -> OK | ERR */
+#define ZSRV_TAG_MF_CREATE     10u /* c->d : 6*u32 params + u64 srcSizeHint -> OK | ERR
+                                     * (may queue while another session owns the
+                                     *  match finder - G43 phase 3c; ERR/EBUSY only
+                                     *  after ZSRV_MF_WAITSEC elapses) */
 #define ZSRV_TAG_MF_CHUNK_BEGIN 11u /* c->d : u64 srcSize + srcSize bytes   -> OK | ERR */
 #define ZSRV_TAG_MF_BLOCK      12u /* c->d : u64 srcSize + srcSize bytes    -> SEQS | ERR
                                      * (the synchronous single-block path,

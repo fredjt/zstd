@@ -31,10 +31,12 @@ MF_CUDA="$LIB/compress/zstd_cuda_matchfinder.cu"
 ARCH=${ZSRV_CUDA_ARCH:-native}
 
 echo "== daemon (server + real match finder + stubs) =="
-"$NVCC" -O2 -DZSTD_CUDA -arch="$ARCH" \
+# G43 phase 3c : one session thread per connection (pthread), so the daemon
+# serves PING / SHUTDOWN / queued MF_CREATEs concurrently.
+"$NVCC" -O2 -DZSTD_CUDA -arch="$ARCH" -Xcompiler -pthread \
     "-I$LIB" "-I$LIB/common" "-I$LIB/compress" \
     zstd_gpu_server.cu "$MF_CUDA" gpu_mf_stubs.c \
-    -o zstd_gpu_server -lcudart
+    -o zstd_gpu_server -lcudart -lpthread
 
 echo "== gpu_server_probe (Phase 1 floor measurement) =="
 "$NVCC" -O2 -arch="$ARCH" gpu_server_probe.cu -o gpu_server_probe -lcudart
