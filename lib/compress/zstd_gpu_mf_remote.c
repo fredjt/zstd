@@ -34,6 +34,14 @@
  * (ZSTD_buildSeqStore) turns into its one-time CPU fallback.
  */
 
+/* See the note in zstd_gpu_shm_ring.c : under -std=c99/-std=c11
+ * (__STRICT_ANSI__) glibc hides the syscall / ftruncate / mmap prototypes
+ * the shm transport needs, so ask for the GNU surface before the first
+ * include. Guarded so an externally supplied -D_GNU_SOURCE wins. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+# define _GNU_SOURCE 1
+#endif
+
 #include "zstd_compress_internal.h"   /* ERROR(), ZSTD_isError, memcpy */
 #include "zstd_gpu_mf_remote.h"
 #include "zstd_gpu_server_proto.h"

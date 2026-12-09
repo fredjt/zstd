@@ -4,7 +4,7 @@
  *
  * This source code is licensed under both the BSD-style license (found in the
  * LICENSE file in the root directory of this source tree) and the GPLv2 (found
- * in COPYING file in the root directory of this source tree).
+ * in the COPYING file in the root directory of this source tree).
  * You may select, at your option, one of the above-listed licenses.
  */
 
@@ -48,6 +48,17 @@
  * (GPU POC, like ZSTD_CCtx_setGpuNextInput) so programs/ can link it in
  * every build, CUDA or not.
  */
+
+/* glibc selects the prototypes (syscall, ftruncate, mmap, ...) from the
+ * feature-test macros visible at the FIRST header inclusion, and the build
+ * system compiles this file under -std=c99/-std=c11 (__STRICT_ANSI__),
+ * where glibc hides them all. Ask for the full GNU surface before anything
+ * is included ; harmless on the default gnu dialects and on non-Linux
+ * targets (the macro is ignored, and the module compiles to stubs there
+ * anyway). Guarded so an externally supplied -D_GNU_SOURCE wins. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+# define _GNU_SOURCE 1
+#endif
 
 #include "../zstd.h"
 
