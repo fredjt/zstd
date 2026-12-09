@@ -26,7 +26,11 @@
  *
  * Protocol : gpu_server_proto.h (binary, framed; v2 replaces the Phase 1
  * line-based PING). Lifecycle : the daemon keeps the match finder for the
- * owning session (MF_FREE or disconnect releases it) and exits on an
+ * owning session ; MF_FREE or disconnect releases ownership, and (G43
+ * phase 3, keep-alive - on by default, ZSRV_KEEPALIVE=0 to disable) the
+ * match finder itself is retained, so the next session with identical
+ * parameters reuses it after a full fresh-state reset instead of paying
+ * the create/free device-allocation storms. The daemon exits on an
  * explicit SHUTDOWN. Single-threaded in this phase : one session at a time,
  * PING waits behind an active session (multi-client is Phase 3).
  *
@@ -77,7 +81,21 @@ static long long gpu_server_run_warm_kernel(void)
 /* Daemon-global match-finder state (G8 : one match finder per process)    */
 /* ====================================================================== */
 
-static ZSTD_GpuMatchFinder* g_mf = NULL;     /* NULL when no session owns one */
+static ZSTD_GpuMatchFinder* g_mf = NULL;     /* NULL until the first session creates one */
+
+/* G43 phase 3 : keep-alive. The match finder (and its device buffers) now
+ * outlives its session : MF_FREE and disconnect release ownership but
+ * retain it, and the next MF_CREATE with identical parameters reuses it
+ * after ZSTD_gpuMatchFinder_reset (full fresh state) instead of paying the
+ * ~23 ms cudaMalloc storm (create) and the ~11-21 ms cudaFree storm (free)
+ * that the ZSRV_TIME measurements showed dominating a session's
+ * server-side time. Different parameters mean different pipeline geometry :
+ * free + recreate. ZSRV_KEEPALIVE=0 restores the phase-2b behaviour (free
+ * on MF_FREE / disconnect). */
+static ZSTD_GpuCompressionParameters g_mfParams;  /* params g_mf was created with */
+static int g_mfOwned = 0;     /* 1 while an active session owns g_mf */
+static int g_mfOwner = -1;    /* connection fd of the owning session */
+static int g_keepalive = 1;
 
 /* Input staging. The MF keeps chunkSrc pointing into g_chunkBuf between
  * CHUNK_BEGIN and the next CHUNK_BEGIN/reset/free, so the buffer outlives
@@ -275,35 +293,73 @@ static int gpu_server_session(int c)
                 zsrv_send_err(c, ZSRV_EPROTOCOL);
                 return 0;
             }
-            if (g_mf != NULL) {
-                fprintf(stderr, "zstd-gpu-server: MF_CREATE refused : match finder already owned\n");
-                zsrv_send_err(c, ZSRV_EBUSY);
-                break;
-            }
             {
                 ZSTD_GpuCompressionParameters p;
                 uint64_t srcHint;
                 memcpy(&p, payload, sizeof(p));
                 memcpy(&srcHint, payload + sizeof(p), sizeof(srcHint));
-                ZSTD_GpuMatchFinder* mf = NULL;
-                size_t const err = ZSTD_createGpuMatchFinder(&mf, &p, (size_t)srcHint);
-                if (err) {
-                    fprintf(stderr, "zstd-gpu-server: MF_CREATE failed : %zdu\n", err);
-                    zsrv_send_err(c, zsrv_err_code(err));
-                } else {
+                if (g_mf != NULL && g_mfOwned && g_mfOwner != c) {
+                    /* G8 : another active session owns the match finder. */
+                    fprintf(stderr, "zstd-gpu-server: MF_CREATE refused : match finder already owned\n");
+                    zsrv_send_err(c, ZSRV_EBUSY);
+                    break;
+                }
+                int reused = 0;
+                if (g_mf != NULL && !g_mfOwned) {
+                    /* G43 phase 3 : keep-alive reuse. The match finder
+                     * survived its last session ; identical parameters ->
+                     * full fresh-state reset and reuse (the reset restores
+                     * everything ZSTD_createGpuMatchFinder leaves zeroed,
+                     * so the sequences are those of a fresh match finder).
+                     * Different parameters -> the pipeline geometry differs
+                     * : free and recreate. */
+                    if (g_keepalive && memcmp(&p, &g_mfParams, sizeof(p)) == 0) {
+                        size_t const rerr = ZSTD_gpuMatchFinder_reset(g_mf);
+                        if (rerr) {
+                            fprintf(stderr, "zstd-gpu-server: keep-alive reset failed : %zdu - recreating\n", rerr);
+                            ZSTD_freeGpuMatchFinder(g_mf);
+                            g_mf = NULL;
+                        } else {
+                            reused = 1;
+                        }
+                    }
+                    if (!reused && g_mf != NULL) {
+                        fprintf(stderr,
+                                "zstd-gpu-server: parameters changed (hashLog %u->%u, minMatch %u->%u, strategy %u->%u, windowLog %u->%u) : recreating match finder\n",
+                                g_mfParams.hashLog, p.hashLog,
+                                g_mfParams.minMatch, p.minMatch,
+                                g_mfParams.strategy, p.strategy,
+                                g_mfParams.windowLog, p.windowLog);
+                        ZSTD_freeGpuMatchFinder(g_mf);
+                        g_mf = NULL;
+                    }
+                }
+                if (!reused) {
+                    ZSTD_GpuMatchFinder* mf = NULL;
+                    size_t const err = ZSTD_createGpuMatchFinder(&mf, &p, (size_t)srcHint);
+                    if (err) {
+                        fprintf(stderr, "zstd-gpu-server: MF_CREATE failed : %zdu\n", err);
+                        zsrv_send_err(c, zsrv_err_code(err));
+                        break;
+                    }
                     g_mf = mf;
+                    g_mfParams = p;
                     fprintf(stderr, "zstd-gpu-server: match finder created "
                             "(hashLog %u, minMatch %u, strategy %u, windowLog %u)\n",
                             p.hashLog, p.minMatch, p.strategy, p.windowLog);
-                    if (g_timeLog) ZSRV_T_MARK("MF_CREATE done");
-                    zsrv_send_ok(c);
+                } else {
+                    fprintf(stderr, "zstd-gpu-server: match finder reused (keep-alive)\n");
                 }
+                g_mfOwned = 1;
+                g_mfOwner = c;
+                if (g_timeLog) ZSRV_T_MARK(reused ? "MF_CREATE done (reuse)" : "MF_CREATE done");
+                zsrv_send_ok(c);
             }
             break;
         }
 
         case ZSRV_TAG_MF_CHUNK_BEGIN: {
-            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
             if (h.length < sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
             {
                 uint64_t srcSize;
@@ -329,7 +385,7 @@ static int gpu_server_session(int c)
         }
 
         case ZSRV_TAG_MF_BLOCK: {
-            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
             if (h.length < sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
             {
                 uint64_t srcSize;
@@ -367,7 +423,7 @@ static int gpu_server_session(int c)
         }
 
         case ZSRV_TAG_MF_NEXT_BLOCK: {
-            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
             if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
             if (!g_seqBuf) {
                 g_seqBuf = (ZSTD_GpuSequence*)malloc(
@@ -390,7 +446,7 @@ static int gpu_server_session(int c)
         }
 
         case ZSRV_TAG_MF_RESET: {
-            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (!g_mf || !g_mfOwned) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
             if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
             {
                 /* G43 phase 2b : the library's per-frame reset is
@@ -408,11 +464,23 @@ static int gpu_server_session(int c)
         }
 
         case ZSRV_TAG_MF_FREE: {
-            if (g_mf == NULL) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (!g_mf || !g_mfOwned || g_mfOwner != c) {
+                zsrv_send_err(c, ZSRV_ENOSESSION);
+                break;
+            }
             if (h.length != 0) { zsrv_send_err(c, ZSRV_EPROTOCOL); return 0; }
-            ZSTD_freeGpuMatchFinder(g_mf);
-            g_mf = NULL;
-            fprintf(stderr, "zstd-gpu-server: match finder released\n");
+            /* G43 phase 3 : release ownership. With keep-alive (default)
+             * the match finder survives for the next session ; with
+             * ZSRV_KEEPALIVE=0 it is freed here (phase-2b behaviour). */
+            g_mfOwned = 0;
+            g_mfOwner = -1;
+            if (!g_keepalive) {
+                ZSTD_freeGpuMatchFinder(g_mf);
+                g_mf = NULL;
+                fprintf(stderr, "zstd-gpu-server: match finder released\n");
+            } else {
+                fprintf(stderr, "zstd-gpu-server: match finder released (retained for reuse)\n");
+            }
             if (g_timeLog) ZSRV_T_MARK("MF_FREE done");
             zsrv_send_ok(c);
             break;
@@ -459,6 +527,12 @@ int main(void)
     {
         char const* const t = getenv("ZSRV_TIME");
         g_timeLog = (t != NULL && t[0] == '1') ? 1 : 0;
+    }
+    {
+        /* G43 phase 3 : keep-alive is on by default ; ZSRV_KEEPALIVE=0 frees
+         * the match finder on MF_FREE / disconnect (phase-2b behaviour). */
+        char const* const k = getenv("ZSRV_KEEPALIVE");
+        g_keepalive = (k != NULL && k[0] == '0') ? 0 : 1;
     }
 
     /* Bring the context up once. This is the cost every client avoids. */
@@ -518,6 +592,24 @@ int main(void)
                     "zstd-gpu-server: [t] session total %7.2f ms : NEXT_BLOCK "
                     "x%u = %7.2f ms (max %6.2f)\n",
                     zsrv_now_ms() - g_tSess, g_nbNext, g_msNext, g_msNextMax);
+            fflush(stderr);
+        }
+        /* G43 phase 3 : a session that ends without MF_FREE (client crash,
+         * kill, protocol error) releases ownership here. The match finder
+         * itself is retained for the next session unless ZSRV_KEEPALIVE=0.
+         * This also fixes the phase-2b orphan : a dead client used to leave
+         * g_mf set forever, so every later MF_CREATE got EBUSY and the
+         * daemon degraded to a permanent CPU fallback. */
+        if (g_mfOwned && g_mfOwner == c) {
+            g_mfOwned = 0;
+            g_mfOwner = -1;
+            if (!g_keepalive) {
+                ZSTD_freeGpuMatchFinder(g_mf);
+                g_mf = NULL;
+                fprintf(stderr, "zstd-gpu-server: orphaned match finder released\n");
+            } else {
+                fprintf(stderr, "zstd-gpu-server: session ended without MF_FREE : match finder retained for reuse\n");
+            }
             fflush(stderr);
         }
         fprintf(stderr, "zstd-gpu-server: session closed (done=%d)\n", done); fflush(stderr);
