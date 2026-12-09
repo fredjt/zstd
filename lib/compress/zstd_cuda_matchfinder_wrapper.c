@@ -134,8 +134,12 @@ size_t ZSTD_initGpuMatchFinderForCtx(ZSTD_CCtx* zc)
 
     /* Create GPU match finder - delegate to .cu implementation */
     {
-        size_t const err = ZSTD_createGpuMatchFinder((ZSTD_GpuMatchFinder**) &zc->gpuMF, &gpuParams, ZSTD_BLOCKSIZE_MAX);
+        /* gpuMF is a void* handle : a properly typed local avoids
+         * dereferencing a type-punned pointer (-Wstrict-aliasing). */
+        ZSTD_GpuMatchFinder* mf = NULL;
+        size_t const err = ZSTD_createGpuMatchFinder(&mf, &gpuParams, ZSTD_BLOCKSIZE_MAX);
         FORWARD_IF_ERROR(err, "GPU match finder creation failed");
+        zc->gpuMF = mf;
     }
     return 0;
 }
@@ -186,6 +190,13 @@ void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF,
 size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSize)
 {
     ZSTD_GpuMatchFinder* gpuMF = (ZSTD_GpuMatchFinder*) zc->gpuMF;
+    /* Declarations only (C90 / -Wdeclaration-after-statement) ; the
+     * assignments stay where they were. */
+    size_t maxNbSeq;
+    ZSTD_GpuSequence* seqs;
+    double ht0;
+    double ht1;
+    size_t nbSeq;
     unsigned rep[ZSTD_REP_NUM];
     size_t i;
 
@@ -200,10 +211,10 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
     }
 
     /* Get sequence store capacity */
-    const size_t maxNbSeq = zc->seqStore.maxNbSeq;
+    maxNbSeq = zc->seqStore.maxNbSeq;
 
     /* Allocate sequence buffer */
-    ZSTD_GpuSequence* seqs = (ZSTD_GpuSequence*)malloc(maxNbSeq * sizeof(ZSTD_GpuSequence));
+    seqs = (ZSTD_GpuSequence*)malloc(maxNbSeq * sizeof(ZSTD_Sequence));
     if (!seqs) return ERROR(GPU_allocationFailed);
 
     /* The GPU always emits raw offsets (rep = 0) : repcodes are not used,
@@ -216,8 +227,7 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
      * advances nextWait per block and must therefore be called for every
      * block (even tiny ones). Otherwise fall back to the synchronous
      * single-block path. */
-    double const ht0 = gpuHostProfOn() ? gpuHostNowW() : 0;   /* G20 */
-    size_t nbSeq;
+    ht0 = gpuHostProfOn() ? gpuHostNowW() : 0;   /* G20 */
     if (gpuMF->chunkMode)
     {
         nbSeq = ZSTD_gpuChunk_processBlock(gpuMF, (ZSTD_GpuSequence*)seqs, maxNbSeq);
@@ -237,7 +247,7 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
         free(seqs);
         return nbSeq;
     }
-    double const ht1 = gpuHostProfOn() ? gpuHostNowW() : 0;   /* G20 */
+    ht1 = gpuHostProfOn() ? gpuHostNowW() : 0;   /* G20 */
     if (gpuHostProfOn()) g_hp[1] += ht1 - ht0;
 
     /* Convert (position, offset, matchLength) to SeqDef format and write to

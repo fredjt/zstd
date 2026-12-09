@@ -124,6 +124,19 @@ else
 ZSTD_STATICLIB_DIR := $(BUILD_DIR)/static
 ZSTD_STATICLIB := $(ZSTD_STATICLIB_DIR)/libzstd.a
 ZSTD_STATICLIB_OBJ := $(addprefix $(ZSTD_STATICLIB_DIR)/,$(ZSTD_LOCAL_OBJ))
+
+# GPU (CUDA) : the .cu object joins the static archive (and, in the dynamic
+# section below, libzstd.so). Registered here rather than in libzstd.mk :
+# the build-dir variables are only known in this branch, and the archive
+# rule below expands its prerequisites at parse time. -fPIC on the host side
+# so the same object can go into libzstd.so (harmless in libzstd.a).
+ifneq ($(ZSTD_GPU_MATCH_FILES),)
+ZSTD_GPU_MATCH_OBJ := $(ZSTD_STATICLIB_DIR)/zstd_cuda_matchfinder.o
+$(ZSTD_GPU_MATCH_OBJ): $(ZSTD_GPU_MATCH_FILES) | $(ZSTD_STATICLIB_DIR)
+	@echo "Compiling GPU match finder with nvcc"
+	$(Q)$(NVCC) $(NVCCFLAGS) -Xcompiler -fPIC -c $< -o $@
+ZSTD_STATICLIB_OBJ += $(ZSTD_GPU_MATCH_OBJ)
+endif
 $(ZSTD_STATICLIB): ARFLAGS = rcs
 $(ZSTD_STATICLIB): | $(ZSTD_STATICLIB_DIR)
 $(ZSTD_STATICLIB): $(ZSTD_STATICLIB_OBJ)
@@ -165,6 +178,11 @@ else
 ZSTD_DYNLIB_DIR := $(BUILD_DIR)/dynamic
 ZSTD_DYNLIB := $(ZSTD_DYNLIB_DIR)/$(LIBZSTD)
 ZSTD_DYNLIB_OBJ := $(addprefix $(ZSTD_DYNLIB_DIR)/,$(ZSTD_LOCAL_OBJ))
+
+ifneq ($(ZSTD_GPU_MATCH_FILES),)
+# same .cu object as the static archive (rule registered in the static section)
+ZSTD_DYNLIB_OBJ += $(ZSTD_GPU_MATCH_OBJ)
+endif
 
 $(ZSTD_DYNLIB): | $(ZSTD_DYNLIB_DIR)
 $(ZSTD_DYNLIB): $(ZSTD_DYNLIB_OBJ)

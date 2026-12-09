@@ -4712,6 +4712,13 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
     size_t blockSizeMax = cctx->blockSizeMax;
     size_t remaining = srcSize;
     const BYTE* ip = (const BYTE*)src;
+#ifdef ZSTD_CUDA
+    /* G19 : set below, read again in the block loop. Declared here (C90 :
+     * no declarations after statements) - the -Wdeclaration-after-statement
+     * warning from the make build's DEBUGFLAGS would otherwise fire on the
+     * mid-function declaration, fatally under -Werror. */
+    int gpuChunk = 0;
+#endif
     BYTE* const ostart = (BYTE*)dst;
     BYTE* op = ostart;
     U32 const maxDist = (U32)1 << cctx->appliedParams.cParams.windowLog;
@@ -4733,7 +4740,7 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
      * user requested the GPU match finder (ZSTD_c_gpuMatchFinder): a plain
      * compression on a CUDA-enabled build must stay on the CPU path. */
 #ifdef ZSTD_CUDA
-    int gpuChunk = cctx->appliedParams.gpuMatchFinder
+    gpuChunk = cctx->appliedParams.gpuMatchFinder
         && (cctx->appliedParams.cParams.strategy == ZSTD_fast
          || cctx->appliedParams.cParams.strategy == ZSTD_dfast
          || cctx->appliedParams.cParams.strategy == ZSTD_greedy)

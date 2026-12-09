@@ -24,6 +24,21 @@ LIBZSTD_MK_INCLUDED := 1
 LIB_SRCDIR ?= $(dir $(realpath $(lastword $(MAKEFILE_LIST))))
 LIB_BINDIR ?= $(LIB_SRCDIR)
 
+# Fail loudly when the source tree cannot be found. The usual cause is a
+# space in the repository path : make splits words on spaces, so the
+# expansion above fragments (LIB_SRCDIR becomes e.g. "/tmp/ ./ repo/lib/"),
+# every wildcard below yields nothing, and make SILENTLY builds an EMPTY
+# libzstd.a - which only surfaces much later as a wall of "undefined
+# reference" errors at program link time. These Makefiles do not support
+# spaces in paths : use the CMake build (build/cmake) or a clone in a
+# space-free path.
+ifneq ($(words $(LIB_SRCDIR)),1)
+$(error libzstd.mk : LIB_SRCDIR='$(LIB_SRCDIR)' is not a single path - the repository path contains a space, which these Makefiles cannot handle (the build would silently produce an EMPTY libzstd.a). Use the CMake build (build/cmake) or a clone in a space-free path.)
+endif
+ifeq ($(strip $(wildcard $(LIB_SRCDIR)compress/zstd_compress.c)),)
+$(error libzstd.mk : no compression sources under '$(LIB_SRCDIR)' - cannot continue (the build would silently produce an EMPTY libzstd.a). Check the checkout.)
+endif
+
 # ZSTD_LIB_MINIFY is a helper variable that
 # configures a bunch of other variables to space-optimized defaults.
 ZSTD_LIB_MINIFY ?= 0
@@ -222,8 +237,14 @@ endif
 ZSTD_GPU_MATCH_FILES :=
 
 ifneq ($(ZSTD_CUDA), 0)
-  # Check for nvcc
+  # Check for nvcc : on PATH, else under CUDA_HOME (toolkits are often
+  # installed but not on PATH, e.g. /usr/local/cuda)
   NVCC := $(shell which nvcc 2>/dev/null)
+  ifeq ($(NVCC),)
+    ifneq ($(CUDA_HOME),)
+      NVCC := $(wildcard $(CUDA_HOME)/bin/nvcc)
+    endif
+  endif
 
   ifneq ($(NVCC),)
     # Check CUDA version by compiling a simple test
@@ -260,7 +281,10 @@ ifneq ($(ZSTD_CUDA), 0)
       # Add CUDA include path and library.
       # -Wa,* flags are dropped : nvcc splits -Xcompiler arguments on commas,
       # which breaks them for the host compiler.
-      ZSTD_CUDA_XCOMPILER_CFLAGS := $(filter-out -Wa$(ZSTD_CUDA_COMMA)--noexecstack,$(CFLAGS))
+      # C-only warning flags (cc1plus : "valid for C/ObjC but not for C++")
+      # and -Wundef (fires inside the CUDA toolkit's own headers) are filtered
+      # out : the .cu host pass is C++, and they only add noise.
+      ZSTD_CUDA_XCOMPILER_CFLAGS := $(filter-out -Wa$(ZSTD_CUDA_COMMA)--noexecstack -Wstrict-prototypes -Wmissing-prototypes -Wdeclaration-after-statement -Wc++-compat -Wundef,$(CFLAGS))
       # expanded at parse time : LIB_SRCDIR is a recursive variable whose
       # expansion depends on $(MAKEFILE_LIST), which make pollutes with .d
       # dependency files before recipe execution
@@ -296,22 +320,13 @@ ifneq ($(ZSTD_CUDA), 0)
         ZSTD_CUDA_LDFLAGS += -L$(CUDA_LIB_DIR)
       endif
 
-      # Add the .cu file to the build - it will be compiled by nvcc.
-      # The object is placed in the build tree (conf directory), not in the
-      # source tree. This section defines the LIB build's object; the programs
-      # build defines its own (see programs/Makefile).
-      ifeq ($(CURDIR),$(LIB_SRCDIR))
-      ZSTD_GPU_MATCH_OBJ := $(ZSTD_STATICLIB_DIR)/zstd_cuda_matchfinder.o
-
-      # Rule to compile .cu file with nvcc
-      $(ZSTD_GPU_MATCH_OBJ): $(LIB_SRCDIR)/compress/zstd_cuda_matchfinder.cu | $(ZSTD_STATICLIB_DIR)
-		@echo "Compiling GPU match finder with nvcc"
-		$(Q)$(NVCC) $(NVCCFLAGS) -c $< -o $@
-
-      # Add the object file to the static and dynamic libraries
-      ZSTD_STATICLIB_OBJ += $(ZSTD_GPU_MATCH_OBJ)
-      ZSTD_DYNLIB_OBJ   += $(ZSTD_GPU_MATCH_OBJ)
-      endif
+      # The .cu object rule and its addition to the archive object lists
+      # live in lib/Makefile : ZSTD_STATICLIB_DIR / ZSTD_DYNLIB_DIR are only
+      # known there (after the BUILD_DIR re-entry), and the archive rules
+      # expand their prerequisites at parse time. Registering them here was
+      # silently clobbered by lib/Makefile's ':=' reassignment and expanded
+      # the build dir too early (the object path came out as
+      # "/zstd_cuda_matchfinder.o").
 
       # Add the header to the public headers
       ZSTD_COMPRESS_HEADERS += $(LIB_SRCDIR)/compress/zstd_cuda_matchfinder.h
