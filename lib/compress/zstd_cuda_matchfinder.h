@@ -354,7 +354,15 @@ void ZSTD_gpuHostProfPhase(unsigned phase, double t0, double t1);
 size_t ZSTD_initGpuMatchFinderForCtx(ZSTD_CCtx* zc);
 
 /**
- * Reset the window/table state for a new frame.
+ * Reset the match finder to its full fresh state : window/table, the batch
+ * bookkeeping (batchInfo[] included), the G19 chunk-pipeline state and the
+ * prime fields - everything ZSTD_createGpuMatchFinder leaves zeroed, plus
+ * the table clear. Unlike the light per-frame reset (ZSTD_resetGpuMatchFinder,
+ * which keeps the global block index continuous across the frames of one
+ * CCtx), this restarts the block index at 0. G43 phase 3 : the persistent
+ * GPU server applies it when a retained match finder is reused by a new
+ * session, so a reused daemon-side match finder is state-identical to a
+ * freshly created one and frames stay bit-identical to the local path's.
  */
 size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF);
 

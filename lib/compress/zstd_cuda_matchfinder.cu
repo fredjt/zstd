@@ -1368,6 +1368,20 @@ size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->batchStagingOffset[0] = 0;
     gpuMF->batchSeqsCopied[0] = gpuMF->batchSeqsCopied[1] = 0;
     gpuMF->batchIdx = 0;
+    /* G43 phase 3 : the per-submitted-batch bookkeeping back to its fresh
+     * (calloc) state, exactly as creation leaves it. The light per-frame
+     * reset (ZSTD_resetGpuMatchFinder) clears seqsCopied/synced too ; a
+     * match finder reused after a session (the daemon's keep-alive) must
+     * not carry a synced=1 slot into the next one - waitBlock would skip
+     * the D2H sync for it and hand back stale sequences. Submit rewrites
+     * these fields before waitBlock reads them today, but the fresh-state
+     * contract of this reset should not depend on that ordering. */
+    for (unsigned i = 0; i < ZSTD_GPU_DEPTH; i++) {
+        gpuMF->batchInfo[i].buf = 0;
+        gpuMF->batchInfo[i].count = 0;
+        gpuMF->batchInfo[i].seqsCopied = 0;
+        gpuMF->batchInfo[i].synced = 0;
+    }
     /* G19 chunk pipeline state (the global block index restarts at 0). */
     gpuMF->chunkSrc = NULL;
     gpuMF->chunkSize = 0;
