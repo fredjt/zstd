@@ -1658,3 +1658,52 @@ client hung up / shutting down).
 - Environment note: the programs/lib Makefiles split on spaces in the
   build path ("Unsloth Studio"); the CLI for these tests was built
   from a space-free copy (/tmp/zsrc). Not a code issue.
+
+## G43 phase 3d (2026-12-09) : zero-copy feed ring - the chunk never gets copied
+
+Phase 3b moved the 8 MB chunk off the socket (memfd + SCM_RIGHTS) but the
+client still memcpy'd the ring slot into a *fresh* memfd per chunk:
+memfd_create + ftruncate + 8 MB write() (fresh page-cache pages : allocate
++ zero + copy) + close. 3d deletes that step - the ring slot itself
+becomes a mapping of its own memfd, registered in the library, and the
+transport hands the daemon the ring's own fd. The daemon mmaps the very
+pages the reader thread filled.
+
+**Pieces.** `lib/compress/zstd_gpu_shm_ring.c` : the registry (16 slots,
+lock-free, documented single-threaded GPU-path contract) + `ZSTD_gpuRing_
+alloc/release/lookup` declared ZSTDLIB_API in zstd.h (the setGpuNextInput
+pattern - unconditional, so every build links them; stubs off-Linux).
+`programs/fileio.c` : ring slots come from `ZSTD_gpuRing_alloc` (malloc
+fallback per slot); `_stop` releases. Transport : lookup-before-send in
+chunkBegin (offset always 0 for a chunk) and block (offset != 0 needs
+`ZSRV_CAP_SHM_OFF`, else copy path); `remote_send_shm_borrow` never closes
+the fd (the ring owns it; the daemon's SCM_RIGHTS ref is independent).
+`ZSRV_BORROW=0` = A/B control back to the 3b copy path. Daemon :
+`zsrv_shm_map(fd, offset, len)` (page-rounded, range fstat-validated) +
+16-byte payload parse (u64 size [+ u64 offset]); advertises CAP_SHM_OFF.
+
+**Reuse safety.** The daemon may hold a stale mapping of a slot the ring
+already refilled, but it only reads [offset, offset+srcSize) of the
+current CHUNK_BEGIN's mapping, and the ring protocol guarantees every
+block of chunk k is staged before compressStream2(k) returns, while _next()
+authorizes a refill only for slot (k-1) % d after chunk k's CHUNK_BEGIN
+was sent. The client never closes a borrowed fd, so the daemon's reference
+keeps the memfd alive across ring teardown.
+
+**Result** (RTX 3070, 256 MB rep, min-of-3, wall): borrow **235-265 ms**
+vs copy **457-549 ms** vs inline **485 ms** - 2.0x vs the 3b path; the
+daemon-side CHUNK_BEGIN_SHM work is identical (~1.5-2 ms), the whole delta
+is the client's per-chunk fresh-memfd page work (~8 ms/chunk x 32).
+Daemon ZSRV_TIME sums : 211 ms (borrow) vs 492 ms (copy) per session.
+
+**Verified.** 16 MB `889d4ac1...` and 256 MB `c51a6bff...` baselines
+exact (remote, sync-borrow, sync-copy, sync-inline, old-daemon-compat,
+local-no-daemon - all six ways identical); strace memfd_create counts :
+borrow 3 (ring startup only) vs copy 35 (256 MB), sync 3 vs 131 (16 MB),
+old-daemon sync 129 = 3 + 126 offset-copies + 2 offset-0 borrows exactly
+as the caps gate predicts; probe 4/4 PASS vs in-process reference;
+roundtrip byte-exact; random-16 MB remote == local; zero memfd fds left
+in the daemon after 4x256 MB sessions; multi-client queue under 3d ok
+(MF_CREATE queued 233 ms, both frames correct); old 3c daemon + new
+client fully compatible (offset-0 chunks borrow against it, offset blocks
+fall back to copy).
