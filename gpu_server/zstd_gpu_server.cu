@@ -134,6 +134,19 @@ static pthread_cond_t  g_mfCond;               /* CLOCK_MONOTONIC, init in main 
  * gets ZSRV_EBUSY (the library maps that to its CPU fallback). */
 static double g_mfWaitSec = 0;
 
+/* G43 phase 3e : idle-free. The keep-alive match finder (phase 3) holds
+ * its device buffers for the daemon's lifetime ; on a shared machine that
+ * VRAM should not stay taken while no client is around. ZSRV_IDLE_SEC
+ * (default 300, 0 = never) frees the retained - unowned - match finder
+ * after that many seconds without ANY client activity (a new connection,
+ * or a request on any session). The next MF_CREATE pays one create
+ * (~23 ms, exactly what a fresh daemon pays). The watcher thread polls at
+ * 500 ms and stops within one poll of g_shutdown. */
+static double g_idleSec = 300.0;
+static double g_lastActivityMs = 0;   /* zsrv_now_ms() at the last activity ; written under g_mfLock */
+static pthread_t g_idleThread;
+static int g_idleThreadRunning = 0;
+
 /* G43 phase 3b : shared-memory chunk payloads. ZSRV_SHM=0 turns the
  * feature off (the daemon then advertises no caps and refuses the *_SHM
  * tags). The per-session mapping lives in zsrv_session_t. */
@@ -484,6 +497,49 @@ static void zsrv_mf_release_orphan(zsrv_session_t* S)
     pthread_mutex_unlock(&g_mfLock);
 }
 
+/* G43 phase 3e : stamp the idle clock. Called on every accepted connection
+ * and every request received on any session ; the lock is uncontended in
+ * practice (the MF paths hold it only briefly) and keeps the stamp a
+ * single coherent write against the watcher's reads. */
+static void zsrv_touch(void)
+{
+    pthread_mutex_lock(&g_mfLock);
+    g_lastActivityMs = zsrv_now_ms();
+    pthread_mutex_unlock(&g_mfLock);
+}
+
+/* G43 phase 3e : the idle-free watcher. Frees the retained (unowned)
+ * match finder once g_idleSec have passed without activity. While a
+ * session owns the MF there is nothing to do ; a session negotiating
+ * MF_CREATE always touched the clock with its request first, and even a
+ * freed-under-it MF is safe : MF_CREATE treats g_mf == NULL as "create
+ * fresh", which is exactly the state a new daemon starts in. */
+static void* zsrv_idle_thread(void* arg)
+{
+    (void)arg;
+    while (!g_shutdown) {
+        struct timespec ts;
+        ts.tv_sec = 0; ts.tv_nsec = 500 * 1000 * 1000L;
+        nanosleep(&ts, NULL);
+        if (g_idleSec <= 0) continue;
+        pthread_mutex_lock(&g_mfLock);
+        if (g_mf != NULL && !g_mfOwned && g_lastActivityMs > 0) {
+            double const idle = (zsrv_now_ms() - g_lastActivityMs) / 1000.0;
+            if (idle >= g_idleSec) {
+                ZSTD_freeGpuMatchFinder(g_mf);
+                g_mf = NULL;
+                fprintf(stderr, "zstd-gpu-server: idle %.0f s without activity : "
+                        "match finder released, VRAM freed (next session pays one create)\n",
+                        idle);
+                fflush(stderr);
+                pthread_cond_broadcast(&g_mfCond);
+            }
+        }
+        pthread_mutex_unlock(&g_mfLock);
+    }
+    return NULL;
+}
+
 /* G43 phase 3c : sleep on g_mfCond for up to ms milliseconds. The caller
  * holds g_mfLock (cond_timedwait releases it while sleeping). The cond is
  * CLOCK_MONOTONIC (set up in main), so the deadline cannot jump with the
@@ -562,6 +618,8 @@ static void zsrv_session_run(zsrv_session_t* S)
             fflush(stderr);
             break;   /* EOF / error */
         }
+        /* G43 phase 3e : any request from any session resets the idle clock. */
+        zsrv_touch();
         if (h.magic != ZSRV_MAGIC || h.version != ZSRV_PROTO_VERSION) {
             if (recvFd >= 0) close(recvFd);
             zsrv_send_err(c, ZSRV_EPROTOCOL);
@@ -1119,6 +1177,16 @@ int main(void)
             if (end != w && v >= 0) g_mfWaitSec = v;
         }
     }
+    {
+        /* G43 phase 3e : idle-free timeout in seconds (default 300,
+         * 0 = retain the match finder forever, the pre-3e behaviour). */
+        char const* const ienv = getenv("ZSRV_IDLE_SEC");
+        if (ienv != NULL && *ienv != '\0') {
+            char* end = NULL;
+            double const v = strtod(ienv, &end);
+            if (end != ienv && v >= 0) g_idleSec = v;
+        }
+    }
 
     /* The MF-create condition variable waits on a monotonic deadline
      * (ZSRV_MF_WAITSEC must not jump with the wall clock). */
@@ -1170,6 +1238,23 @@ int main(void)
     }
     g_srvFd = srv;
 
+    /* G43 phase 3e : the idle clock starts at daemon start ; the watcher
+     * thread runs for the daemon's whole life (two wakeups a second, and
+     * it stops within one poll of g_shutdown). */
+    {
+        pthread_mutex_lock(&g_mfLock);
+        g_lastActivityMs = zsrv_now_ms();
+        pthread_mutex_unlock(&g_mfLock);
+        if (pthread_create(&g_idleThread, NULL, zsrv_idle_thread, NULL) == 0) {
+            g_idleThreadRunning = 1;
+        } else {
+            fprintf(stderr, "zstd-gpu-server: idle watcher thread create failed - "
+                    "continuing without idle-free\n");
+            fflush(stderr);
+            g_idleSec = 0;   /* nothing watches ; make the state honest */
+        }
+    }
+
     /* G43 phase 3c : accept loop spawns one detached session thread per
      * connection. The old single-threaded loop served one session at a
      * time : a second client's PING (or SHUTDOWN) waited behind an active
@@ -1185,6 +1270,9 @@ int main(void)
             perror("zstd-gpu-server: accept");
             break;
         }
+        /* G43 phase 3e : a new connection is activity. */
+        zsrv_touch();
+
         /* Register the session : a slot holds the fd for the sweep, and
          * the id is the log prefix and the MF ownership token. At the cap
          * the connection is refused (closed) - the client's connect
@@ -1274,6 +1362,10 @@ int main(void)
             _exit(0);
         }
     }
+
+    /* The idle watcher stops within one poll of g_shutdown ; join it before
+     * the retained-MF sweep so the two can never touch g_mf together. */
+    if (g_idleThreadRunning) pthread_join(g_idleThread, NULL);
 
     /* A match finder still retained at shutdown is released here (no
      * session thread is running any more). */
