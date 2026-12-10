@@ -278,12 +278,41 @@ Without a GPU (no driver, `CUDA_VISIBLE_DEVICES=` empty) or when the GPU
 match finder fails to initialize, `--gpu` prints a one-time warning on
 stderr and compresses on the CPU; the output is always a valid zstd frame.
 
+**Persistent GPU server** (optional daemon, removes the per-process init
+cost) : every `zstd --gpu` process pays a CUDA context-init cost (~0.1 s)
+before the first compressed byte. A small standalone daemon can host the
+match finder instead : clients never initialize CUDA, so they pay no init
+floor and need no GPU of their own, and their frames are bit-identical to
+the local-GPU path.
+
+```sh
+# on the GPU machine : build (needs nvcc) and start the daemon
+sh gpu_server/build.sh
+./gpu_server/zstd_gpu_server &       # listens on /tmp/zstd_gpu_server.sock
+
+# on a client : set ZSTD_GPU_SERVER and compress as usual
+ZSTD_GPU_SERVER=1 zstd --gpu -1 input
+```
+
+The socket path defaults to `/tmp/zstd_gpu_server.sock` ; daemon and
+clients both read `ZSTD_GPU_SERVER_SOCK` to point elsewhere.
+`ZSTD_GPU_SERVER` takes any non-empty value other than `0`. The daemon
+serves up to 64 concurrent clients (one thread per connection), keeps the
+warmed match finder alive between runs (`ZSRV_KEEPALIVE=0` disables), and
+frees its VRAM after `ZSRV_IDLE_SEC` seconds without a client (default
+300). Large chunk payloads move through shared memory rather than the
+socket. If the daemon is unreachable or busy, the client prints a one-time
+warning and compresses on the CPU, as without a GPU. Protocol, tuning
+knobs and measurements : `doc/gpu_poc_notes.md` (section G43).
+
 **POC limitations** (see `doc/gpu_poc_notes.md` and `doc/perf_results.md`) :
 match finding only (no GPU entropy coding, decompression, streaming API,
 dictionaries or LZDM); levels 1-5 only - the device kernels implement the
 `fast`, `dfast` and `greedy` strategies, while level 6+ (`lazy`/`bt`) stays
 on the CPU; one GPU context per process and no multi-threaded GPU usage
-(`--gpu` forces single-threaded compression). Speed is data-dependent : the
+(`--gpu` forces single-threaded compression) - the persistent GPU server
+above moves the context into a shared daemon, lifting both constraints for
+clients. Speed is data-dependent : the
 GPU wins on incompressible data (where the CPU's per-position hash lookup
 is the cost) and loses on highly repetitive data (where the CPU finds one
 trivially long match per block); see the results table in
