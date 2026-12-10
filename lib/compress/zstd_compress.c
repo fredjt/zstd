@@ -34,6 +34,10 @@
 #ifdef ZSTD_CUDA
 #include "zstd_cuda_matchfinder.h"
 #include "zstd_gpu_mf_remote.h"   /* G43 phase 2b : remote (daemon-hosted) match finder gate */
+/* One --gpu fallback warning per process, shared by every warn site : the
+ * cctx-init site and the streaming-chunk site below each carried their own
+ * function-scope static flag, so a failing daemon printed it twice. */
+static int g_gpuMfWarned = 0;
 #endif
 
 /* ***************************************************************
@@ -2316,7 +2320,6 @@ static size_t ZSTD_resetCCtx_internal(ZSTD_CCtx* zc,
                 zc->gpuPrimeReady = NULL;
                 zc->gpuPrimeLoaded = NULL;
             } else {
-                static int gpuWarned = 0;
                 /* G43 phase 2b : a remote (daemon-hosted) match finder needs
                  * no local CUDA device - ZSTD_createGpuMatchFinder routes to
                  * the daemon session when ZSTD_GPU_SERVER is set. If the
@@ -2325,13 +2328,13 @@ static size_t ZSTD_resetCCtx_internal(ZSTD_CCtx* zc,
                 /* G43 2b : wanted() first - cudaAvailable()'s first call pays the G39 init floor. */
                 if (ZSTD_gpuMfRemote_wanted() || ZSTD_cudaAvailable()) {
                     size_t const gpuErr = ZSTD_initGpuMatchFinderForCtx(zc);
-                    if (ZSTD_isError(gpuErr) && !gpuWarned) {
+                    if (ZSTD_isError(gpuErr) && !g_gpuMfWarned) {
                         fprintf(stderr, "zstd: GPU match finder initialization failed; using the CPU match finder.\n");
-                        gpuWarned = 1;
+                        g_gpuMfWarned = 1;
                     }
-                } else if (!gpuWarned) {
+                } else if (!g_gpuMfWarned) {
                     fprintf(stderr, "zstd: --gpu requested but no CUDA device is available; using the CPU match finder.\n");
-                    gpuWarned = 1;
+                    g_gpuMfWarned = 1;
                 }
             }
         }
@@ -4756,10 +4759,9 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
         if (!cctx->gpuMF) {
             size_t const err = ZSTD_initGpuMatchFinderForCtx(cctx);
             if (ZSTD_isError(err)) {
-                static int gpuWarned = 0;
-                if (!gpuWarned) {
+                if (!g_gpuMfWarned) {
                     fprintf(stderr, "zstd: GPU match finder initialization failed; using the CPU match finder.\n");
-                    gpuWarned = 1;
+                    g_gpuMfWarned = 1;
                 }
                 gpuChunk = 0;
             }
