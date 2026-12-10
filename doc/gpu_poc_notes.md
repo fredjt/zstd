@@ -1653,8 +1653,6 @@ client hung up / shutting down).
 - 3d (optional): producer feed-ring buffers memfd-backed (the G42
   ring) so the client-side copy disappears too - true end-to-end
   zero-copy.
-- idle-free timeout for shared machines (the retained match finder
-  holds its VRAM for the daemon's lifetime).
 - Environment note: the programs/lib Makefiles split on spaces in the
   build path ("Unsloth Studio"); the CLI for these tests was built
   from a space-free copy (/tmp/zsrc). Not a code issue.
@@ -1707,6 +1705,52 @@ in the daemon after 4x256 MB sessions; multi-client queue under 3d ok
 (MF_CREATE queued 233 ms, both frames correct); old 3c daemon + new
 client fully compatible (offset-0 chunks borrow against it, offset blocks
 fall back to copy).
+
+## G43 phase 3e (2026-12-09) : idle-free - the daemon stops hoarding VRAM
+
+Phase 3's keep-alive match finder held its device buffers for the
+daemon's whole lifetime. On a shared machine that VRAM should not stay
+taken while no client is around : 3e frees the retained (unowned) MF
+after a configurable idle period. `ZSRV_IDLE_SEC` (default **300 s**,
+`0` = retain forever, the pre-3e behaviour), parsed in main's env block
+next to ZSRV_KEEPALIVE/ZSRV_MF_WAITSEC.
+
+**Pieces.** `zsrv_touch()` stamps a global idle clock (`zsrv_now_ms`,
+under `g_mfLock`) ; hooked at accept (every new connection) and at the
+top of every request in `zsrv_session_run`, so ANY client activity
+resets it. `zsrv_idle_thread` : 500 ms poll ; when `g_mf != NULL &&
+!g_mfOwned && idle >= g_idleSec` it frees the MF under `g_mfLock`,
+NULLs it, logs `idle Ns without activity : match finder released, VRAM
+freed`, and broadcasts `g_mfCond`. Main starts the watcher after the
+listener is up and **joins it after the session drain, before the
+retained-MF sweep** - the two can never free `g_mf` together. A failed
+`pthread_create` logs and sets `g_idleSec = 0` (the state stays honest :
+nothing watches, nothing is promised).
+
+**Safety.** An in-flight MF_CREATE is safe against the watcher : it
+touched the clock with its request first, and if the MF were freed
+mid-negotiation, MF_CREATE treats `g_mf == NULL` as "create fresh" -
+exactly the state a new daemon starts in. The cost of a missed window
+is one create (~23 ms), which every fresh daemon pays anyway.
+
+**Verified** (RTX 3070, CLI vs a daemon on a test socket, 11 MB corpus,
+-19, byte-exact roundtrips in every case):
+- A) `ZSRV_IDLE_SEC=3`, one client, 5 s silence -> `idle 3 s without
+  activity : match finder released` ; next client creates fresh
+  (created x2, reused x0).
+- B) `ZSRV_IDLE_SEC=0` -> never releases ; second session logs
+  `match finder reused (keep-alive)` (reused x1, idle-lines 0).
+- C) `ZSRV_IDLE_SEC=2`, a client every ~1 s -> create-then-reuse-then-
+  reuse with zero idle lines during activity, then release after the
+  3.5 s silence.
+
+Harness note (cost two debug rounds) : the client needs BOTH
+`ZSTD_GPU_SERVER=1` (the enable gate) AND `ZSTD_GPU_SERVER_SOCK=<path>`
+(the connect path, which defaults to /tmp/zstd_gpu_server.sock). A
+harness that sets only the former makes every run "pass" while the
+client silently compresses on the CPU - the daemon log shows the
+startup line and no sessions. The phase 3a/3b notes above already
+documented the two-variable rule ; the test script predated it.
 
 ## Build system status (Dec 9, 2026) : Makefile + CUDA path repaired
 
