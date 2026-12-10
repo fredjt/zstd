@@ -2786,6 +2786,42 @@ static void test_decompressTinyDictionary(unsigned tnb)
     ZSTD_freeDCtx(dctx);
 }
 
+static void test_reservedFrameContentSize(unsigned tnb)
+{
+    /* 2^64-1 and 2^64-2 are ZSTD_CONTENTSIZE_UNKNOWN and ZSTD_CONTENTSIZE_ERROR:
+     * they are not valid in an 8-byte Frame_Content_Size.
+     * Frame: magic, descriptor, Window_Descriptor, Frame_Content_Size, then a last raw block "ABC". */
+    BYTE frame[] = { 0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0x00,
+                     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                     0x19, 0x00, 0x00, 'A', 'B', 'C' };
+    BYTE const lowBytes[] = { 0xFF, 0xFE };   /* 2^64-1, 2^64-2 */
+    BYTE dst[16];
+    ZSTD_FrameHeader zfh;
+    ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+    size_t i;
+    CHECK(cctx != NULL);
+
+    DISPLAYLEVEL(3, "test%3u : Frame_Content_Size of 2^64-2 and 2^64-1 are reserved : ", tnb);
+    for (i = 0; i < sizeof(lowBytes); ++i) {
+        frame[6] = lowBytes[i];
+        CHECK_EQ(ZSTD_getErrorCode(ZSTD_decompress(dst, sizeof(dst), frame, sizeof(frame))), ZSTD_error_corruption_detected);
+        CHECK_EQ(ZSTD_getErrorCode(ZSTD_getFrameHeader(&zfh, frame, sizeof(frame))), ZSTD_error_corruption_detected);
+        CHECK_EQ(ZSTD_getFrameContentSize(frame, sizeof(frame)), ZSTD_CONTENTSIZE_ERROR);
+    }
+    /* A valid size in the same 8-byte field is accepted */
+    memset(frame + 6, 0, 8);
+    frame[6] = 3;
+    CHECK_EQ(ZSTD_decompress(dst, sizeof(dst), frame, sizeof(frame)), 3);
+
+    /* The compressor rejects a pledged size of 2^64-2, and accepts 2^64-1 (unknown) and 2^64-3 */
+    CHECK_EQ(ZSTD_getErrorCode(ZSTD_CCtx_setPledgedSrcSize(cctx, ZSTD_CONTENTSIZE_ERROR)), ZSTD_error_parameter_outOfBound);
+    CHECK_Z(ZSTD_CCtx_setPledgedSrcSize(cctx, ZSTD_CONTENTSIZE_UNKNOWN));
+    CHECK_Z(ZSTD_CCtx_setPledgedSrcSize(cctx, ZSTD_CONTENTSIZE_ERROR - 1));
+    DISPLAYLEVEL(3, "OK \n");
+
+    ZSTD_freeCCtx(cctx);
+}
+
 static void FUZ_mdict_testOneShot(void)
 {
     ZSTD_DDict* const a = FUZ_mdict_createDict(1111, 'A');
@@ -4192,6 +4228,8 @@ static int basicUnitTests(U32 const seed, double compressibility)
 
     test_decompressTinyDictionary(testNb++);
 
+    test_reservedFrameContentSize(testNb++);
+
     test_decoderPointerBoundaries(testNb++);
 
     test_huffmanCodeLength(testNb++);
@@ -4246,6 +4284,19 @@ static int basicUnitTests(U32 const seed, double compressibility)
        char const skippable8[] = "\x50\x2a\x4d\x18\xf8\xff\xff\xff";
        size_t const size = ZSTD_decompress(NULL, 0, skippable8, 8);
        if (!ZSTD_isError(size)) goto _output_error;
+    }
+    DISPLAYLEVEL(3, "OK \n");
+
+    DISPLAYLEVEL(3, "test%3i : skippable frame with Frame_Size >= 0xFFFFFFF8 : ", testNb++);
+    {   /* User_Data can be up to 0xFFFFFFFF bytes (RFC 8878, 3.1.2).
+         * On 64-bit, this frame is valid but truncated here: report srcSize_wrong,
+         * the way ZSTD_decompressStream() accepts the frame (#4882).
+         * On 32-bit, the frame size doesn't fit in a size_t. */
+        BYTE const skippable8[] = { 0x50, 0x2a, 0x4d, 0x18, 0xf8, 0xff, 0xff, 0xff };
+        ZSTD_ErrorCode const expected = MEM_64bits() ? ZSTD_error_srcSize_wrong
+                                                     : ZSTD_error_frameParameter_unsupported;
+        CHECK_EQ(ZSTD_getErrorCode(ZSTD_findFrameCompressedSize(skippable8, sizeof(skippable8))), expected);
+        CHECK_EQ(ZSTD_getErrorCode(ZSTD_decompress(NULL, 0, skippable8, sizeof(skippable8))), expected);
     }
     DISPLAYLEVEL(3, "OK \n");
 
@@ -6406,6 +6457,20 @@ static int basicUnitTests(U32 const seed, double compressibility)
         }
         DISPLAYLEVEL(3, "OK, created dictionary of size %u \n", (unsigned)dictSize);
 
+        /* This input makes the legacy trainer merge segments in ways which move entries
+         * of its segment table, exercising the assert()s in ZDICT_insertDictItem() */
+        DISPLAYLEVEL(3, "test%3i : ZDICT_trainFromBuffer_legacy : ", testNb++);
+        { U32 u; for (u=0; u<nbSamples; u++) samplesSizes[u] = sampleUnitSize; }
+        {   ZDICT_legacy_params_t legacyParams;
+            size_t legacyDictSize;
+            memset(&legacyParams, 0, sizeof(legacyParams));
+            legacyDictSize = ZDICT_trainFromBuffer_legacy(dictBuffer, dictBufferCapacity,
+                                                          CNBuffer, samplesSizes, nbSamples,
+                                                          legacyParams);
+            if (ZDICT_isError(legacyDictSize)) goto _output_error;
+            DISPLAYLEVEL(3, "OK, created dictionary of size %u \n", (unsigned)legacyDictSize);
+        }
+
         DISPLAYLEVEL(3, "test%3i : Multithreaded FASTCOVER dictBuilder : ", testNb++);
         { U32 u; for (u=0; u<nbSamples; u++) samplesSizes[u] = sampleUnitSize; }
         {   ZDICT_fastCover_params_t fastCoverParams;
@@ -7982,6 +8047,31 @@ static int basicUnitTests(U32 const seed, double compressibility)
         }
 
         ZSTD_freeCCtx(cctx);
+        free(seqs);
+    }
+    DISPLAYLEVEL(3, "OK \n");
+
+    DISPLAYLEVEL(3, "test%3i : ZSTD_generateSequences doesn't affect later compressions : ", testNb++);
+    {
+        size_t const srcSize = 150 KB;
+        size_t const seqsCapacity = ZSTD_sequenceBound(srcSize);
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        ZSTD_Sequence* const seqs = (ZSTD_Sequence*)calloc(seqsCapacity, sizeof(ZSTD_Sequence));
+        ZSTD_Sequence* const seqsCopy = (ZSTD_Sequence*)malloc(seqsCapacity * sizeof(ZSTD_Sequence));
+        size_t cSizeBefore, cSizeAfter;
+
+        if (cctx == NULL || seqs == NULL || seqsCopy == NULL) goto _output_error;
+        RDG_genBuffer(CNBuffer, srcSize, compressibility, 0., seed);
+
+        CHECK_VAR(cSizeBefore, ZSTD_compress2(cctx, compressedBuffer, compressedBufferSize, CNBuffer, srcSize));
+        CHECK_Z(ZSTD_generateSequences(cctx, seqs, seqsCapacity, CNBuffer, srcSize));
+        memcpy(seqsCopy, seqs, seqsCapacity * sizeof(ZSTD_Sequence));
+        CHECK_VAR(cSizeAfter, ZSTD_compress2(cctx, compressedBuffer, compressedBufferSize, CNBuffer, srcSize));
+        CHECK_EQ(cSizeAfter, cSizeBefore);
+        CHECK_EQ(memcmp(seqs, seqsCopy, seqsCapacity * sizeof(ZSTD_Sequence)), 0);
+
+        ZSTD_freeCCtx(cctx);
+        free(seqsCopy);
         free(seqs);
     }
     DISPLAYLEVEL(3, "OK \n");

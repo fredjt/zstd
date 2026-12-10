@@ -484,6 +484,9 @@ size_t ZSTD_getFrameHeader_advanced(ZSTD_FrameHeader* zfhPtr, const void* src, s
             assert(src != NULL);
             ZSTD_memcpy(hbuf, src, toCopy);
             if ( MEM_readLE32(hbuf) != ZSTD_MAGICNUMBER ) {
+#if defined(ZSTD_LEGACY_SUPPORT) && (ZSTD_LEGACY_SUPPORT>=1)
+                if (ZSTD_isLegacy(hbuf, 4)) return minInputSize;   /* legacy frames are supported too */
+#endif
                 /* not a zstd frame : let's check if it's a skippable frame */
                 MEM_writeLE32(hbuf, ZSTD_MAGIC_SKIPPABLE_START);
                 ZSTD_memcpy(hbuf, src, toCopy);
@@ -554,7 +557,11 @@ size_t ZSTD_getFrameHeader_advanced(ZSTD_FrameHeader* zfhPtr, const void* src, s
             case 0 : if (singleSegment) frameContentSize = ip[pos]; break;
             case 1 : frameContentSize = MEM_readLE16(ip+pos)+256; break;
             case 2 : frameContentSize = MEM_readLE32(ip+pos); break;
-            case 3 : frameContentSize = MEM_readLE64(ip+pos); break;
+            case 3 : frameContentSize = MEM_readLE64(ip+pos);
+                     /* ZSTD_CONTENTSIZE_UNKNOWN and ZSTD_CONTENTSIZE_ERROR are not sizes */
+                     RETURN_ERROR_IF(frameContentSize >= ZSTD_CONTENTSIZE_ERROR, corruption_detected,
+                                     "Frame_Content_Size of 2^64-2 or 2^64-1 is not allowed");
+                     break;
         }
         if (singleSegment) windowSize = frameContentSize;
 
@@ -610,7 +617,9 @@ static size_t readSkippableFrameSize(void const* src, size_t srcSize)
     RETURN_ERROR_IF(srcSize < ZSTD_SKIPPABLEHEADERSIZE, srcSize_wrong, "");
 
     sizeU32 = MEM_readLE32((BYTE const*)src + ZSTD_FRAMEIDSIZE);
-    RETURN_ERROR_IF((U32)(sizeU32 + ZSTD_SKIPPABLEHEADERSIZE) < sizeU32,
+    /* Frame_Size can be up to 0xFFFFFFFF. Only reject it when the total
+     * frame size can't be represented in a size_t (32-bit builds). */
+    RETURN_ERROR_IF(skippableHeaderSize + sizeU32 < skippableHeaderSize,
                     frameParameter_unsupported, "");
     {   size_t const skippableSize = skippableHeaderSize + sizeU32;
         RETURN_ERROR_IF(skippableSize > srcSize, srcSize_wrong, "");
@@ -2213,8 +2222,10 @@ size_t ZSTD_decompressStream(ZSTD_DStream* zds, ZSTD_outBuffer* output, ZSTD_inB
             ZSTD_FALLTHROUGH;
 
         case zdss_loadHeader : {
-            /* Legacy dispatch and the one-shot decoder both start at istart.
-             * Equality means no header bytes came from an earlier call.
+            /* The one-shot decoder starts at istart, so it is only used when
+             * no header bytes came from an earlier call (equality below).
+             * Legacy dispatch instead replays the buffered header from
+             * headerBuffer, so it also handles headers split across calls.
              * Check istart first to avoid subtracting NULL on empty input. */
             int const headerFromThisCall = istart != NULL
                     && (size_t)(ip - istart) == zds->lhSize;
@@ -2231,8 +2242,7 @@ size_t ZSTD_decompressStream(ZSTD_DStream* zds, ZSTD_outBuffer* output, ZSTD_inB
             {   size_t const hSize = ZSTD_getFrameHeader_advanced(&zds->fParams, zds->headerBuffer, zds->lhSize, zds->format);
                 if (ZSTD_isError(hSize)) {
 #if defined(ZSTD_LEGACY_SUPPORT) && (ZSTD_LEGACY_SUPPORT>=1)
-                    U32 const legacyVersion = headerFromThisCall
-                            ? ZSTD_isLegacy(istart, (size_t)(iend-istart)) : 0;
+                    U32 const legacyVersion = ZSTD_isLegacy(zds->headerBuffer, zds->lhSize);
                     if (legacyVersion) {
                         ZSTD_DDict const* const ddict = useDDictSet ? NULL : ZSTD_getDDict(zds);
                         const void* const dict = ddict ? ZSTD_DDict_dictContent(ddict) : NULL;
@@ -2246,7 +2256,13 @@ size_t ZSTD_decompressStream(ZSTD_DStream* zds, ZSTD_outBuffer* output, ZSTD_inB
                                     zds->previousLegacyVersion, legacyVersion,
                                     dict, dictSize), "");
                         zds->legacyVersion = zds->previousLegacyVersion = legacyVersion;
-                        {   size_t const hint = ZSTD_decompressLegacyStream(zds->legacyContext, legacyVersion, output, input);
+                        {   /* the frame header may have been buffered by previous calls : replay it first */
+                            ZSTD_inBuffer header;
+                            size_t hint;
+                            header.src = zds->headerBuffer; header.size = zds->lhSize; header.pos = 0;
+                            FORWARD_IF_ERROR(ZSTD_decompressLegacyStream(zds->legacyContext, legacyVersion, output, &header), "");
+                            input->pos = (size_t)(ip - (const char*)(input->src));
+                            hint = ZSTD_decompressLegacyStream(zds->legacyContext, legacyVersion, output, input);
                             if (hint==0) zds->streamStage = zdss_init;   /* or stay in stage zdss_loadHeader */
                             return hint;
                     }   }

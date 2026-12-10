@@ -1285,6 +1285,9 @@ size_t ZSTD_CCtx_setPledgedSrcSize(ZSTD_CCtx* cctx, unsigned long long pledgedSr
     DEBUGLOG(4, "ZSTD_CCtx_setPledgedSrcSize to %llu bytes", pledgedSrcSize);
     RETURN_ERROR_IF(cctx->streamStage != zcss_init, stage_wrong,
                     "Can't set pledgedSrcSize when not in init stage.");
+    /* ZSTD_CONTENTSIZE_ERROR is not a size: it is not a valid Frame_Content_Size */
+    RETURN_ERROR_IF(pledgedSrcSize == ZSTD_CONTENTSIZE_ERROR, parameter_outOfBound,
+                    "pledgedSrcSize of 2^64-2 is not allowed");
     cctx->pledgedSrcSizePlusOne = pledgedSrcSize+1;
     return 0;
 }
@@ -2190,6 +2193,8 @@ static size_t ZSTD_resetCCtx_internal(ZSTD_CCtx* zc,
     DEBUGLOG(4, "ZSTD_resetCCtx_internal: pledgedSrcSize=%u, wlog=%u, useRowMatchFinder=%d useBlockSplitter=%d",
                 (U32)pledgedSrcSize, params->cParams.windowLog, (int)params->useRowMatchFinder, (int)params->postBlockSplitter);
     assert(!ZSTD_isError(ZSTD_checkCParams(params->cParams)));
+    RETURN_ERROR_IF(pledgedSrcSize == ZSTD_CONTENTSIZE_ERROR, parameter_outOfBound,
+                    "pledgedSrcSize of 2^64-2 is not allowed");
 
     zc->isFirstBlock = 1;
 
@@ -3614,6 +3619,7 @@ size_t ZSTD_generateSequences(ZSTD_CCtx* zc, ZSTD_Sequence* outSeqs,
     const size_t dstCapacity = ZSTD_compressBound(srcSize);
     void* dst; /* Make C90 happy. */
     SeqCollector seqCollector;
+    size_t nbSeqs;
     {
         int targetCBlockSize;
         FORWARD_IF_ERROR(ZSTD_CCtx_getParameter(zc, ZSTD_c_targetCBlockSize, &targetCBlockSize), "");
@@ -3636,11 +3642,15 @@ size_t ZSTD_generateSequences(ZSTD_CCtx* zc, ZSTD_Sequence* outSeqs,
 
     {
         const size_t ret = ZSTD_compress2(zc, dst, dstCapacity, src, srcSize);
+        nbSeqs = zc->seqCollector.seqIndex;
         ZSTD_customFree(dst, ZSTD_defaultCMem);
+        /* Stop collecting: later compressions with @zc must neither skip
+         * entropy coding nor write into @outSeqs. */
+        ZSTD_memset(&zc->seqCollector, 0, sizeof(zc->seqCollector));
         FORWARD_IF_ERROR(ret, "ZSTD_compress2 failed");
     }
-    assert(zc->seqCollector.seqIndex <= ZSTD_sequenceBound(srcSize));
-    return zc->seqCollector.seqIndex;
+    assert(nbSeqs <= ZSTD_sequenceBound(srcSize));
+    return nbSeqs;
 }
 
 size_t ZSTD_mergeBlockDelimiters(ZSTD_Sequence* sequences, size_t seqsSize) {
