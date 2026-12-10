@@ -1295,7 +1295,8 @@ alive - a one-shot `zstd file` with no daemon still pays init.
   present), so the real encoder benefits, not just a test tool.
 - Phase 3 : optimization - shared-memory zero-copy, preserve the pipeline
   overlap across the IPC boundary, multi-client.
-- Phase 4 : verification - bit-identical frames, G5 suite, roundtrips;
+- Phase 4 (done 2026-12-10 - result section at the end of this file) :
+  verification - bit-identical frames, G5 suite, roundtrips;
   measure the floor removal on small files; refresh the numbers.
 
 **Risks / non-goals.** This sits against the POC's "upstream-friendly API"
@@ -1650,9 +1651,6 @@ client hung up / shutting down).
   refused : 64 sessions open (cap)"), daemon alive.
 
 ### Remaining
-- 3d (optional): producer feed-ring buffers memfd-backed (the G42
-  ring) so the client-side copy disappears too - true end-to-end
-  zero-copy.
 - Environment note: the programs/lib Makefiles split on spaces in the
   build path ("Unsloth Studio"); the CLI for these tests was built
   from a space-free copy (/tmp/zsrc). Not a code issue.
@@ -1782,3 +1780,122 @@ documented the two-variable rule ; the test script predated it.
   which never compiles CUDA code), and the match-finder creation no longer
   punning-casts (ZSTD_GpuMatchFinder**)&void*. Remaining warnings in a
   CUDA make build are all inside CUDA toolkit headers.
+
+## G43 phase 4 (2026-12-10) : verification + floor numbers - the daemon arc closes
+
+Final-HEAD verification of the whole G43 arc (phases 1, 2a, 2b, 3a-3e
+and the build fixes), plus the floor-removal measurement the design
+promised. No code changes in this phase : verification found no
+regressions. Machine : dev0 (RTX 3070), shared - llama-server and
+studio hold contexts and several GB of VRAM throughout, so every
+absolute number below carries that state (the MC A/B quantifies it).
+
+### Build freshness
+
+- CMake GPU lib + CLI : incremental rebuild a no-op - the existing
+  binaries already contain the last code commits (the Dec 9 build
+  postdates 640afd6bd / a4f409f06).
+- gpu_server tools : rebuilt. nvcc's `-arch=native` detection fails in
+  this environment ("Cannot find valid GPU for '-arch=native', default
+  arch is used"), so the tools were rebuilt with an explicit sm_86 and
+  verified with cuobjdump : every cubin sm_86, no default-arch
+  fallback in zstd_gpu_server or gpu_mf_local.
+- Daemon : fresh start on dev0, ZSRV_IDLE_SEC=0 (retain forever) for
+  the verification window; warm-start log "warm CUDA context ...
+  kernel result 42" - the one-time init is amortized over all clients.
+
+### Bit-identity matrix (corrected two-env-var harness)
+
+24/24 cells bit-identical, local GPU vs daemon-remote, every remote
+frame `-t` checked, round-trip decoded and cmp'd : rep1m/rep8m/rnd2m/
+per2m x L1/3/5 x async/sync. Plus :
+- L19-OK (beyond the GPU gate : CPU both sides, validity + roundtrip).
+- MULTIFRAME-OK (archive of rep1m + rnd2m - CCtx/MF reuse across
+  files, exercises the reset path).
+- DICT-OK (-D dict.bin on rep1m, local == remote, dict roundtrip).
+- NO-VISIBLE-DEVICE : the first harness run flagged BAD on a filename
+  collision in the harness itself (the per-cell local reference output
+  lacked the content in its name, so the last cell overwrote it).
+  Re-checked manually : with CUDA_VISIBLE_DEVICES= empty the daemon
+  still serves, the frame md5 equals the local GPU reference
+  (1ca644ea...), the daemon logs "match finder reused (keep-alive)",
+  and no fallback warning is emitted. Contract holds : a GPU-less
+  client gets GPU service. (1 MB of 'A' is 53 B on the GPU path - the
+  "suspicious" tiny frame was the right one.)
+- The two-env-var trap stays documented : remote needs BOTH
+  ZSTD_GPU_SERVER=1 and ZSTD_GPU_SERVER_SOCK=<path>; setting only the
+  first connects to the default socket or silently falls back.
+
+### Suites
+
+- G5 local (in-process GPU) : 36/36 (8 s).
+- G5 remote (daemon)        : 36/36 (4 s).
+- Probe matrix (gpu_mf_local reference vs gpu_mf_probe daemon client,
+  20 MB rep + 20 MB rnd x chunk + sync, SHM forced ZSRV_SHM_MIN=0) :
+  4/4 sequence dumps bit-identical (153 blocks each), every client
+  prints "CUDA calls in this process: 0". Reference-tool context-init
+  223.5-235.7 ms; daemon-client ping 0.46-3.19 ms; session 23.1-24.9
+  ms (chunk, 1 shm message) / 59.5-62.9 ms (sync, 153 shm messages).
+  The reference tool's init path is not the CLI's - the floor numbers
+  below are CLI wall, what users actually see.
+
+### The floor, measured (CLI wall, L3, median (min) ms, run 1 / run 2)
+
+Run 1 = 5 iterations, run 2 = 7, same input files both times :
+
+| cell | cpu | gpu-cold (in-process) | daemon |
+|---|---|---|---|
+| 64KB rep | 6.7 (5.2) / 5.5 (4.9) | 185.2 (182.9) / 176.3 (162.3) | 8.4 (7.8) / 7.5 (6.2) |
+| 1MB rep | 8.8 (8.2) / 8.9 (7.1) | 170.7 (169.6) / 176.6 (171.3) | 7.8 (6.5) / 9.8 (7.7) |
+| 1MB rnd | 8.6 (8.1) / 9.1 (8.0) | 172.2 (163.3) / 171.9 (161.0) | 11.1 (9.3) / 10.8 (8.9) |
+| 8MB rep | 16.7 (15.3) / 15.8 (15.1) | 181.5 (180.6) / 180.2 (159.5) | 20.3 (17.2) / 22.5 (21.4) |
+
+- The in-process GPU floor is FLAT ~170-185 ms across every size - it
+  is the per-process context init, nothing else. At 64 KB the GPU path
+  is ~27x slower than CPU end-to-end because of it.
+- The daemon removes the floor : 64 KB 185 -> 7.5-8.4 ms (~22-24x),
+  1 MB rnd 172 -> 10.8-11.1 ms (~16x). Daemon vs CPU end-to-end lands
+  at 0.89-1.42x across the two runs and four cells (1 MB rep daemon
+  beats CPU outright in run 1, 7.8 vs 8.8). What is left on top is
+  process startup (~5-6 ms, present in the cpu column too) plus
+  ~2-3 ms of IPC/session.
+- First daemon run of a cell spikes to 40-58 ms in both runs (cells
+  1/2/4 : 49.7/40.0/-/57.9 and 42.1/41.2/-/54.5; cell 3 shows only a
+  mild ~12 ms). The daemon log shows keep-alive reuse for the bench
+  sessions - no per-session match-finder creation - so the spikes are
+  not daemon-side state; they are consistent with GPU clock ramp /
+  contention on the shared machine after the interleaved gpu-cold
+  cells churn their own contexts. Steady-state minimums 6.2-21.4 ms.
+
+### Why today's floor is ~180 ms and not G39's 95 ms
+
+G39's CUDA_DEVICE_MAX_CONNECTIONS=1 default IS in effect : the setenv
+runs before the first CUDA call in ZSTD_cudaAvailable(), and a code
+pass confirmed nothing in lib/ or programs/ touches CUDA earlier. A/B
+on 64 KB gpu-cold, 3 runs each : MC unset (code sets 1) 178-191 ms,
+MC=1 explicit 172-192 ms, MC=32 1142-1186 ms. Today's ~180 ms vs G39's
+95 ms (quiet machine, 2026-12-08) is machine state - context creation
+costs more on a device that already holds contexts and allocations.
+MC=32 measuring ~1.15 s under contention makes the G39 default worth
+more on a shared box, not less. The daemon removes the floor regardless
+of which init cost applies.
+
+### 256 MB reference
+
+local == remote == the documented md5 c51a6bff590dd33be9c87f2a80e1567e,
+round-trip exact. Wall 334 ms local vs 295 ms remote - the daemon path
+is faster at 256 MB too (no per-process init on the client). A later
+re-run with the daemon stopped produced the documented G8 behaviour -
+fallback warning plus a valid CPU frame - re-confirming the degradation
+contract on the final HEAD.
+
+### The arc, closed
+
+Phase 1 (mechanism proof : 0.80 ms warm round-trip vs 228 ms cold init
+in the same process) -> 2a (match finder hosted in the daemon) -> 2b
+(the library routes through it) -> 3a-3e (keep-alive, shm chunks,
+threaded multi-client, zero-copy feed ring, idle-free) -> Phase 4
+(this). Every phase's contract held : frames bit-identical at every
+step, G5 36/36 on both paths, the client never touches CUDA, and the
+per-process init floor - the POC's last structural cost - is gone from
+the daemon path.
