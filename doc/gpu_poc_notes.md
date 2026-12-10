@@ -1899,3 +1899,38 @@ threaded multi-client, zero-copy feed ring, idle-free) -> Phase 4
 step, G5 36/36 on both paths, the client never touches CUDA, and the
 per-process init floor - the POC's last structural cost - is gone from
 the daemon path.
+
+## Upstream sync + daemon-parity re-verification (2026-12-10)
+
+`dev` merged `upstream/dev` (facebook/zstd) `328e4157b..ec54f30ac`
+(12 commits : FCS `2^64-2` rejection, `ZSTD_generateSequences()`
+seqCollector reset, legacy split-header decode, skippable-frame
+`Frame_Size` fix, dictBuilder merge-fixpoint fix, dibio underflow
+guard, clang-cl capability checks, row-MF `restrict`, Windows build +
+workflow fixes). Merge `cafd88f7a` : clean, the only overlaps with our
+work were `zstd_compress.c` and `zstd.h`, and no GPU/MF file was
+touched upstream. CI green (commit + nightly).
+
+Verification on the merged tree : CUDA and non-CUDA builds clean, G5
+suite 36/36 local and 36/36 remote (daemon up, wall 9 s -> 4 s),
+daemon-down fallback contract (one warning + valid frame), and a
+parity sweep re-running the bit-identity claim after the merge :
+{same-byte 1 M/3 M, rep 1 M/8 M, random 1 M/2 M/5 M, periodic 2 M/3 M,
+base64 1 M/2 M/3 M/4 M} x {levels 1, 3, 5} x {file mode, stdin
+streaming} -> **every cell bit-identical** between the daemon path and
+the local `--gpu` path, zero warnings, the daemon log showing 37+
+sessions each with a clean MF create / retain / release cycle.
+
+### Gotcha that cost a false alarm : `ZSTD_GPU_SERVER=1` alone is inert
+
+`ZSTD_GPU_SERVER` only *routes* the GPU match finder to the daemon ;
+`--gpu` is what *enables* it. `ZSTD_GPU_SERVER=1 zstd -3 file` produces
+byte-identical output to plain `zstd -3 file` (verified). A parity
+script that forgets `--gpu` on the daemon-side invocation compares a
+CPU frame against a GPU frame and reports a systematic "divergence"
+on every compressible input - which is exactly the phantom this
+session chased first : the sweep "divergences" (all-same-byte, periodic
+>= 256 KB, base64 >= 3 MB) reproduced identically on the pre-merge
+tree once the flags were corrected, because both trees were fine.
+Rule : daemon-path invocations are `ZSTD_GPU_SERVER=1 zstd --gpu ...`
+- both flags, as in the README.
