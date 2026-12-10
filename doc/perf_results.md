@@ -422,3 +422,45 @@ tenants; the depth-2 control reproduces the pre-ring baseline) :
 
 Frames bit-identical (256 MB rep md5 c51a6bff..., 22603 B), G5 36/36,
 untraced wall 0.348 s. Details in `doc/gpu_poc_notes.md` (G42).
+
+## G43 : persistent GPU server - the context-init floor is gone (2026-12-10)
+
+G42 left two stream-start costs : the chunk-0 feed (gone) and the
+context-init floor (~0.10 s, G39-minimized in-process). G43 removes the
+floor entirely - a persistent daemon (`zstd_gpu_server`) owns the CUDA
+context and the match finder; clients stream blocks over a Unix socket
+(shm memfd payloads >= 256 KB) and never initialize CUDA
+(`ZSTD_GPU_SERVER=1` + `ZSTD_GPU_SERVER_SOCK=<path>`; both needed).
+
+Phase 4 verification on the final HEAD : 24/24 bit-identity matrix
+(1MB rep, 8MB rep, 2MB rnd, 2MB periodic x L1/3/5 x async/sync, local
+GPU vs daemon), L19 + multi-frame + dictionary OK, no-visible-device OK (a
+GPU-less client gets GPU service, frame md5-identical to the local GPU
+frame), G5 36/36 local and 36/36 remote, probe 4/4 sequence-identical
+with "0 CUDA calls" client-side, 256 MB md5 c51a6bff... local == remote
+(wall 334 vs 295 ms - remote faster, no client init).
+
+CLI wall, L3, dev0 (shared machine), median (min) ms across two runs :
+
+| cell | cpu | gpu-cold (in-process) | daemon |
+|---|---|---|---|
+| 64KB rep | 5.5-6.7 / 4.9 | 176.3-185.2 / 162.3 | 7.5-8.4 / 6.2 |
+| 1MB rep | 8.8-8.9 / 7.1 | 170.7-176.6 / 169.6 | 7.8-9.8 / 6.5 |
+| 1MB rnd | 8.6-9.1 / 8.0 | 171.9-172.2 / 161.0 | 10.8-11.1 / 8.9 |
+| 8MB rep | 15.8-16.7 / 15.1 | 180.2-181.5 / 159.5 | 20.3-22.5 / 17.2 |
+
+- The in-process floor is FLAT ~170-185 ms at every size (per-process
+  context init, nothing else) ; the daemon removes it (~22x at 64 KB,
+  ~16x at 1 MB) and lands at 0.89-1.42x of the CPU median end-to-end -
+  process startup plus ~2-3 ms of IPC/session is all that is left.
+- Today's floor is ~180 ms, not G39's 95 ms : shared-GPU state. The MC
+  A/B confirms the `CUDA_DEVICE_MAX_CONNECTIONS=1` default in effect
+  (MC=32 measures 1.14-1.19 s on this contended device). Machine state,
+  not a regression; the daemon removes the floor regardless.
+- First daemon run of a cell spikes to 40-58 ms after the interleaved
+  gpu-cold cells (clock ramp / contention on the shared box; daemon
+  keep-alive reuse confirmed in the log - no per-session creation).
+
+Daemon + IPC is against the upstream-friendly-API non-goal - this is
+the POC extension, by design. Details, matrices and the harness story :
+`doc/gpu_poc_notes.md` (G43 + phase 4).
