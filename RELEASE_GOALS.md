@@ -1226,3 +1226,99 @@ behaviour.
 The ~0.51 s wall prediction : met (0.505). The feed and the chunk
 boundaries are now both hidden ; the radix kernel floor (0.83 ms/batch,
 ~45% of GPU busy) is the next kernel-side target.
+
+## G36 (2026-12-07) : fat radix CUDA blocks - DONE, positive, radix -21%
+
+One CUDA block now covers 8 segments of 256 positions (E=8) instead of 1,
+so the per-batch histogram rows shrink 2x (blockHist 2048 -> 1024).
+Radix pipeline (hist+scans+scatter) 484.5 -> 383.8 us/batch (-21%), all
+kernels -14.4%, event-profiler total 1127 -> 974 us/batch. G36b (fused
+next-pass histogram) : negative, reverted - the fused version's extra
+pressure cost more than the saved pass. Bit-identical. Details :
+`doc/gpu_poc_notes.md` (G36).
+
+## G37 (2026-12-07) : cand packing (d_cand 8 B -> 4 B/position) - DONE, positive, search -10%
+
+The candidate cap word turned out to be write-only; dropping it halves
+the candidate traffic (16 -> 8 MB/batch). Search 172.8/173.4 ->
+155.4/155.6 us/batch (-10.2%), and the gain tracks the traffic cut
+(~2.2 us/MB). Bit-identical. Details : `doc/gpu_poc_notes.md` (G37).
+
+## G38 (2026-12-08) : insert off the critical path - DONE, positive, critical path -16.7%
+
+gpuInsert moves to a side stream (event-ordered after the greedy launch;
+every search waits on the *previous* buffer's insert), d_posHash becomes
+per-slot (+32 MB), and both reset paths order the table memset after
+in-flight inserts (reset-race loop 45/45). Compute-stream critical path
+751.2 -> 625.9 us/batch (-16.7%); GPU span neutral at 256 MB (host-paced
+there, as expected). Bit-identical. Details : `doc/gpu_poc_notes.md` (G38).
+
+## G39 (2026-12-08) : CUDA_DEVICE_MAX_CONNECTIONS=1 by default - DONE, positive, init 200 -> 95 ms
+
+The 256 MB wall was never the kernels : context creation (~200 ms, one
+hardware channel per connection) dominated it. A one-line setenv at the
+top of `ZSTD_cudaAvailable()` - the single CUDA choke point, before the
+first CUDA call in the process; overwrite=0 so a user setting wins -
+takes context init 200 -> 95 ms and the 256 MB wall 0.40 -> 0.29 s; all
+kernels unchanged in nsys. Phase 4's A/B re-confirms the default in
+effect (MC=32 measures 1.14-1.19 s on a contended device). Details :
+`doc/gpu_poc_notes.md` (G39).
+
+## G40 (2026-12-08) : gpuSearch table-load hoist (MLP) - NULL, reverted
+
+Hoisting the independent `d_table[h]` load above the dependent perm chain
+changed nothing (search 0.1558 -> 0.1554 ms/batch, noise) : nvcc already
+schedules the independent loads, and ~2M threads hide the chain latency.
+Lesson recorded - search is not load-issue-order-limited; attacking its
+cost needs fewer or wider random reads. G40's prescribed fix
+(perm-composition fusion) was analyzed and rejected first : the composed
+map is scattered on one side of every order. Details :
+`doc/gpu_poc_notes.md` (G40).
+
+## G41 (2026-12-08) : gpuSearch drops the d_posHash read - DONE, positive, search -20%
+
+Search's largest stream was a coalesced 16 MB/batch posHash read whose
+value is recomputable from the prefilter's own window word; dropping it
+takes search 156 -> 125 us/batch on rep (-20%), rnd 16 MB 462.8 -> 447.6
+(-3.3%), batch total 1.822 -> 1.754 ms. Bit-identical. Details :
+`doc/gpu_poc_notes.md` (G41).
+
+## G42 (2026-12-08) : feed prefetch ring - DONE, positive, boundary oscillation killed
+
+The 16 MB-period chunk-boundary gaps were a self-sustaining artifact of
+the two-buffer feed : chunk k+1's fread (3.1 ms) is authorized only at
+chunk k's handover, and it does not fit a fast 2.0 ms chunk - so every
+other boundary paid it. A depth-3 ring (`ZSTD_GPU_PF_DEPTH`, =2 restores
+G35 timing) takes the 256 MB rep GPU span 149 -> 131-133 ms, busy 80 ->
+91%; untraced wall 0.348 s, bit-identical. Details :
+`doc/gpu_poc_notes.md` (G42).
+
+## G43 (2026-12-08/10) : persistent-GPU-server - DONE (phases 1-4), the context-init floor is gone
+
+The per-process CUDA context init (~95 ms quiet, ~180 ms on this shared
+box) is a floor no in-process path can remove. G43 hosts the context +
+match finder in a daemon (`zstd_gpu_server`); clients stream blocks over
+a Unix socket (shm memfd payloads >= 256 KB) and never initialize CUDA.
+Phases : 1 mechanism proof (0.80 ms warm round-trip vs 228 ms cold init);
+2a/2b daemon-hosted MF + library routing (`ZSTD_GPU_SERVER` +
+`ZSTD_GPU_SERVER_SOCK`, both needed); 3a-3e keep-alive, shm chunks,
+threaded multi-client daemon (64-session cap), zero-copy memfd feed
+ring, idle VRAM release (`ZSRV_IDLE_SEC`). Phase 4 verified the final
+HEAD : 24/24 bit-identity matrix + L19 + multi-frame + dictionary +
+no-visible-device; G5 36/36 local and 36/36 remote; probe 4/4 with "0
+CUDA calls" client-side; 256 MB md5 c51a6bff... local == remote (295 vs
+334 ms wall). Floor measured : 64 KB rep 185 -> 8 ms (~22x), 1 MB rnd
+172 -> 11 ms (~16x), daemon end-to-end 0.89-1.42x of CPU. Daemon + IPC
+is against the upstream-friendly-API non-goal - this is the POC
+extension, by design. Details : `doc/gpu_poc_notes.md` (G43 + phase 4).
+
+## Build system status (2026-12-09) : Makefile + CUDA path repaired
+
+Makefile CUDA builds : the `.cu` object clobber fixed, CUDA_HOME
+detection, space-in-path now fails loudly instead of silently producing
+an empty lib (use the CMake GPU build there), and warning hygiene. A
+latent heap overflow on the `ZSTD_GPU_SYNC=0` synchronous fallback path
+fixed (sequence buffer sized for `ZSTD_Sequence`, not
+`ZSTD_GpuSequence`); the commit-CI Test step fixed (license wording,
+`_GNU_SOURCE` under strict C). Details :
+`doc/gpu_poc_notes.md` (Build system status).
