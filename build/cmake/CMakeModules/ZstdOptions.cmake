@@ -45,6 +45,11 @@ option(ZSTD_BUILD_PROGRAMS "Build command-line programs" ON)
 option(ZSTD_BUILD_CONTRIB "Build contrib utilities" OFF)
 option(ZSTD_PROGRAMS_LINK_SHARED "Link programs against shared library" OFF)
 
+# G43 : the persistent GPU server daemon + its tools. Standalone from
+# ZSTD_BUILD_GPU (the daemon compiles the match finder into itself) but
+# needs nvcc and UNIX ; gpu_server/build.sh remains the zero-CMake path.
+option(ZSTD_BUILD_GPU_SERVER "Build the persistent GPU server daemon + tools (CUDA, UNIX)" OFF)
+
 # Test configuration
 if(BUILD_TESTING)
     set(ZSTD_BUILD_TESTS_default ON)

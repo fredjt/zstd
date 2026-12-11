@@ -31,6 +31,11 @@ if(ZSTD_BUILD_PROGRAMS)
     add_subdirectory(programs)
 endif()
 
+# Add the persistent GPU server daemon + tools if requested (G43)
+if(ZSTD_BUILD_GPU_SERVER)
+    add_subdirectory(gpu_server)
+endif()
+
 # Add tests if requested
 if(ZSTD_BUILD_TESTS)
     enable_testing()

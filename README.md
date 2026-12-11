@@ -294,6 +294,17 @@ sh gpu_server/build.sh
 ZSTD_GPU_SERVER=1 zstd --gpu -1 input
 ```
 
+The daemon and its three tools can also be built through CMake instead
+(opt-in `ZSTD_BUILD_GPU_SERVER`, needs nvcc ; `build.sh` above stays the
+zero-CMake path) :
+
+```sh
+cmake -S . -B build -DZSTD_BUILD_GPU_SERVER=ON
+cmake --build build -j
+# binaries land in build/build/cmake/gpu_server/ :
+#   zstd_gpu_server  gpu_server_probe  gpu_mf_local  gpu_mf_probe
+```
+
 The socket path defaults to `/tmp/zstd_gpu_server.sock` ; daemon and
 clients both read `ZSTD_GPU_SERVER_SOCK` to point elsewhere.
 `ZSTD_GPU_SERVER` takes any non-empty value other than `0`. The daemon

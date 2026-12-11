@@ -15,6 +15,9 @@
 # NOTE : every lib path is quoted individually. The repo lives under a directory
 # with a space ("Unsloth Studio"), so the -I arguments must each be a single
 # quoted word - building them into one unquoted variable splits on the space.
+#
+# CMake alternative (same four binaries, opt-in) : configure the build tree
+# with -DZSTD_BUILD_GPU_SERVER=ON ; see build/cmake/gpu_server/CMakeLists.txt.
 set -e
 cd "$(dirname "$0")"
 
