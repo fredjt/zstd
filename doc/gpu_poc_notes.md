@@ -1989,3 +1989,116 @@ design, now carrying help text + `-v` notes); 9 LZDM warnings (exactly the
 
 Commits : G44.1 (lib warning + zstd.h contract), G44.2 (CLI notes + help),
 G44.3 (gpu_sb_probe), then the suite cells and this note.
+
+## G45 (2026-12-11) : dictionary-aware GPU matching + on-device residency
+
+### G45.0 : the finding that started it (recon)
+
+`--gpu -D dict` produced frames **bit-identical to the no-dict frames** :
+the GPU match finder ignored dict content entirely. The dict reached the
+CPU's tables only through paths the device never saw. Verified on 2 MB
+recon content before any code was written (and re-verified with
+dict-strong content : the CPU does use the dict, 4 022 B vs 187 813 B on
+slice-assembled input).
+
+### As-built design (4 pieces, one commit each)
+
+1. **Capture** - `ZSTD_MatchState_t` grew `gpuDictSrc`/`gpuDictSize` :
+   the exact content bytes `ZSTD_loadDictionaryContent` is about to put in
+   the window (after index-overflow truncation, never the entropy header).
+   Set there, cleared by `ZSTD_invalidateMatchState`. Covers raw, trained
+   and prefix dicts, and CDict creation (the CDict's own matchState
+   records its content at build time).
+2. **Injection** - `ZSTD_gpuMatchFinder_loadDict` (zstd_cuda_matchfinder.cu)
+   stages the dict's injectable tail - `min(dictSize, windowSize)` ; older
+   bytes could never be matched, the CPU's reach is capped the same way -
+   through the normal batch pipeline (addBlock + submit) BEFORE the frame's
+   first block. The dict occupies absolute positions [0, inject) and the
+   frame starts at inject, so a search offset `a - qc` is exactly the
+   decoder's offset in the (dict || frame) reference space. The dict
+   batch's own sequences are computed and discarded ; only its table
+   insert matters. A `dictLoaded` flag (cleared by both resets) makes it
+   idempotent per frame. One `cudaStreamSynchronize(copyStream)` after the
+   submit drains the staging buffer the dict batch's H2D still reads - the
+   dict batch sits outside the inFlight/hist accounting, so the pipeline's
+   own slot-reuse gating does not cover it.
+3. **Hook** - `ZSTD_gpuMf_primeDictForFrame` (zstd_compress.c - the
+   wrapper cannot see `ZSTD_CDict_s`, which is private to that file) runs
+   at frame start from both GPU entry points : `ZSTD_compress_frameChunk`
+   (chunk pipeline) and the `ZSTD_buildSeqStore` gate (sync per-block
+   path ; a C90 comma-operator call keeps the declaration-first rule).
+   Resolution order : working matchState's own capture -> `dictMatchState`
+   (attach path) -> `zc->cdict->matchState` (the **byCopyingCDict** path -
+   the CLI's `loadDictionary_byReference` -> localDict -> CDict route,
+   found during verification : neither the working state nor dictMatchState
+   carries content there, only the CDict's own matchState does). Failure
+   to prime : one-time warning, clean reset, frame continues dict-unaware
+   (the G8 contract - `--gpu` is never a hard error).
+4. **Remote transport + residency** - protocol tags `MF_DICT` (23 :
+   u64 size + tail bytes) and `MF_DICT_REUSE` (24 : size + first/last-8B
+   fingerprint), capability `ZSRV_CAP_DICT` (1<<2). The daemon caches the
+   last accepted tail **for its lifetime** (MF_CREATE-reuse and MF_RESET
+   deliberately do not clear it - that is the residency) and re-injects
+   from cache on REUSE. The client caches the tail it last sent (exact
+   memcmp proves the content before a REUSE is even attempted ; the
+   fingerprint guards the daemon side against same-size cross-client
+   collisions) ; ENODICT falls back to a full send, so a daemon restart
+   mid-run degrades to transfer, never to wrong data. A daemon without the
+   capability leaves remote frames dict-unaware (today's behaviour) and
+   warns once. `gpu_mf_stubs.c` grew the eighth unreachable stub.
+
+### Verification
+
+- G5 suite : **48 passed, 0 failed** with the daemon up - three new cells
+  (local dict : differs from no-dict AND smaller AND deterministic AND
+  round-trips ; sync dict ; remote dict : daemon frame **bit-identical**
+  to local, round-trips). The remote cell is opt-in (daemon socket) ; the
+  local cell carries a premise guard (the dict must help the CPU frames
+  first, or the cell fails as "content generation broken").
+- Manual : multi-file single process (1 full send + 31 REUSEs, frames
+  identical to per-file local runs) ; daemon restart mid-run (REUSE misses
+  -> full-send fallback, frames still identical).
+
+### Benchmark (32 x 1 MB slice-assembled inputs, 1 MB dict, daemon, best of 3)
+
+| variant | total | per frame | daemon marks |
+|---|---|---|---|
+| A : no dict, 1 process | 625 ms | 19.5 ms | - |
+| B : dict, 1 process (residency) | 1016 ms | 31.8 ms | 1 MF_DICT + 31 MF_DICT_REUSE |
+| C : dict, 32 processes (re-feed) | 1424 ms | 44.5 ms | 32 MF_DICT |
+
+- Residency saves **12.7 ms/frame (29%)** vs the re-feed variant - and C
+  also pays per-file session churn (MF_CREATE/MF_FREE), which is part of
+  what B avoids ; the pure transfer saving is the smaller part.
+- Dict overhead vs no-dict (B - A) : **+12.3 ms/frame** - the per-frame
+  injection compute (search+greedy over the dict batch). Bounded : it
+  scales with dict size (window-capped at 1 MB), not frame size.
+- Ratio : 5.32 MB vs 10.34 MB total (-48.6%) - the dict is doing real work.
+
+### As-built deviations from the design sketch
+
+- **No dict-generation counter.** The CLI creates a fresh CCtx (and thus a
+  fresh session) per file, so a (ptr, size) key misses every file. The
+  client cache is keyed by (size + exact memcmp of the tail) instead -
+  exact by construction, no mutation points to wire, and the daemon-side
+  fingerprint covers the cross-client case.
+- **No A/B env toggle** for the benchmark : process-splitting (B vs C) is
+  the natural A/B - a fresh process starts with an empty client cache, so
+  every file re-feeds.
+- The helper lives in zstd_compress.c, not the wrapper (ZSTD_CDict_s is
+  private to zstd_compress.c), and gained the third resolution step
+  (cdict->matchState) that verification showed the CLI path needs.
+
+### Caveats
+
+- The GPU dict ratio stays far behind the CPU's (suite cell : 188 KB GPU
+  vs 1 KB CPU on the same content) - that is the pre-existing GPU-vs-CPU
+  match-quality gap (greedy search, smaller hash log), not something the
+  dict path introduced.
+- The dominant dict cost is the per-frame re-injection compute. Amortising
+  it (snapshot/restore the device window+table across same-dict frames, or
+  keeping the dict resident across MF_RESETs) is future work, out of POC
+  scope.
+- Remote dict parity needs client and daemon from the same (new) build :
+  the capability gate makes an old daemon leave remote frames dict-unaware
+  (warned once), which is exactly today's behaviour.

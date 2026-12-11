@@ -1457,7 +1457,7 @@ Make every `--gpu` invocation either do GPU work or say so :
   license checker Pass + `gcc -fsyntax-only` OK) ; rerun fully green :
   short-tests-0/1 + regression-test + nightly. G44 closed.
 
-## G45 (2026-12-10) : dictionary-aware GPU matching + on-device residency - REVISED 2026-12-11
+## G45 (2026-12-10) : dictionary-aware GPU matching + on-device residency - REVISED 2026-12-11 - IMPLEMENTED 2026-12-11
 
 **Premise correction (verified before implementation).** The G45 sketch
 below assumed "dicts already work with `--gpu`" meant the GPU match finder
@@ -1527,6 +1527,38 @@ G45.1 local dict-aware matching (capture + inject + hook sites);
 G45.2 daemon transport (dict/reuse tags, cache, client key);
 G45.3 G5 test cells (local + remote dict);
 G45.4 benchmark + close (numbers recorded, marked IMPLEMENTED).
+
+**Status : IMPLEMENTED (2026-12-11).** G45.0 b1fd9e727 ; G45.1 55f80dd33 ;
+G45.2 ce0b8f488 ; G45.3 0fc625745 ; G45.4 = this entry + the G45 section of
+doc/gpu_poc_notes.md (as-built design, caveats, full numbers). G5 suite :
+**48 passed, 0 failed** with the daemon up - new local / sync / remote dict
+cells (remote cell opt-in on a listening daemon socket ; the local cell
+carries a premise guard : the dict must help the CPU frames first).
+Accepts, as met :
+- `--gpu -D` frames differ from and beat no-dict frames (suite cell :
+  188 053 < 330 625 B ; CPU premise guard 1 082 < 259 924 B), `-D`
+  round-trip green, frames deterministic, no-dict GPU frames bit-identical
+  to pre-G45 output.
+- daemon == local **bit-identical** with a dict (G43 invariant extended);
+  multi-file single process : 1 full send + 31 REUSEs, all frames identical
+  to their local counterparts ; daemon restart mid-run : REUSE misses fall
+  back to full sends, frames still identical.
+- benchmark (32 x 1 MB slice-assembled inputs, 1 MB dict, daemon, best of
+  3) : no-dict 19.5 ms/frame ; dict **with residency 31.8 ms/frame** ;
+  dict re-feed (32 processes) 44.5 ms/frame - residency saves 12.7 ms/frame
+  (29%) ; dict overhead over no-dict +12.3 ms/frame = the bounded
+  per-frame injection compute (scales with dict size, not frame size) ;
+  ratio 5.32 MB vs 10.34 MB total (-48.6%). Memory : no new device
+  buffers (injection rides the existing ring window + table) ; daemon adds
+  one host cache <= the window-capped dict tail (<= 1 MB).
+As-built deviations (detailed in the notes) : **no generation counter** -
+the client cache is keyed by size + exact memcmp of the injectable tail
+(exact by construction ; the CLI's fresh-CCtx-per-file makes a (ptr,size)
+key useless) ; **no A/B env toggle** - process-splitting is the natural
+A/B ; the prime helper lives in zstd_compress.c (ZSTD_CDict_s is private
+to it) and resolves a third source - cdict->matchState - that the CLI's
+byCopyingCDict path needs (found by the first verification run : frames
+were still identical until it landed).
 
 <details>
 <summary>Original G45 sketch (kept for the record - premise corrected above)</summary>
