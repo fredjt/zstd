@@ -397,6 +397,10 @@ Stretch for the release after the next (still POC non-goals below):
 streaming API (`ZSTD_compressStream*`) on the GPU path, dictionaries on
 the device, LZDM/long-range mode on the GPU.
 
+(2026-12-10 : all three audited against the code and the built binary -
+see "Coverage audit" and the proposed goals G44-G46 at the end of this
+document.)
+
 ---
 
 ## Explicit non-goals for the POC
@@ -1322,3 +1326,113 @@ fixed (sequence buffer sized for `ZSTD_Sequence`, not
 `ZSTD_GpuSequence`); the commit-CI Test step fixed (license wording,
 `_GNU_SOURCE` under strict C). Details :
 `doc/gpu_poc_notes.md` (Build system status).
+
+## Coverage audit (2026-12-10) : the three stretch items, verified against the code
+
+The stretch list above (streaming API, on-device dictionaries, LZDM/long-
+range on the GPU) got a code + empirical audit at HEAD `6772fd3f6`. Method :
+read the three GPU gates in `lib/compress/zstd_compress.c` (the
+`buildSeqStore` hook ~3341, the one-shot `gpuChunk` pipeline ~4757, the
+streaming bulk shortcut ~6440) and probe the built binary on
+**compressible** content (~3 MB generated text, dict = first 150 KB).
+Methodology note : the first probe round used base64-of-urandom content,
+which is near-incompressible - CPU and GPU frames come out byte-identical
+there even when the GPU is active, producing two false "GPU bypassed"
+alarms (dictionary, plain -3). Every finding below is on compressible
+content, with stderr captured.
+
+Findings :
+
+1. **Streaming (`ZSTD_compressStream*`) : GPU fires only through the bulk
+   shortcut.** `ZSTD_compressContinue` hands the whole remaining input to
+   `ZSTD_compressContinue_public` (into the one-shot chunk path) when
+   `e_continue` + strategy fast/dfast/greedy + `blockSizeMax ==
+   ZSTD_BLOCKSIZE_MAX` + no `targetCBlockSize` + no block splitter +
+   `inBuffPos == 0` + output buffer >= `ZSTD_compressBound(remaining)`.
+   The CLI satisfies all of it (it sizes the buffer with `compressBound`
+   when `--gpu` is on), which is why every parity run to date passed.
+   A caller with a smaller output buffer falls to the per-block path,
+   which has **no GPU hook at all** (no `gpuMF` reference exists after the
+   shortcut anywhere in the streaming loop) - silently CPU-only, and the
+   GPU match finder created at ctx init (~2313) sits unused in that mode.
+2. **Dictionaries work with `--gpu`.** No dict gate in any of the three
+   paths; dict content rides in the window prefix like normal input.
+   Probed : `-3 -D dict --gpu` frame differs from the CPU frame
+   (157,759 vs 86,913 B) and round-trips with `-D`. G35b prime/prefetch
+   stays sequence-neutral. The earlier "dict silently bypasses the GPU"
+   reading was probe artifact #1 above.
+3. **`--long` + `--gpu` silently drops LZDM.** Neither GPU gate checks
+   `ldmParams`; the wrapper (`zstd_cuda_matchfinder_wrapper.c`) has zero
+   ldm references; and the `buildSeqStore` GPU hook returns before the
+   `ZSTD_ldm_blockCompress` merge on the CPU path (~3416). Probed : GPU
+   `--long -3` = 161,442 B vs GPU `-3` = 161,443 B - a header-only
+   difference (window descriptor), match bodies identical, i.e. `--long`
+   changes nothing but the frame header. CPU `--long -3` = 114,335 B, so
+   LZDM is very much active without `--gpu`. Frames stay valid (round-trip
+   OK) - the flag is a silent no-op on the GPU path.
+4. **Levels 6+ and the exotic params are silent CPU, by design.** The
+   strategy gate (fast/dfast/greedy only) sends lazy/btopt levels (`-19`
+   probes : frames identical to CPU, no warning) and the
+   `targetCBlockSize`/block-splitter combos to the CPU with no user
+   notice. The code comments document this; the G8 one-time warning
+   contract covers runtime failures only, so a user typing `--gpu -19`
+   gets no signal at all.
+5. CI green on `6772fd3f6` (the CMake `ZSTD_BUILD_GPU_SERVER` opt-in) :
+   regression-test + short-tests-0/1 all pass.
+
+## G44 (2026-12-10) : honest `--gpu` semantics - no silent no-op flags - PROPOSED
+
+Make every `--gpu` invocation either do GPU work or say so :
+
+1. `--long` + `--gpu` : warn once ("LZDM is CPU-only; `--long` has no
+   effect with `--gpu`") at CLI param resolution, or gate ldm out of the
+   GPU path explicitly. Full support is G46.
+2. Strategy/param combos that cannot use the GPU (levels 6+,
+   `targetCBlockSize`, block splitter) : documented line in the `--gpu`
+   help / `zstd -ll` output + `doc/gpu_poc_notes.md`, plus a verbose-mode
+   note. Preference is doc + verbose over a warning : scripts legitimately
+   mix flags, and the G8 warning budget should stay reserved for real
+   failures.
+3. Streaming small-buffer callers : document the bulk-shortcut requirement
+   (output buffer >= `compressBound`) as the supported streaming GPU mode.
+   Per-block GPU is a per-batch-cost anti-pattern (the shortcut comment
+   says why) and internal accumulation would change memory behavior; true
+   small-buffer streaming GPU, if ever wanted, gets its own goal with
+   numbers.
+- **Accept :** a probe matrix over {plain, `-D`, `--long`} x {levels 1, 3,
+  5, 19} x {file, stdin, streaming-small-buffer} shows no silent CPU path :
+  every cell is either GPU-active (frame differs from CPU) or carries the
+  documented notice (warning or verbose note or help text, per item 2);
+  a test pins the small-buffer streaming behavior (valid frames, no GPU
+  attempt); G5 suite 36/36 local + remote; all frames round-trip; docs
+  updated.
+
+## G45 (2026-12-10) : on-device dictionary residency - PROPOSED
+
+Finding 2 closes correctness (dicts already work with `--gpu`); the
+remaining stretch value is performance. The daemon keeps the CUDA context
+alive across frames (G43), but each new frame re-feeds the dictionary
+through the host path. Keep dict content resident on the device per daemon
+session and skip the re-feed when the same dict is reused across frames -
+the common "many files, one dict" case.
+- **Accept :** daemon benchmark, N frames x 8 MB dict : per-frame wall time
+drops measurably vs the current re-feed path; output stays bit-identical to
+today's `--gpu -D` frames; G5 dict cells green local + remote; device
+memory within the documented per-session budget.
+
+## G46 (2026-12-10) : LZDM / long-range on the GPU - PROPOSED
+
+Finding 3 is the one real functional gap in the stretch list. Make
+`--long --gpu` actual long-range matching on the device : either a
+device-side long-offset hash/search covering the `--long` window (pure-GPU,
+preferred for the daemon model), or CPU-LDm candidates merged into the GPU
+pipeline (hybrid; interacts with the `buildSeqStore` early-return and needs
+care). Design note in `doc/gpu_poc_notes.md` first, then implementation.
+- **Accept :** on content with matches beyond the default window, `--long
+  --gpu` frames differ from non-long GPU frames and beat them on ratio;
+  round-trip OK; daemon == local bit-identical; G5 `--long` cells green;
+  the G44 warning (if shipped first) is removed.
+
+Ordering note : G44 is cheap and makes G45/G46 benchmarks honest; G45 is
+independent; G46 is the big kernel item and should land after G44's warning
+so interim `--long --gpu` users are not silently misled.
