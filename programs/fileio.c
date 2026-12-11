@@ -1881,6 +1881,30 @@ static cRess_t FIO_createCResources(FIO_prefs_t* const prefs,
              * the CPU behind a spurious warning. Multithreaded --gpu is G16. */
             CHECK( ZSTD_CCtx_setParameter(ress.cctx, ZSTD_c_nbWorkers, 0) );
             DISPLAYLEVEL(2, "Note : --gpu compression is single-threaded for now (multithreaded GPU support is planned)\n");
+            /* G44 : the GPU gates accept fast/dfast/greedy with fixed 128 KB
+             * blocks and no targetCBlockSize (the block splitter is not a CLI
+             * option). Combinations outside that run on the CPU match finder
+             * by design : say so in verbose mode (-v). A warning would fire on
+             * legitimate flag mixes, and the G8 warning budget stays reserved
+             * for real failures. The LZDM case (--long with a GPU-eligible
+             * strategy) is a library one-time warning instead : there the GPU
+             * runs but drops LZDM, which is a silent no-op flag. */
+            {
+                static const char* const strategyNames[] = {
+                    "", "ZSTD_fast", "ZSTD_dfast", "ZSTD_greedy", "ZSTD_lazy",
+                    "ZSTD_lazy2", "ZSTD_btlazy2", "ZSTD_btopt", "ZSTD_btultra",
+                    "ZSTD_btultra2" };
+                ZSTD_strategy const strat = (comprParams.strategy != 0)
+                                          ? comprParams.strategy
+                                          : ZSTD_getCParams(cLevel, 0, 0).strategy;
+                if (strat != ZSTD_fast && strat != ZSTD_dfast && strat != ZSTD_greedy) {
+                    DISPLAYLEVEL(3, "Note : --gpu has no effect at level %d (%s runs on the CPU match finder)\n",
+                                 cLevel, (strat >= ZSTD_fast && strat <= ZSTD_btultra2)
+                                       ? strategyNames[strat] : "unknown strategy");
+                } else if (prefs->targetCBlockSize) {
+                    DISPLAYLEVEL(3, "Note : --gpu has no effect with --target-compressed-block-size (the CPU match finder runs)\n");
+                }
+            }
         }
     }
 #endif

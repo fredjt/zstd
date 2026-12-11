@@ -258,6 +258,11 @@ static void usageAdvanced(const char* programName)
     DISPLAYOUT("                                the 'greedy', 'lazy', and 'lazy2' strategies.\n");
 #ifdef ZSTD_CUDA
     DISPLAYOUT("  --gpu                         Use GPU-accelerated match finding (requires CUDA).\n");
+    DISPLAYOUT("                                Only the fast/dfast/greedy strategies (levels 1-5 by\n");
+    DISPLAYOUT("                                default) run on the GPU; other levels and\n");
+    DISPLAYOUT("                                --target-compressed-block-size stay on the CPU\n");
+    DISPLAYOUT("                                (-v explains which applies), and --long is not\n");
+    DISPLAYOUT("                                supported on the GPU path (warns once).\n");
 #endif
 
     DISPLAYOUT("\n");
