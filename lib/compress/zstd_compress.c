@@ -2026,6 +2026,10 @@ static void ZSTD_invalidateMatchState(ZSTD_MatchState_t* ms)
     ms->loadedDictEnd = 0;
     ms->opt.litLengthSum = 0;  /* force reset of btopt stats */
     ms->dictMatchState = NULL;
+    /* G45 : a fresh frame starts without a dict until
+     * ZSTD_loadDictionaryContent records one (GPU dict injection). */
+    ms->gpuDictSrc = NULL;
+    ms->gpuDictSize = 0;
 }
 
 /**
@@ -3340,6 +3344,57 @@ typedef enum { ZSTDbss_compress, ZSTDbss_noCompress } ZSTD_BuildSeqStore_e;
  * carries no kernel image for this GPU's architecture), do not try to
  * recreate the match finder for every frame chunk. Set by the fallback in
  * ZSTD_buildSeqStore, read by ZSTD_compress_frameChunk. */
+/*! ZSTD_gpuMf_primeDictForFrame() :
+ * G45 : frame-start hook for dictionary-aware matching. Resolves the dict
+ * content the CPU loaded for this frame - the working match state's own
+ * gpuDictSrc (raw / trained / prefix dicts loaded into this window), or the
+ * attached CDict's via dictMatchState - and injects it into the device
+ * window + hash table once per frame (ZSTD_gpuMatchFinder_loadDict is
+ * idempotent via the MF's dictLoaded flag, cleared by both resets).
+ * No-op without a dict. Remote match finders are untouched until G45.2
+ * (loadDict returns 0 without setting the flag for them, so the resolution
+ * re-runs per call - two pointer loads). */
+void ZSTD_gpuMf_primeDictForFrame(ZSTD_CCtx* zc)
+{
+    ZSTD_GpuMatchFinder* const mf = (ZSTD_GpuMatchFinder*)zc->gpuMF;
+    if (mf == NULL || mf->dictLoaded) return;
+    {
+        ZSTD_MatchState_t const* const ms = &zc->blockState.matchState;
+        const void* dictSrc = ms->gpuDictSrc;
+        size_t dictSize = ms->gpuDictSize;
+        if (dictSize == 0 && ms->dictMatchState != NULL) {
+            dictSrc = ms->dictMatchState->gpuDictSrc;
+            dictSize = ms->dictMatchState->gpuDictSize;
+        }
+        if (dictSize == 0 && zc->cdict != NULL) {
+            /* G45 : the byCopyingCDict path - the CDict's tables were copied
+             * into the working state, so neither the working match state nor
+             * dictMatchState carries the content; the CDict's own matchState
+             * does (recorded at CDict creation, stable for its lifetime). */
+            dictSrc = zc->cdict->matchState.gpuDictSrc;
+            dictSize = zc->cdict->matchState.gpuDictSize;
+        }
+        if (dictSize == 0 || dictSrc == NULL) { mf->dictLoaded = 1; return; }
+        {
+            size_t const err = ZSTD_gpuMatchFinder_loadDict(mf, dictSrc, dictSize);
+            if (ZSTD_isError(err)) {
+                /* One-time warning, clean reset, and the frame continues on
+                 * the GPU match finder WITHOUT dict matches (valid frame,
+                 * dict-aware ratio lost) : the G8 contract - --gpu is never
+                 * a hard error, and a dict-priming failure must not kill the
+                 * frame the way a match-finding failure would. */
+                static int dictWarned = 0;
+                if (!dictWarned) {
+                    fprintf(stderr, "zstd: GPU dictionary priming failed (%s); continuing without dictionary matches.\n",
+                            ZSTD_getErrorName(err));
+                    dictWarned = 1;
+                }
+                (void)ZSTD_resetGpuMatchFinder(mf);
+            }
+        }
+    }
+}
+
 static int ZSTD_gpuRuntimeFailed = 0;
 #endif
 
@@ -3364,7 +3419,13 @@ static size_t ZSTD_buildSeqStore(ZSTD_CCtx* zc, const void* src, size_t srcSize)
         (zc->appliedParams.cParams.strategy == ZSTD_fast ||
          zc->appliedParams.cParams.strategy == ZSTD_dfast ||
          zc->appliedParams.cParams.strategy == ZSTD_greedy)) {
-        size_t const gpuNbSeq = ZSTD_buildSeqStore_gpu(zc, src, srcSize);
+        /* G45 : dictionary-aware matching - the sync per-block path's
+         * frame-start hook (the chunk pipeline hooks in
+         * ZSTD_compress_frameChunk instead). Idempotent per frame. The
+         * comma operator keeps the C90 declaration-after-statement rule
+         * (the declaration must stay first in the block). */
+        size_t const gpuNbSeq =
+            (ZSTD_gpuMf_primeDictForFrame(zc), ZSTD_buildSeqStore_gpu(zc, src, srcSize));
         if (!ZSTD_isError(gpuNbSeq)) return gpuNbSeq;
         /* The GPU path failed at runtime (e.g. the binary carries no kernel
          * image for this GPU's architecture). Warn once, drop the GPU match
@@ -4798,6 +4859,11 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
             }
         }
         if (gpuChunk) {
+            /* G45 : dictionary-aware matching - inject the frame's dict
+             * content into the device window + hash table once per frame
+             * (both MF resets clear the dictLoaded flag). No-op without a
+             * dict, and for remote match finders until G45.2. */
+            ZSTD_gpuMf_primeDictForFrame(cctx);
             const char* const syncEnv = getenv("ZSTD_GPU_SYNC");
             int const forceSync = (syncEnv != NULL) && syncEnv[0] != '0' && syncEnv[0];
             ((ZSTD_GpuMatchFinder*)cctx->gpuMF)->chunkMode = forceSync ? 0 : 1;
@@ -5168,6 +5234,15 @@ ZSTD_loadDictionaryContent(ZSTD_MatchState_t* ms,
         assert(ZSTD_window_isEmpty(ms->window));
         if (loadLdmDict) assert(ZSTD_window_isEmpty(ls->window));
     }
+    /* G45 : record the exact content bytes about to enter this window
+     * (after the index-overflow truncation above, before the table-suffix
+     * truncation below - the GPU injects the window's content, and its own
+     * windowSize cap + age check bound the reach identically to the CPU's
+     * maxDist). Every dict-load path funnels through here : CCtx load,
+     * prefix, CDict creation (tfp_forCDict), trained-dict content section. */
+    ms->gpuDictSrc = src;
+    ms->gpuDictSize = srcSize;
+
     ZSTD_window_update(&ms->window, src, srcSize, /* forceNonContiguous */ 0);
 
     DEBUGLOG(4, "ZSTD_loadDictionaryContent: useRowMatchFinder=%d", (int)params->useRowMatchFinder);

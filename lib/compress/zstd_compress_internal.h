@@ -302,6 +302,16 @@ struct ZSTD_MatchState_t {
                                */
     optState_t opt;         /* optimal parser state */
     const ZSTD_MatchState_t* dictMatchState;
+    /* G45 (GPU POC) : the dictionary content this match state loaded into
+     * its window - the exact bytes ZSTD_loadDictionaryContent recorded
+     * (raw dict as-is, or the content section of a trained dict, after the
+     * index-overflow truncation; never the entropy header). Cleared by
+     * ZSTD_invalidateMatchState. Read at frame start by the GPU match
+     * finder's dict injection (ZSTD_gpuMf_primeDictForFrame); for an
+     * attached CDict the working state's own fields stay empty and the
+     * CDict's matchState (dictMatchState) carries them from CDict creation. */
+    const void* gpuDictSrc;
+    size_t      gpuDictSize;
     ZSTD_compressionParameters cParams;
     const RawSeqStore_t* ldmSeqStore;
 

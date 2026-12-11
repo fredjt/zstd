@@ -1329,6 +1329,7 @@ size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->batchBuf = 0;
     gpuMF->batchStagingOffset[0] = 0;
     gpuMF->batchIdx = 0;
+    gpuMF->dictLoaded = 0;   /* G45 : a fresh frame may carry a new dict */
     for (unsigned i = 0; i < ZSTD_GPU_DEPTH; i++) {
         gpuMF->batchInfo[i].seqsCopied = 0;
         gpuMF->batchInfo[i].synced = 0;
@@ -1368,6 +1369,7 @@ size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->batchStagingOffset[0] = 0;
     gpuMF->batchSeqsCopied[0] = gpuMF->batchSeqsCopied[1] = 0;
     gpuMF->batchIdx = 0;
+    gpuMF->dictLoaded = 0;   /* G45 : a fresh frame may carry a new dict */
     /* G43 phase 3 : the per-submitted-batch bookkeeping back to its fresh
      * (calloc) state, exactly as creation leaves it. The light per-frame
      * reset (ZSTD_resetGpuMatchFinder) clears seqsCopied/synced too ; a
@@ -1924,6 +1926,56 @@ static size_t gpuChunk_submitBatch(ZSTD_GpuMatchFinder* gpuMF)
  * the new src must stay aligned with its block 0, hence the min() against the
  * previous chunkEndBlock (the two are equal without priming, so behaviour and
  * output are unchanged when nothing was primed). */
+/*! ZSTD_gpuMatchFinder_loadDict() :
+ * G45 : dictionary-aware matching. Stage the dictionary's injectable tail
+ * through the normal batch pipeline (addBlock + submit) BEFORE the frame's
+ * first block, so the device hash table holds dict positions when the
+ * frame's first search runs and frame matches can reference the dict.
+ *
+ * Position space : the dict occupies absolute [0, inject) and the frame's
+ * bytes start at inject, so `offset = a - qc` is exactly the decoder's
+ * offset in the (dict || frame) reference space, and every offset stays
+ * <= windowSize - which the decoder accepts for dict frames (and
+ * ZSTD_validateSequence's offsetBound confirms).
+ *
+ * Only the last min(dictSize, windowSize) bytes are injectable : the
+ * search's window-age check caps every offset at windowSize, so older dict
+ * bytes could never be matched - the CPU match finder's reach is capped
+ * the same way.
+ *
+ * The dict batch's own sequences are computed by submit and discarded (the
+ * host never calls waitBlock for that batchIdx); only its table insert
+ * matters. dictLoaded makes this idempotent per frame : the chunk pipeline
+ * calls the hook once per frame chunk, and both resets clear the flag.
+ *
+ * Remote match finders (remoteFd >= 0) are untouched until G45.2 : the
+ * daemon never sees a dict today, so remote frames stay bit-identical to
+ * pre-G45 output. */
+size_t ZSTD_gpuMatchFinder_loadDict(ZSTD_GpuMatchFinder* gpuMF, const void* dictSrc, size_t dictSize)
+{
+    if (gpuMF == NULL || dictSrc == NULL || dictSize == 0) return 0;
+    if (gpuMF->remoteFd >= 0) return 0;   /* G45.2 : daemon dict transport */
+    if (gpuMF->dictLoaded) return 0;      /* already injected for this frame */
+    {
+        size_t const inject = MIN(dictSize, (size_t)gpuMF->windowSize);
+        const BYTE* const base = (const BYTE*)dictSrc + (dictSize - inject);
+        size_t remaining = inject;
+        size_t off = 0;
+        while (remaining > 0) {
+            size_t const chunk = MIN(remaining, (size_t)ZSTD_GPU_BLOCKSIZE);
+            int const ib = ZSTD_gpuBatch_addBlock(gpuMF, base + off, chunk);
+            if (ib < 0) return ERROR(GPU_invalidParameter);
+            remaining -= chunk;
+            off += chunk;
+        }
+        {   size_t const subErr = ZSTD_gpuBatch_submit(gpuMF);
+            if (ZSTD_isError(subErr)) return subErr;
+        }
+    }
+    gpuMF->dictLoaded = 1;
+    return 0;
+}
+
 size_t ZSTD_gpuChunk_begin(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t srcSize)
 {
     if (!gpuMF || !src) return ERROR(GPU_invalidParameter);

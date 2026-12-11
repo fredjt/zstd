@@ -124,6 +124,11 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned winBase;      /**< absolute position of d_window[0] */
     unsigned winUsed;      /**< valid bytes in d_window */
     unsigned framePos;     /**< absolute position of the next byte to append */
+    /* G45 : dictionary-aware matching. The frame's dictionary content has
+     * been injected into d_window + d_table (once per frame : both resets
+     * clear this). Set by ZSTD_gpuMatchFinder_loadDict; remote match finders
+     * ignore it until the daemon transport (G45.2) lands. */
+    unsigned dictLoaded;
 
     /* Batch state */
     unsigned batchCount;             /**< blocks staged in the current batch */
@@ -395,6 +400,32 @@ int ZSTD_gpuBatch_addBlock(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
  * Submit the current batch to the GPU (asynchronous).
  */
 size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF);
+
+/*!
+ * ZSTD_gpuMatchFinder_loadDict()
+ * G45 : inject dictionary content into the device window + hash table so
+ * the frame's matches can reference the dictionary. @dictSrc/@dictSize
+ * point at the exact content bytes the CPU match finder loaded (raw dict
+ * as-is, or the content section of a trained dict - never the entropy
+ * header). Only the last min(dictSize, windowSize) bytes are injected :
+ * the search's window-age check caps every offset at windowSize, so older
+ * dict bytes could never be matched. Idempotent per frame (dictLoaded).
+ * Remote match finders are a no-op until G45.2 (daemon transport).
+ * @return : 0, or a ZSTD error code.
+ */
+size_t ZSTD_gpuMatchFinder_loadDict(ZSTD_GpuMatchFinder* gpuMF,
+                                    const void* dictSrc, size_t dictSize);
+
+/*!
+ * ZSTD_gpuMf_primeDictForFrame()
+ * G45 : frame-start hook (defined in zstd_cuda_matchfinder_wrapper.c) :
+ * resolves the frame's dict content from the working match state (or the
+ * attached CDict's via dictMatchState) and calls ZSTD_gpuMatchFinder_loadDict
+ * once per frame. No-op without a dict or on a remote match finder until
+ * G45.2. Called from ZSTD_compress_frameChunk's gpuChunk branch and from
+ * ZSTD_buildSeqStore_gpu's entry.
+ */
+void ZSTD_gpuMf_primeDictForFrame(ZSTD_CCtx* zc);
 
 /**
  * Wait for the result of block `blockInBatch` (within batch `batchIdx`) and
