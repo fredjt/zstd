@@ -23,7 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "zstd_gpu_mf_remote.h"   /* G43 phase 2b : the seven remote-transport entry points */
+#include "zstd_gpu_mf_remote.h"   /* G43 phase 2b : the remote-transport entry points (G45 added the eighth, loadDict) */
 
 double ZSTD_gpuHostNow(void)
 {
@@ -105,6 +105,18 @@ size_t ZSTD_gpuMfRemote_reset(ZSTD_GpuMatchFinder* gpuMF)
 {
     (void)gpuMF;
     remote_stub_unreachable("ZSTD_gpuMfRemote_reset");
+    return 0;
+}
+
+/* G45 : the dict-injection entry point. The daemon hosts a local match
+ * finder (remoteFd == -1), so the .cu's remote dispatch never reaches
+ * this; returning 0 keeps a (theoretical) reach graceful : the frame
+ * continues without dict matches instead of failing. */
+size_t ZSTD_gpuMfRemote_loadDict(ZSTD_GpuMatchFinder* gpuMF,
+                                 const void* dictSrc, size_t dictSize)
+{
+    (void)gpuMF; (void)dictSrc; (void)dictSize;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_loadDict");
     return 0;
 }
 

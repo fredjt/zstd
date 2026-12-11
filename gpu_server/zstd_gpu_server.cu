@@ -123,6 +123,21 @@ static ZSTD_GpuMatchFinder* g_mf = NULL;     /* NULL until the first session cre
 static ZSTD_GpuCompressionParameters g_mfParams;  /* params g_mf was created with */
 static int g_mfOwned = 0;     /* 1 while an active session owns g_mf */
 static int g_mfOwner = -1;    /* session id of the owning session, -1 when free */
+
+/* G45 : on-device dictionary residency (daemon side). The cache holds the
+ * tail of the last dict content accepted via MF_DICT, for the daemon's
+ * lifetime : MF_CREATE's reuse-reset and MF_RESET deliberately do NOT
+ * clear it (that is the residency - the next session re-injects from here
+ * via ZSRV_TAG_MF_DICT_REUSE instead of paying the transfer again). The
+ * fingerprint (first/last 8 bytes of the cached tail) guards REUSE against
+ * a same-size different-content collision across clients; the client only
+ * ever asks for REUSE after proving its own tail matches its cache by
+ * memcmp, so an ENODICT here is an expected flow, not an error. */
+static pthread_mutex_t g_dictLock = PTHREAD_MUTEX_INITIALIZER;
+static void*    g_dictCacheBuf  = NULL;
+static size_t   g_dictCacheSize = 0;
+static uint64_t g_dictFpLo = 0;
+static uint64_t g_dictFpHi = 0;
 static int g_keepalive = 1;
 static pthread_mutex_t g_mfLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_mfCond;               /* CLOCK_MONOTONIC, init in main */
@@ -789,7 +804,8 @@ static void zsrv_session_run(zsrv_session_t* S)
                      * An older client reads the 8 bytes and ignores them.
                      * G43 phase 3d : + ZSRV_CAP_SHM_OFF (16-byte payload with a
                      * u64 offset, for sync-path blocks inside ring slots). */
-                    zsrv_send_ok_caps(c, g_shmSupported ? (ZSRV_CAP_SHM | ZSRV_CAP_SHM_OFF) : 0);
+                    zsrv_send_ok_caps(c, (g_shmSupported ? (ZSRV_CAP_SHM | ZSRV_CAP_SHM_OFF) : 0)
+                                        | ZSRV_CAP_DICT);
                 }
             }
             break;
@@ -1014,6 +1030,75 @@ static void zsrv_session_run(zsrv_session_t* S)
                 size_t const err = ZSTD_resetGpuMatchFinder(g_mf);
                 if (err) zsrv_send_err(c, zsrv_err_code(err));
                 else     zsrv_send_ok(c);
+            }
+            break;
+        }
+
+        case ZSRV_TAG_MF_DICT: {
+            /* G45 : dictionary injection. Payload : u64 dictSize + the
+             * bytes (the client's injectable tail). Cache it (process
+             * lifetime) and hand it to the library's loadDict - the same
+             * entry the in-process path uses, so the daemon's match-finder
+             * state evolves identically to the local one (parity). */
+            if (g_timeLog) ZSRV_T_MARK(S, "recv MF_DICT");
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length < sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); return; }
+            {
+                uint64_t dictSize;
+                size_t err;
+                memcpy(&dictSize, payload, sizeof(dictSize));
+                if (dictSize == 0 || dictSize > ZSRV_MAX_PAYLOAD - sizeof(uint64_t)
+                    || h.length != sizeof(uint64_t) + dictSize) {
+                    zsrv_send_err(c, ZSRV_EPROTOCOL);
+                    return;
+                }
+                pthread_mutex_lock(&g_dictLock);
+                if (g_dictCacheBuf == NULL || g_dictCacheSize < dictSize) {
+                    void* const nb = realloc(g_dictCacheBuf, (size_t)dictSize);
+                    if (nb == NULL) {
+                        pthread_mutex_unlock(&g_dictLock);
+                        zsrv_send_err(c, ZSRV_EINTERNAL);
+                        break;
+                    }
+                    g_dictCacheBuf = nb;
+                }
+                memcpy(g_dictCacheBuf, payload + sizeof(uint64_t), (size_t)dictSize);
+                g_dictCacheSize = (size_t)dictSize;
+                {   uint64_t b = 0; size_t const n = dictSize < 8 ? (size_t)dictSize : 8;
+                    memcpy(&b, g_dictCacheBuf, n); g_dictFpLo = b; }
+                {   uint64_t b = 0; size_t const n = dictSize < 8 ? (size_t)dictSize : 8;
+                    memcpy(&b, (char*)g_dictCacheBuf + dictSize - n, n); g_dictFpHi = b; }
+                pthread_mutex_unlock(&g_dictLock);
+                err = ZSTD_gpuMatchFinder_loadDict(g_mf, g_dictCacheBuf, (size_t)dictSize);
+                if (err) zsrv_send_err(c, zsrv_err_code(err));
+                else     zsrv_send_ok(c);
+            }
+            break;
+        }
+
+        case ZSRV_TAG_MF_DICT_REUSE: {
+            /* G45 : re-inject the cached dict, no transfer. Payload :
+             * u64 dictSize + u64 fpLo + u64 fpHi ; any mismatch (or no
+             * cache) is ZSRV_ENODICT and the client falls back to a full
+             * MF_DICT send. */
+            if (g_timeLog) ZSRV_T_MARK(S, "recv MF_DICT_REUSE");
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            if (h.length != 3 * sizeof(uint64_t)) { zsrv_send_err(c, ZSRV_EPROTOCOL); return; }
+            {
+                uint64_t req[3];
+                size_t err;
+                memcpy(req, payload, sizeof(req));
+                pthread_mutex_lock(&g_dictLock);
+                if (g_dictCacheBuf != NULL && g_dictCacheSize == (size_t)req[0]
+                    && g_dictFpLo == req[1] && g_dictFpHi == req[2]) {
+                    err = ZSTD_gpuMatchFinder_loadDict(g_mf, g_dictCacheBuf, g_dictCacheSize);
+                    pthread_mutex_unlock(&g_dictLock);
+                    if (err) zsrv_send_err(c, zsrv_err_code(err));
+                    else     zsrv_send_ok(c);
+                } else {
+                    pthread_mutex_unlock(&g_dictLock);
+                    zsrv_send_err(c, ZSRV_ENODICT);
+                }
             }
             break;
         }

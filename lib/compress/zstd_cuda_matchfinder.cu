@@ -1954,7 +1954,7 @@ static size_t gpuChunk_submitBatch(ZSTD_GpuMatchFinder* gpuMF)
 size_t ZSTD_gpuMatchFinder_loadDict(ZSTD_GpuMatchFinder* gpuMF, const void* dictSrc, size_t dictSize)
 {
     if (gpuMF == NULL || dictSrc == NULL || dictSize == 0) return 0;
-    if (gpuMF->remoteFd >= 0) return 0;   /* G45.2 : daemon dict transport */
+    if (gpuMF->remoteFd >= 0) return ZSTD_gpuMfRemote_loadDict(gpuMF, dictSrc, dictSize);
     if (gpuMF->dictLoaded) return 0;      /* already injected for this frame */
     {
         size_t const inject = MIN(dictSize, (size_t)gpuMF->windowSize);

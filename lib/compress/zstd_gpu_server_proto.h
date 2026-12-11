@@ -114,6 +114,12 @@ typedef struct {
  * the daemon advertised, so a new client against an old daemon degrades to the
  * inline path instead of failing, and an old client ignores the extra OK bytes
  * (it reads exactly h.length of them). */
+#define ZSRV_CAP_DICT (1ull << 2) /* G45 : daemon supports ZSRV_TAG_MF_DICT /
+                                   * ZSRV_TAG_MF_DICT_REUSE (on-device dict
+                                   * residency). A client with a dict against a
+                                   * daemon without it leaves the remote frames
+                                   * dict-unaware (today's behaviour) and warns
+                                   * once. */
 #define ZSRV_CAP_SHM (1ull << 0)  /* daemon accepts ZSRV_TAG_MF_*_SHM (memfd over SCM_RIGHTS) */
 #define ZSRV_CAP_SHM_OFF (1ull << 1) /* G43 phase 3d : the *_SHM payload may carry a
                                       * u64 offset (16-byte payload) ; the daemon maps
@@ -146,6 +152,15 @@ typedef struct {
  * copy path (A/B control). */
 
 /* ---- results ---- */
+#define ZSRV_TAG_MF_DICT       23u /* c->d : u64 dictSize + dictSize bytes -> OK | ERR
+                                    * G45 : load dict content into the hosted MF and
+                                    * cache it (process lifetime) for the
+                                    * sessions that follow */
+#define ZSRV_TAG_MF_DICT_REUSE 24u /* c->d : u64 dictSize + u64 fpLo + u64 fpHi -> OK | ERR
+                                    * G45 : re-inject the cached dict without a
+                                    * transfer ; ZSRV_ENODICT on any mismatch
+                                    * (expected flow - the client then falls
+                                    * back to a full MF_DICT send) */
 #define ZSRV_TAG_OK           20u /* d->c : len 0                          */
 #define ZSRV_TAG_ERR          21u /* d->c : i64 code (zstd error bit pattern, or a ZSRV_E* below) */
 #define ZSRV_TAG_SEQS         22u /* d->c : u64 nbSeq + nbSeq * 12 B records */
@@ -157,6 +172,9 @@ typedef struct {
 #define ZSRV_EPROTOCOL    (-2)  /* bad magic / version / unknown tag */
 #define ZSRV_ENOSESSION   (-3)  /* match-finder operation before MF_CREATE */
 #define ZSRV_EINTERNAL    (-4)  /* allocation or transfer failure in the daemon */
+#define ZSRV_ENODICT      (-5)  /* G45 : MF_DICT_REUSE miss (no cache, size or
+                                 * fingerprint mismatch) - the client falls
+                                 * back to a full MF_DICT send */
 
 /* Hard cap on one CHUNK_BEGIN / BLOCK payload (the CLI feeds 8 MB; the cap
  * only guards the daemon against a bogus length). */

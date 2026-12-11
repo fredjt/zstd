@@ -72,6 +72,19 @@ size_t ZSTD_gpuMfRemote_chunkBegin(ZSTD_GpuMatchFinder* gpuMF,
                                    void const* src, size_t srcSize);
 
 /**
+ * ZSTD_gpuMfRemote_loadDict:
+ * MF_DICT / MF_DICT_REUSE - dictionary-aware matching over the daemon (G45).
+ * Injects the dict's tail (min(dictSize, the MF's windowSize)) into the
+ * hosted match finder, mirroring the local ZSTD_gpuMatchFinder_loadDict.
+ * A process-static cache of the last sent tail plus an exact memcmp lets
+ * the reuse tag skip the transfer when the same dict comes back (the CLI's
+ * many-files-one-dict case creates a fresh session per file). A daemon
+ * without ZSRV_CAP_DICT leaves the MF dict-unaware and warns once.
+ */
+size_t ZSTD_gpuMfRemote_loadDict(ZSTD_GpuMatchFinder* gpuMF,
+                                 void const* dictSrc, size_t dictSize);
+
+/**
  * ZSTD_gpuMfRemote_nextBlock:
  * MF_NEXT_BLOCK - the current block's sequences from the daemon's chunk
  * pipeline. Mirrors ZSTD_gpuChunk_processBlock (dstCapacity overrun ->

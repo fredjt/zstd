@@ -50,6 +50,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdio.h>    /* G45 : the once-only ZSRV_CAP_DICT warning */
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -531,7 +532,97 @@ size_t ZSTD_gpuMfRemote_reset(ZSTD_GpuMatchFinder* gpuMF)
 {
     if (!gpuMF) return 0;   /* mirrors the local ZSTD_resetGpuMatchFinder */
     if (gpuMF->remoteFd < 0) return ERROR(GPU_invalidParameter);
+    gpuMF->dictLoaded = 0;   /* G45 : a fresh frame may carry a new dict */
     return remote_request(gpuMF->remoteFd, ZSRV_TAG_MF_RESET, NULL, 0);
+}
+
+/*!
+ * ZSTD_gpuMfRemote_loadDict() :
+ * G45 : on-device dictionary residency (client side). The daemon caches
+ * the content of the last MF_DICT it accepted, for the daemon's lifetime
+ * (MF_CREATE's reuse-reset and MF_RESET deliberately do NOT clear it -
+ * that is the residency). This process proves its dict content is
+ * unchanged by comparing the injectable tail against its own cache (exact
+ * memcmp) and then asks the daemon to re-inject from its cache instead of
+ * transferring the bytes again : ZSRV_TAG_MF_DICT_REUSE. The CLI creates a
+ * fresh CCtx - and thus a fresh session - per file, so with one dict file
+ * and N inputs this is the normal path after the first file. Any daemon
+ * answer other than OK (restart, another client's dict in the cache) is
+ * ZSRV_ENODICT or a transfer error : fall back to the full MF_DICT send,
+ * which refreshes both caches. One static cache, mirroring this file's
+ * existing single-session statics (G8's one-MF model).
+ */
+static void*    g_dictCacheBuf  = NULL;
+static size_t   g_dictCacheSize = 0;
+static uint64_t g_dictCacheFpLo = 0;
+static uint64_t g_dictCacheFpHi = 0;
+
+size_t ZSTD_gpuMfRemote_loadDict(ZSTD_GpuMatchFinder* gpuMF, const void* dictSrc, size_t dictSize)
+{
+    if (!gpuMF) return 0;
+    if (gpuMF->remoteFd < 0) return ERROR(GPU_invalidParameter);
+    if (gpuMF->dictLoaded) return 0;
+    if (dictSrc == NULL || dictSize == 0) { gpuMF->dictLoaded = 1; return 0; }
+    if ((g_caps & ZSRV_CAP_DICT) == 0) {
+        /* Pre-G45 daemon : the remote frames stay dict-unaware (today's
+         * behaviour - valid frames, no dict matches) and the run is told
+         * once why. Local --gpu frames WITH a dict would differ, so a
+         * mixed old-daemon/new-library setup loses the daemon==local
+         * identity for dict frames only ; both sides ship together. */
+        static int noDictWarned = 0;
+        if (!noDictWarned) {
+            fprintf(stderr, "zstd: GPU server does not advertise ZSRV_CAP_DICT ; "
+                            "remote frames will not use the dictionary.\n");
+            noDictWarned = 1;
+        }
+        gpuMF->dictLoaded = 1;
+        return 0;
+    }
+    {
+        size_t const inject = (dictSize < (size_t)gpuMF->windowSize)
+                            ? dictSize : (size_t)gpuMF->windowSize;
+        const char* const tail = (const char*)dictSrc + (dictSize - inject);
+        uint64_t fpLo = 0, fpHi = 0;
+        {   uint64_t b = 0; size_t const n = inject < 8 ? inject : 8; memcpy(&b, tail, n); fpLo = b; }
+        {   uint64_t b = 0; size_t const n = inject < 8 ? inject : 8;
+            memcpy(&b, tail + inject - n, n); fpHi = b; }
+        if (g_dictCacheBuf != NULL && g_dictCacheSize == inject
+            && g_dictCacheFpLo == fpLo && g_dictCacheFpHi == fpHi
+            && memcmp(g_dictCacheBuf, tail, inject) == 0) {
+            /* The tail provably equals what we last sent and the daemon's
+             * cache should hold it : ask for re-injection, no transfer. */
+            uint64_t const req[3] = { (uint64_t)inject, fpLo, fpHi };
+            if (remote_request(gpuMF->remoteFd, ZSRV_TAG_MF_DICT_REUSE, req, sizeof(req)) == 0) {
+                gpuMF->dictLoaded = 1;
+                return 0;
+            }
+            /* ZSRV_ENODICT / transport error : fall through to the full send. */
+        }
+        {
+            char* const buf = (char*)malloc(inject + sizeof(uint64_t));
+            uint64_t const sz = (uint64_t)inject;
+            size_t err;
+            if (buf == NULL) return ERROR(GPU_allocationFailed);
+            memcpy(buf, &sz, sizeof(sz));
+            memcpy(buf + sizeof(uint64_t), tail, inject);
+            err = remote_request(gpuMF->remoteFd, ZSRV_TAG_MF_DICT, buf, inject + sizeof(uint64_t));
+            free(buf);
+            if (ZSTD_isError(err)) return err;
+            /* Refresh the cache (a failed refresh is not fatal : the next
+             * frame's memcmp just misses and it sends in full again). */
+            {   void* const nb = realloc(g_dictCacheBuf, inject ? inject : 1);
+                if (nb != NULL) {
+                    if (inject) memcpy(nb, tail, inject);
+                    g_dictCacheBuf  = nb;
+                    g_dictCacheSize = inject;
+                    g_dictCacheFpLo = fpLo;
+                    g_dictCacheFpHi = fpHi;
+                }
+            }
+            gpuMF->dictLoaded = 1;
+            return 0;
+        }
+    }
 }
 
 void ZSTD_gpuMfRemote_release(ZSTD_GpuMatchFinder* gpuMF)
