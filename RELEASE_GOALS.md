@@ -1457,7 +1457,79 @@ Make every `--gpu` invocation either do GPU work or say so :
   license checker Pass + `gcc -fsyntax-only` OK) ; rerun fully green :
   short-tests-0/1 + regression-test + nightly. G44 closed.
 
-## G45 (2026-12-10) : on-device dictionary residency - PROPOSED
+## G45 (2026-12-10) : dictionary-aware GPU matching + on-device residency - REVISED 2026-12-11
+
+**Premise correction (verified before implementation).** The G45 sketch
+below assumed "dicts already work with `--gpu`" meant the GPU match finder
+sees dict content and only the re-feed cost was left. Recon + measurement
+correct that: **the GPU path never sees the dictionary at all**. `dict`
+appears nowhere in the match finder, the wrapper, the remote transport, the
+protocol, or the daemon, and on a 2 MB-dict / 2 MB-input run
+(`zstd --gpu -3 -D dict.bin in.bin`) the frame is **bit-identical** to the
+same input compressed with `--gpu` and no dict (749,355 B both, `cmp`
+verified), while the CPU with the dict produces a different frame
+(596,284 B vs 588,140 B no-dict). "Dicts work" means only that the frames
+are valid (dictID handling, `-D` round-trip) - the GPU emits exactly the
+frames it would emit without any dict, so `--gpu -D` silently forgoes every
+dictionary match. There is therefore **no current re-feed path to skip**:
+G45 is (1) dictionary-awareness in the match-finder interface and (2) the
+residency that keeps the per-frame cost of (1) bounded.
+
+**Revised design.**
+1. *Capture*: the dict content the CPU actually loads (raw dict as-is, or
+   the content section of a trained dict - never the entropy header, or
+   offsets would address the wrong bytes) is recorded on the match state by
+   `ZSTD_loadDictionaryContent`, the single funnel every dict-load path
+   (CCtx, prefix, CDict creation, CDict attach via `dictMatchState`) passes
+   through.
+2. *Inject*: at frame start, once per frame (a per-MF flag cleared by both
+   resets), `ZSTD_gpuMatchFinder_loadDict` stages the last
+   `min(dictSize, windowSize)` bytes of the dict through the existing batch
+   pipeline (addBlock + submit) before the frame's first block. Only the
+   tail is injectable because the search's window-age check caps offsets at
+   `windowSize` anyway - older dict bytes can never be matched. Positions:
+   the dict occupies absolute `[0, inject)`, frame bytes start at `inject`,
+   so `offset = a - qc` is exactly the decoder's offset in the
+   `(dict || frame)` reference space; offsets stay `<= windowSize`, which
+   the decoder accepts for dict frames (and `ZSTD_validateSequence`'s
+   `offsetBound` confirms). The dict batch's own sequences are computed and
+   discarded (the host never waits on that batchIdx); the table ends up
+   holding dict positions, so the frame's first search finds dict matches.
+3. *Residency (daemon)*: a new wire tag carries the dict tail to the daemon
+   once per unique dict per session; the daemon caches it and a small
+   reuse tag re-injects from the cache on every later frame reset, so the
+   "N frames, one dict" case pays transfer once, not per frame. Client-side
+   cache key: a dict-generation counter bumped at every dict mutation point
+   (`loadDictionary_advanced`, `refCDict`, `refPrefix_advanced`, and the
+   explicit-`dict` one-shot begins) plus (ptr, size) and a head/tail content
+   fingerprint - exact for the load-once-reuse-many flows, and the
+   fingerprint closes the free/realloc-same-address reload case.
+4. *Memory*: no new device buffers - injection rides the existing ring
+   window and table; the daemon adds one host-side cache buffer (<= the
+   dict tail, <= 1 MB after the windowSize cap... in practice <= ZSRV dict
+   payload). Documented in the per-session budget.
+
+**Revised accept :**
+- `--gpu -D` frames differ from `--gpu` no-dict frames on dict-like content
+  (the dict is actually used) and beat the no-dict GPU frame on ratio;
+  `-D` round-trip green; GPU frames remain deterministic (repeat runs
+  bit-identical) and no-dict GPU frames stay bit-identical to pre-G45
+  output (no regression for the 36-cell matrix).
+- daemon == local bit-identical with a dict (the G43 invariant extended);
+  G5 dict cells green local + remote.
+- daemon benchmark, N frames x dict: per-frame wall time with residency
+  (reuse) <= no-dict baseline + bounded inject cost, and measurably below
+  the per-frame re-feed variant (A/B env toggle); numbers recorded here.
+- device/host memory within the documented per-session budget.
+
+**Plan (one commit each, pushed as they land):** G45.0 this correction;
+G45.1 local dict-aware matching (capture + inject + hook sites);
+G45.2 daemon transport (dict/reuse tags, cache, client key);
+G45.3 G5 test cells (local + remote dict);
+G45.4 benchmark + close (numbers recorded, marked IMPLEMENTED).
+
+<details>
+<summary>Original G45 sketch (kept for the record - premise corrected above)</summary>
 
 Finding 2 closes correctness (dicts already work with `--gpu`); the
 remaining stretch value is performance. The daemon keeps the CUDA context
@@ -1469,6 +1541,8 @@ the common "many files, one dict" case.
 drops measurably vs the current re-feed path; output stays bit-identical to
 today's `--gpu -D` frames; G5 dict cells green local + remote; device
 memory within the documented per-session budget.
+
+</details>
 
 ## G46 (2026-12-10) : LZDM / long-range on the GPU - PROPOSED
 
