@@ -301,6 +301,116 @@ if [ "$GPU" = "1" ]; then
     rt "win_default" 3 "$WORKDIR/win_dup"
 fi
 
+# --- G44 : honest --gpu semantics ----------------------------------------------
+#     LZDM warns once with a GPU-eligible strategy and stays silent at CPU
+#     strategies (where LZDM runs on the CPU); the silent-CPU combos carry a
+#     verbose (-v) note; and small-buffer streaming is pinned : with a device
+#     the per-block GPU must stay real (frame != CPU frame, round-trips),
+#     without one --gpu stays inert through the streaming API (frame == CPU).
+#     Engine : tests/gpu_sb_probe.c linked against the libzstd ZSTD_BIN was
+#     built with; the pin skips with a note when that link is not possible.
+if [ ! -f "$WORKDIR/g44_in.bin" ]; then
+    gen g44_full 1048576 repeated
+    head -c 65536 "$WORKDIR/g44_full" > "$WORKDIR/g44_dict.bin"
+    tail -c +65537 "$WORKDIR/g44_full" > "$WORKDIR/g44_in.bin"
+fi
+SB="$WORKDIR/gpu_sb_probe"
+if [ ! -x "$SB" ]; then
+    bindir=$(CDPATH= cd -- "$(dirname -- "$ZSTD_BIN")" && pwd)
+    for libdir in "$bindir/../lib" "$ROOT/build-gpu/build/cmake/lib" "$ROOT/lib"; do
+        [ -f "$libdir/libzstd.a" ] || continue
+        libdir=$(CDPATH= cd -- "$libdir" && pwd)
+        cudart=$(ldd "$ZSTD_BIN" 2>/dev/null | awk '/libcudart/ && $3 ~ /^\// {print $3; exit}')
+        if [ -f "$libdir/libzstd_gpu_shared.so" ] && [ -n "$cudart" ]; then
+            "${CC:-cc}" -O1 -I"$ROOT/lib" -I"$ROOT/lib/common" "$ROOT/tests/gpu_sb_probe.c" \
+                -Wl,-rpath,"$libdir" -Wl,-rpath,"$(dirname -- "$cudart")" -Wl,--start-group \
+                "$libdir/libzstd.a" "$libdir/libzstd_gpu_shared.so" "$cudart" -Wl,--end-group \
+                -lm -lpthread -o "$SB" 2>"$WORKDIR/sb_build.log" && break
+        fi
+        "${CC:-cc}" -O1 -I"$ROOT/lib" -I"$ROOT/lib/common" "$ROOT/tests/gpu_sb_probe.c" \
+            -Wl,-rpath,"$libdir" -Wl,--start-group "$libdir/libzstd.a" -Wl,--end-group \
+            -lm -lpthread -o "$SB" 2>>"$WORKDIR/sb_build.log" && break
+    done
+fi
+
+if [ -x "$SB" ]; then
+    "$SB" "$WORKDIR/g44_in.bin" "$WORKDIR/sb_g.zst" 1 3 4096 - 0 2>"$WORKDIR/sb_g.err"
+    "$SB" "$WORKDIR/g44_in.bin" "$WORKDIR/sb_c.zst" 0 3 4096 - 0 2>/dev/null
+    if [ "$GPU" -eq 1 ]; then
+        if cmp -s "$WORKDIR/sb_g.zst" "$WORKDIR/sb_c.zst"; then
+            failcase "G44 small-buffer streaming : per-block GPU did not engage (frames identical)"
+        else
+            pass=$((pass + 1)); note "G44 small-buffer streaming runs the GPU per block (4 KB out buffer, frame != CPU)"
+        fi
+        if grep -q "falling back\|initialization failed\|no CUDA device" "$WORKDIR/sb_g.err"; then
+            failcase "G44 small-buffer streaming : unexpected fallback warning"; showerr "$WORKDIR/sb_g.err"
+        elif "$ZSTD_BIN" -q -t "$WORKDIR/sb_g.zst" &&
+             "$ZSTD_BIN" -q -d -f "$WORKDIR/sb_g.zst" -o "$WORKDIR/sb_g.out" &&
+             cmp -s "$WORKDIR/g44_in.bin" "$WORKDIR/sb_g.out"; then
+            pass=$((pass + 1)); note "G44 small-buffer GPU frame round-trips"
+        else
+            failcase "G44 small-buffer GPU frame round-trip"
+        fi
+        "$SB" "$WORKDIR/g44_in.bin" "$WORKDIR/sbd_g.zst" 1 3 4096 "$WORKDIR/g44_dict.bin" 0 2>"$WORKDIR/sbd_g.err"
+        "$SB" "$WORKDIR/g44_in.bin" "$WORKDIR/sbd_c.zst" 0 3 4096 "$WORKDIR/g44_dict.bin" 0 2>/dev/null
+        if cmp -s "$WORKDIR/sbd_g.zst" "$WORKDIR/sbd_c.zst"; then
+            failcase "G44 small-buffer streaming + dict : per-block GPU did not engage"
+        elif "$ZSTD_BIN" -q -d -D "$WORKDIR/g44_dict.bin" -f "$WORKDIR/sbd_g.zst" -o "$WORKDIR/sbd_g.out" &&
+             cmp -s "$WORKDIR/g44_in.bin" "$WORKDIR/sbd_g.out"; then
+            pass=$((pass + 1)); note "G44 small-buffer streaming + dict : GPU per block, round-trips with -D"
+        else
+            failcase "G44 small-buffer + dict round-trip"
+        fi
+    else
+        # no usable device : --gpu must stay inert through the streaming API too
+        if cmp -s "$WORKDIR/sb_g.zst" "$WORKDIR/sb_c.zst"; then
+            pass=$((pass + 1)); note "G44 small-buffer streaming inert without a device (frame == CPU)"
+        else
+            failcase "G44 small-buffer streaming without a device : frame differs from CPU"
+        fi
+        if "$ZSTD_BIN" -q -t "$WORKDIR/sb_g.zst" &&
+           "$ZSTD_BIN" -q -d -f "$WORKDIR/sb_g.zst" -o "$WORKDIR/sb_g.out" &&
+           cmp -s "$WORKDIR/g44_in.bin" "$WORKDIR/sb_g.out"; then
+            pass=$((pass + 1)); note "G44 small-buffer frame round-trips without a device"
+        else
+            failcase "G44 small-buffer frame round-trip (no device)"
+        fi
+    fi
+else
+    note "G44 small-buffer streaming pin SKIPPED (gpu_sb_probe link failed - see sb_build.log)"
+fi
+
+if [ "$GPU" -eq 1 ]; then
+    # LZDM : one warning with a GPU-eligible strategy, none at CPU strategies
+    "$ZSTD_BIN" -q --long -3 --gpu -f "$WORKDIR/g44_in.bin" -o "$WORKDIR/lz3.zst" 2>"$WORKDIR/lz3.err"
+    if [ "$(grep -c 'no effect with --gpu' "$WORKDIR/lz3.err")" -eq 1 ]; then
+        pass=$((pass + 1)); note "G44 --long + GPU-eligible strategy : exactly one LZDM warning"
+    else
+        failcase "G44 --long LZDM warning (want exactly 1)"; showerr "$WORKDIR/lz3.err"
+    fi
+    rt "lz3rt" 3 "$WORKDIR/g44_in.bin" --long
+    "$ZSTD_BIN" -q --long -19 --gpu -f "$WORKDIR/g44_in.bin" -o "$WORKDIR/lz19.zst" 2>"$WORKDIR/lz19.err"
+    if grep -q 'no effect with --gpu' "$WORKDIR/lz19.err"; then
+        failcase "G44 spurious LZDM warning at level 19 (LZDM runs on the CPU there)"; showerr "$WORKDIR/lz19.err"
+    else
+        pass=$((pass + 1)); note "G44 --long -19 --gpu : no LZDM warning (CPU strategy, LZDM active)"
+    fi
+    rt "lz19rt" 19 "$WORKDIR/g44_in.bin" --long
+    # verbose notes for the silent-CPU combos
+    "$ZSTD_BIN" -v -19 --gpu -f "$WORKDIR/g44_in.bin" -o "$WORKDIR/n19.zst" >"$WORKDIR/n19.log" 2>&1
+    if grep -q -- "--gpu has no effect at level 19" "$WORKDIR/n19.log"; then
+        pass=$((pass + 1)); note "G44 -v note names the CPU strategy at level 19"
+    else
+        failcase "G44 strategy note missing at level 19"
+    fi
+    "$ZSTD_BIN" -v -3 --gpu --target-compressed-block-size=131072 -f "$WORKDIR/g44_in.bin" -o "$WORKDIR/ntcb.zst" >"$WORKDIR/ntcb.log" 2>&1
+    if grep -q -- "--gpu has no effect with --target-compressed-block-size" "$WORKDIR/ntcb.log"; then
+        pass=$((pass + 1)); note "G44 -v note for --target-compressed-block-size"
+    else
+        failcase "G44 targetCBlockSize note missing"
+    fi
+fi
+
 # --- CPU-fallback contract (G8) : --gpu without a CUDA device must warn and
 #     still produce a valid frame (runs in every mode) --------------------------
 # G43 phase 2b : the case tests the no-GPU-service contract, so a live GPU
