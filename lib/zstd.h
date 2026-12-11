@@ -1449,6 +1449,22 @@ ZSTDLIB_API size_t ZSTD_sizeof_DDict(const ZSTD_DDict* ddict);
  * When enabled, the GPU match finder will be used for sequence generation
  * if CUDA is available and the GPU context is properly initialized.
  * Default: 0 (disabled).
+ *
+ * Scope (POC contract, see doc/gpu_poc_notes.md) :
+ * - Only the fast, dfast and greedy strategies run on the GPU (by default
+ *   the levels 1-5). Other strategies (lazy/btopt/btultra*, level 6+) keep
+ *   the CPU match finder; frames stay valid either way.
+ * - ZSTD_c_targetCBlockSize and the block splitter disable the GPU path
+ *   (it requires fixed 128 KB blocks).
+ * - Long-distance matching (ZSTD_c_enableLongDistanceMatching) has no GPU
+ *   path yet : combined with a GPU-eligible strategy it prints a one-time
+ *   warning and the frame is compressed without LZDM. At CPU strategies
+ *   LZDM runs on the CPU as usual (no warning).
+ * - Streaming (ZSTD_compressStream2) : the GPU engages through its bulk
+ *   path when the output buffer can hold compressBound(remaining input).
+ *   Smaller buffers still run the GPU, per block - valid frames, but each
+ *   block pays the per-batch costs, so a compressBound-sized output buffer
+ *   (or the one-shot API) is strongly preferred.
  */
 #define ZSTD_c_gpuMatchFinder ZSTD_c_experimentalParam21
 

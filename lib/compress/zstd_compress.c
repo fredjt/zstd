@@ -38,6 +38,9 @@
  * cctx-init site and the streaming-chunk site below each carried their own
  * function-scope static flag, so a failing daemon printed it twice. */
 static int g_gpuMfWarned = 0;
+/* G44 : one-time "LZDM has no GPU path" notice, same one-per-process budget
+ * style as g_gpuMfWarned above. */
+static int g_gpuLdmWarned = 0;
 #endif
 
 /* ***************************************************************
@@ -2342,6 +2345,24 @@ static size_t ZSTD_resetCCtx_internal(ZSTD_CCtx* zc,
                     g_gpuMfWarned = 1;
                 }
             }
+        }
+        /* G44 : LZDM has no GPU path yet (tracked as G46). When the strategy
+         * is one the GPU gates accept (fast/dfast/greedy), the buildSeqStore
+         * GPU hook returns before the ZSTD_ldm_blockCompress merge, so
+         * --long would silently change nothing but the window descriptor :
+         * say so once instead. At CPU strategies (level 6+, btopt/btultra2)
+         * whole blocks run on the CPU match finder and LZDM works normally,
+         * so no warning is due there. zc->gpuMF != NULL means the match
+         * finder is live (local device or daemon) : a failed init already
+         * warned (g_gpuMfWarned) and fell back to the CPU, where LZDM runs. */
+        if (zc->gpuMF
+          && params->ldmParams.enableLdm == ZSTD_ps_enable
+          && (params->cParams.strategy == ZSTD_fast
+           || params->cParams.strategy == ZSTD_dfast
+           || params->cParams.strategy == ZSTD_greedy)
+          && !g_gpuLdmWarned) {
+            fprintf(stderr, "zstd: warning : LZDM (--long) is CPU-only and has no effect with --gpu; the frame is compressed without long-distance matching.\n");
+            g_gpuLdmWarned = 1;
         }
 #endif
 
