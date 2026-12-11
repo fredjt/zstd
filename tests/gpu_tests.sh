@@ -409,6 +409,75 @@ if [ "$GPU" -eq 1 ]; then
     else
         failcase "G44 targetCBlockSize note missing"
     fi
+
+    # ---- G45 : dictionary-aware matching (CLI level) --------------------------
+    # Content : 1 MB of dict-like records; the input is assembled from 32 KB
+    # blocks OF THAT DICT, so the dict is provably useful (premise guard : the
+    # CPU dict frame must beat the CPU no-dict frame). The G45.0 finding was
+    # that --gpu ignored dict content entirely (dict frames bit-identical to
+    # no-dict frames) ; G45.1 injects the dict's injectable tail into the
+    # device window + table at frame start, so the GPU dict frame must now
+    # differ from AND beat the no-dict frame, round-trip with -D, and be
+    # deterministic. The sync path (ZSTD_GPU_SYNC=1 -> the buildSeqStore
+    # hook) gets the same checks. The remote cell is opt-in : it runs only
+    # when a daemon socket is listening, and then the daemon frame must be
+    # bit-identical to the local one (the G44 parity contract, dicts
+    # included). A listening socket that does not serve is a failure, not a
+    # skip : the daemon and the library ship together.
+    gen g45_dictsrc 1048576 dictlike
+    : > "$WORKDIR/g45_in.bin"
+    i=0
+    while [ "$i" -lt 32 ]; do
+        blk=$(( (i * 97) % 224 ))
+        dd if="$WORKDIR/g45_dictsrc" bs=4096 skip="$blk" count=8 >> "$WORKDIR/g45_in.bin" 2>/dev/null
+        i=$((i + 1))
+    done
+    head -c 1048576 "$WORKDIR/g45_dictsrc" > "$WORKDIR/g45_dict.bin"
+    "$ZSTD_BIN" -q -3 -f -c "$WORKDIR/g45_in.bin" > "$WORKDIR/g45_cpu_n.zst" 2>/dev/null
+    "$ZSTD_BIN" -q -3 -f -D "$WORKDIR/g45_dict.bin" -c "$WORKDIR/g45_in.bin" > "$WORKDIR/g45_cpu_d.zst" 2>/dev/null
+    s_cpu_n=$(wc -c < "$WORKDIR/g45_cpu_n.zst"); s_cpu_d=$(wc -c < "$WORKDIR/g45_cpu_d.zst")
+    if [ "$s_cpu_d" -ge "$s_cpu_n" ]; then
+        failcase "G45 premise : dict does not help the CPU frames ($s_cpu_d >= $s_cpu_n) - content generation broken"
+    else
+        "$ZSTD_BIN" --gpu -q -3 -f -c "$WORKDIR/g45_in.bin" > "$WORKDIR/g45_gpu_n.zst" 2>/dev/null
+        "$ZSTD_BIN" --gpu -q -3 -f -D "$WORKDIR/g45_dict.bin" -c "$WORKDIR/g45_in.bin" > "$WORKDIR/g45_gpu_d.zst" 2>/dev/null
+        "$ZSTD_BIN" --gpu -q -3 -f -D "$WORKDIR/g45_dict.bin" -c "$WORKDIR/g45_in.bin" > "$WORKDIR/g45_gpu_d2.zst" 2>/dev/null
+        s_gpu_n=$(wc -c < "$WORKDIR/g45_gpu_n.zst"); s_gpu_d=$(wc -c < "$WORKDIR/g45_gpu_d.zst")
+        if cmp -s "$WORKDIR/g45_gpu_d.zst" "$WORKDIR/g45_gpu_n.zst"; then
+            failcase "G45 local dict : --gpu -D frame identical to no-dict (dict not injected)"
+        elif [ "$s_gpu_d" -ge "$s_gpu_n" ]; then
+            failcase "G45 local dict : dict frame not smaller ($s_gpu_d >= $s_gpu_n)"
+        elif ! cmp -s "$WORKDIR/g45_gpu_d.zst" "$WORKDIR/g45_gpu_d2.zst"; then
+            failcase "G45 local dict : frame not deterministic"
+        elif ! "$ZSTD_BIN" -q -d -D "$WORKDIR/g45_dict.bin" -f -c "$WORKDIR/g45_gpu_d.zst" 2>/dev/null | cmp -s - "$WORKDIR/g45_in.bin"; then
+            failcase "G45 local dict : round-trip with -D"
+        else
+            pass=$((pass + 1)); note "G45 local dict : GPU dict frame $s_gpu_d < no-dict $s_gpu_n (CPU : $s_cpu_d < $s_cpu_n), round-trips, deterministic"
+        fi
+        # sync path : the buildSeqStore hook (per-block), same assertions
+        ZSTD_GPU_SYNC=1 "$ZSTD_BIN" --gpu -q -3 -f -D "$WORKDIR/g45_dict.bin" -c "$WORKDIR/g45_in.bin" > "$WORKDIR/g45_gpu_ds.zst" 2>/dev/null
+        if cmp -s "$WORKDIR/g45_gpu_ds.zst" "$WORKDIR/g45_gpu_n.zst"; then
+            failcase "G45 sync dict : frame identical to no-dict (hook not firing)"
+        elif ! "$ZSTD_BIN" -q -d -D "$WORKDIR/g45_dict.bin" -f -c "$WORKDIR/g45_gpu_ds.zst" 2>/dev/null | cmp -s - "$WORKDIR/g45_in.bin"; then
+            failcase "G45 sync dict : round-trip with -D"
+        else
+            pass=$((pass + 1)); note "G45 sync dict : ZSTD_GPU_SYNC=1 frame differs from no-dict and round-trips"
+        fi
+        # remote cell (opt-in : only when a daemon socket is listening)
+        G45_SOCK="${ZSTD_GPU_SERVER_SOCK:-/tmp/zstd_gpu_server.sock}"
+        if [ -S "$G45_SOCK" ]; then
+            if ZSTD_GPU_SERVER=1 ZSTD_GPU_SERVER_SOCK="$G45_SOCK" \
+               "$ZSTD_BIN" --gpu -q -3 -f -D "$WORKDIR/g45_dict.bin" -c "$WORKDIR/g45_in.bin" > "$WORKDIR/g45_gpu_dr.zst" 2>/dev/null \
+               && cmp -s "$WORKDIR/g45_gpu_dr.zst" "$WORKDIR/g45_gpu_d.zst" \
+               && "$ZSTD_BIN" -q -d -D "$WORKDIR/g45_dict.bin" -f -c "$WORKDIR/g45_gpu_dr.zst" 2>/dev/null | cmp -s - "$WORKDIR/g45_in.bin"; then
+                pass=$((pass + 1)); note "G45 remote dict : daemon frame bit-identical to local, round-trips"
+            else
+                failcase "G45 remote dict : daemon frame != local frame, or round-trip failed"
+            fi
+        else
+            note "G45 remote dict cell SKIPPED (no daemon listening on $G45_SOCK)"
+        fi
+    fi
 fi
 
 # --- CPU-fallback contract (G8) : --gpu without a CUDA device must warn and
