@@ -1446,6 +1446,16 @@ Make every `--gpu` invocation either do GPU work or say so :
 - **Commits :** G44.1 lib warning + zstd.h contract; G44.2 CLI notes +
   help; G44.3 tests/gpu_sb_probe.c; G44.4 suite cells; G44.5 docs + goals.
   G5 suite : run results recorded in the commit for G44.4/G44.5.
+- **CI (2026-12-11) :** commit workflow red at e1161bc73 - the Test step's
+  first command (`tests/test-license.py`, short-tests-0) scans tests/ and
+  rejected the new G44.3 `gpu_sb_probe.c` ("Copyright not found! License not
+  found!") : the file lacked the dual-license header every sibling carries.
+  The rest of the series is invisible to the plain CI build (lib/CLI changes
+  are inside `#ifdef ZSTD_CUDA`, zstd.h is comment-only, the suite skips
+  itself without a CUDA build), so nothing else ran or failed. Fixed in
+  6bf26796f with the same header block as fullbench.c & co (comment-only;
+  license checker Pass + `gcc -fsyntax-only` OK) ; rerun fully green :
+  short-tests-0/1 + regression-test + nightly. G44 closed.
 
 ## G45 (2026-12-10) : on-device dictionary residency - PROPOSED
 
