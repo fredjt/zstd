@@ -1934,3 +1934,58 @@ session chased first : the sweep "divergences" (all-same-byte, periodic
 tree once the flags were corrected, because both trees were fine.
 Rule : daemon-path invocations are `ZSTD_GPU_SERVER=1 zstd --gpu ...`
 - both flags, as in the README.
+
+## G44 (2026-12-10) : honest `--gpu` semantics - every invocation does GPU work or says so
+
+The coverage audit's finding 1 claimed small-buffer streaming callers were
+"silently CPU-only". **That was wrong**, and correcting it changed the goal.
+The audit traced `ZSTD_compressStream_generic` and found no GPU hook after
+the bulk shortcut - true, but the per-block path descends
+`ZSTD_compressContinue_public -> ZSTD_compress_frameChunk ->
+ZSTD_compressBlock_internal -> ZSTD_buildSeqStore`, and the buildSeqStore
+GPU gate (~3341) *is* there. Probed with a 4 KB output buffer on 3 MB of
+compressible text (lvl 3) : GPU frame 169,407 B != CPU 93,097 B, round-trips,
+no warnings - the GPU runs **per block** in small-buffer streaming, at the
+per-batch cost the shortcut comment predicts (~1.7x slower than the bulk
+path at 3 MB; the gap grows linearly with block count). The re-probed 1 MB
+matrix agrees : every GPU-eligible cell is GPU-active, level 19 cells are
+CPU-identical (strategy gate), all frames round-trip.
+
+What ships :
+
+1. **LZDM warning (library, once per process).** `ZSTD_resetCCtx_internal`
+   warns when `zc->gpuMF` is live, `enableLdm == ZSTD_ps_enable` and the
+   strategy is GPU-eligible (fast/dfast/greedy) : the buildSeqStore GPU hook
+   returns before the `ZSTD_ldm_blockCompress` merge, so `--long` would
+   otherwise change nothing but the window descriptor. At CPU strategies
+   (6+, btopt/btultra2) whole blocks run on the CPU match finder and LZDM
+   works - no warning there (`--long -19 --gpu` probes identical to CPU).
+   Library-side rather than CLI-side : API callers get the same honesty, and
+   only the library knows the match finder actually initialized (daemon down
+   -> CPU -> LZDM fine -> no false warning).
+2. **Verbose notes for the silent-CPU combos (CLI, `-v`).** fileio notes when
+   the applied strategy is outside fast/dfast/greedy (naming the strategy and
+   level) or `--target-compressed-block-size` is set. Notes, not warnings :
+   scripts legitimately mix flags and the G8 warning budget stays reserved
+   for real failures. The block splitter is API-only, so it is documented in
+   the `ZSTD_c_gpuMatchFinder` contract in zstd.h instead. (The goals draft's
+   "`zstd -ll` output" does not exist in this CLI - the help text is the
+   vehicle; `usageAdvanced`'s `--gpu` entry now states the full scope.)
+3. **Streaming documented, not changed.** Two GPU streaming modes : the bulk
+   shortcut (output buffer >= `compressBound(remaining)`, one staged batch -
+   the CLI's mode, what every parity run has used) and per-block GPU for
+   smaller buffers (valid frames, real GPU work, per-batch costs per 128 KB
+   block). Both are contract-documented in zstd.h; the suite pins the
+   per-block behavior (frame != CPU, round-trips, no fallback) with a device
+   and inertness (frame == CPU) without one, via `tests/gpu_sb_probe.c`.
+   True small-buffer GPU (internal accumulation) stays a future goal with
+   numbers, per the audit's own anti-pattern note.
+
+Acceptance matrix (2026-12-10, RTX 3070, 1 MB compressible, dict split off,
+sb = 4 KB output buffer) : 36/36 cells round-trip; 27 GPU-active (levels 1/3/5
+x {plain, -D, --long} x {file, stdin, sb}); 9 CPU-identical (level 19, by
+design, now carrying help text + `-v` notes); 9 LZDM warnings (exactly the
+`--long` x GPU-eligible cells); 0 spurious warnings at `-19`.
+
+Commits : G44.1 (lib warning + zstd.h contract), G44.2 (CLI notes + help),
+G44.3 (gpu_sb_probe), then the suite cells and this note.

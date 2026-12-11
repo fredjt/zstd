@@ -1355,6 +1355,17 @@ Findings :
    which has **no GPU hook at all** (no `gpuMF` reference exists after the
    shortcut anywhere in the streaming loop) - silently CPU-only, and the
    GPU match finder created at ctx init (~2313) sits unused in that mode.
+
+   **Correction (2026-12-10, during G44) : finding 1 is wrong.** The audit
+   traced `ZSTD_compressStream_generic` only; the per-block path descends
+   into `ZSTD_compress_frameChunk` -> `ZSTD_compressBlock_internal` ->
+   `ZSTD_buildSeqStore`, where the GPU gate (~3341) *does* fire. Probed
+   (4 KB output buffer, 3 MB compressible, lvl 3) : GPU frame 169,407 B !=
+   CPU 93,097 B, round-trips, no warnings - small-buffer streaming runs the
+   GPU **per block** (valid, at per-batch cost), not "silently CPU-only".
+   The 1 MB acceptance matrix (36 cells) confirms : every GPU-eligible cell
+   is GPU-active, level 19 cells CPU-identical, all round-trip. G44 item 3
+   and its accept line below are updated accordingly; findings 2-5 stand.
 2. **Dictionaries work with `--gpu`.** No dict gate in any of the three
    paths; dict content rides in the window prefix like normal input.
    Probed : `-3 -D dict --gpu` frame differs from the CPU frame
@@ -1380,32 +1391,61 @@ Findings :
 5. CI green on `6772fd3f6` (the CMake `ZSTD_BUILD_GPU_SERVER` opt-in) :
    regression-test + short-tests-0/1 all pass.
 
-## G44 (2026-12-10) : honest `--gpu` semantics - no silent no-op flags - PROPOSED
+## G44 (2026-12-10) : honest `--gpu` semantics - no silent no-op flags - IMPLEMENTED
 
 Make every `--gpu` invocation either do GPU work or say so :
 
 1. `--long` + `--gpu` : warn once ("LZDM is CPU-only; `--long` has no
    effect with `--gpu`") at CLI param resolution, or gate ldm out of the
    GPU path explicitly. Full support is G46.
+   **As built : library-side** (`ZSTD_resetCCtx_internal`, once per
+   process), condition `zc->gpuMF` live + `enableLdm == ZSTD_ps_enable` +
+   strategy fast/dfast/greedy - strictly better than the CLI draft : API
+   callers get it too, and a daemon-down fallback (CPU, LZDM works) correctly
+   stays silent. Verified : `--long -3 --gpu` warns exactly once; `--long
+   -19 --gpu` does not warn (btopt runs on the CPU, LZDM active).
 2. Strategy/param combos that cannot use the GPU (levels 6+,
    `targetCBlockSize`, block splitter) : documented line in the `--gpu`
    help / `zstd -ll` output + `doc/gpu_poc_notes.md`, plus a verbose-mode
    note. Preference is doc + verbose over a warning : scripts legitimately
    mix flags, and the G8 warning budget should stay reserved for real
    failures.
+   **As built : `-ll` does not exist in this CLI** (draft slip) - the help
+   vehicle is `usageAdvanced`'s `--gpu` entry, now stating the full scope.
+   fileio prints `-v` notes for non-eligible strategies (naming strategy +
+   level) and for `--target-compressed-block-size`; the block splitter is
+   API-only, documented in the `ZSTD_c_gpuMatchFinder` contract in zstd.h.
 3. Streaming small-buffer callers : document the bulk-shortcut requirement
    (output buffer >= `compressBound`) as the supported streaming GPU mode.
    Per-block GPU is a per-batch-cost anti-pattern (the shortcut comment
    says why) and internal accumulation would change memory behavior; true
    small-buffer streaming GPU, if ever wanted, gets its own goal with
    numbers.
+   **As built : premise corrected (see the finding-1 correction above).**
+   Small-buffer streaming is not CPU-silent - it runs the GPU per block,
+   valid frames, at per-batch cost. So item 3 is document + pin, not
+   document + refuse : zstd.h and gpu_poc_notes describe both streaming GPU
+   modes (bulk = preferred; per-block = valid but slow), and the suite pins
+   per-block GPU (frame != CPU, round-trips, no fallback) with a device and
+   inertness (frame == CPU) without one.
 - **Accept :** a probe matrix over {plain, `-D`, `--long`} x {levels 1, 3,
   5, 19} x {file, stdin, streaming-small-buffer} shows no silent CPU path :
   every cell is either GPU-active (frame differs from CPU) or carries the
   documented notice (warning or verbose note or help text, per item 2);
   a test pins the small-buffer streaming behavior (valid frames, no GPU
   attempt); G5 suite 36/36 local + remote; all frames round-trip; docs
-  updated.
+  updated. (The "no GPU attempt" clause is superseded by the finding-1
+  correction : the pin asserts per-block GPU activity with a device and
+  inertness without one.)
+- **Accept results (2026-12-10, RTX 3070, 1 MB compressible, sb = 4 KB out
+  buffer):** matrix 36/36 round-trip; 27 GPU-active (levels 1/3/5 x {plain,
+  -D, --long} x {file, stdin, sb}); 9 CPU-identical (level 19 - carries help
+  text + `-v` notes per item 2); 9 LZDM warnings (exactly the `--long` x
+  GPU-eligible cells, once each); 0 spurious warnings at -19. Docs : zstd.h
+  contract, gpu_poc_notes.md G44 section.
+- **Commits :** G44.1 lib warning + zstd.h contract; G44.2 CLI notes +
+  help; G44.3 tests/gpu_sb_probe.c; G44.4 suite cells; G44.5 docs + goals.
+  G5 suite : run results recorded in the commit for G44.4/G44.5.
 
 ## G45 (2026-12-10) : on-device dictionary residency - PROPOSED
 
