@@ -299,6 +299,19 @@ if [ "$GPU" = "1" ]; then
     gen win 131072 random
     cat "$WORKDIR/win" "$WORKDIR/win" > "$WORKDIR/win_dup"
     rt "win_default" 3 "$WORKDIR/win_dup"
+
+    # repcode history across a block without matches (G48) : 128 KB with
+    # matches, 128 KB of 7-bit noise (no match, but still a compressed block),
+    # then a run at offset 1. If the no-match block does not carry the repeat
+    # offsets over, the encoder takes offset 1 for a repcode the decoder no
+    # longer has, and the frame decodes to garbage.
+    gen rep_a 131072 dictlike
+    gen rep_n 131072 random
+    LC_ALL=C tr '\200-\377' '\000-\177' < "$WORKDIR/rep_n" > "$WORKDIR/rep_b"
+    gen rep_c 131072 same
+    cat "$WORKDIR/rep_a" "$WORKDIR/rep_b" "$WORKDIR/rep_c" "$WORKDIR/rep_a" > "$WORKDIR/rep_gap"
+    rt "rep_gap" 1 "$WORKDIR/rep_gap"
+    rt "rep_gap3" 3 "$WORKDIR/rep_gap"
 fi
 
 # --- G44 : honest --gpu semantics ----------------------------------------------

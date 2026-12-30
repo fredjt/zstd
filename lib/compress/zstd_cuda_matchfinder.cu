@@ -38,7 +38,8 @@
  *    actually realized by G26). One sync per batch, not per block (G11).
  *
  *  - The search uses the CPU's exact fingerprint hash (minMatch-dependent),
- *    an 8-byte prefilter and a window-age check before the per-position count
+ *    a ZSTD_GPU_MIN_MATCH-byte prefilter and a window-age check before the
+ *    per-position count
  *    (G12). Greedy sequence resolution (non-overlapping, in position order)
  *    runs on the device (G13) : a sequential walk per block that jumps past
  *    each emitted match, with the match extension unrolled for memory-level
@@ -61,7 +62,12 @@
 
 #define ZSTD_GPU_BLOCKSIZE      131072u                  /* 128 KB frame block */
 #define ZSTD_GPU_MAX_SEQS       (ZSTD_GPU_BLOCKSIZE / 4) /* 32768 seqs/block max */
-#define ZSTD_GPU_MATCH_CAP      8u                       /* search count cap (bytes) */
+#define ZSTD_GPU_MATCH_CAP      8u                       /* bytes the search needs in the block at a position */
+/* G48 : bytes the search's prefilter requires to be equal, i.e. the shortest
+ * match emitted (was all 8 loaded bytes). 5 gains little over 6 and is 10-12%
+ * slower at level 3 on real files. Must stay in [4, 8] : sequences per
+ * block are bounded by BLOCKSIZE / 4. */
+#define ZSTD_GPU_MIN_MATCH      6u
 #define ZSTD_GPU_THREADS        256u                     /* threads per CUDA block */
 /* G36 : "fat" radix CUDA blocks. The radix pipeline's position kernels
  * (gpuFillHist, gpuRadixHist, gpuRadixScatter) each cover ZSTD_GPU_RADIX_E
@@ -639,17 +645,16 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
         }
         if (pass) {
             unsigned char const* const qp = d_window + (qc - winBase);
-            /* 8-byte prefilter (G12.1): two 64-bit loads at the candidate
-             * head. Valid positions always have 8 bytes left in the block
-             * (nValid = size-7), so the read stays inside the block. For the
-             * GPU levels minMatch <= 8, so a passing prefilter means the
-             * candidate is at least minMatch long; the capped length is
-             * ZSTD_GPU_MATCH_CAP and the greedy extends it. */
-            pass = (u == gpuRead64(qp));   /* G41 : u is the position's own window word */
+            /* Prefilter (G12.1, G48): two 64-bit loads at the candidate head,
+             * of which the first ZSTD_GPU_MIN_MATCH bytes must be equal.
+             * Valid positions always have 8 bytes left in the block (nValid =
+             * size-7), so the read stays inside the block. The greedy finds
+             * the full length. */
+            pass = (((u ^ gpuRead64(qp)) << (64 - 8*ZSTD_GPU_MIN_MATCH)) == 0);   /* G41 : u is the position's own window word */
         }
         /* G37 : one word (the offset) per position, not the old (offset, cap)
          * pair. The cap word was write-only : the greedy's match length
-         * starts at the compile-time ZSTD_GPU_MATCH_CAP and never reads it
+         * starts at the compile-time ZSTD_GPU_MIN_MATCH and never reads it
          * back, so storing it only doubled the slot (8 B -> 4 B halves the
          * per-batch d_cand write traffic, 16 MB -> 8 MB, and the read side
          * with it). A valid candidate always has offset >= 1 (qc < a), so
@@ -746,8 +751,8 @@ __global__ void gpuInsert(unsigned totalPos,
  * (pib += len) instead of stepping through the covered positions. Warp 0
  * drives the sequential walk (G47) : it tests 32 candidate slots per step and
  * resolves every match that ends within ZSTD_GPU_GREEDY_WARP_SPAN bytes of
- * the prefilter on its own, with warp-level primitives only (no block
- * barrier per sequence). The other warps wait at the barrier. Only a longer
+ * the prefilter on its own (G48 : including its backward extension), with
+ * warp-level primitives only (no block barrier per sequence). The other warps wait at the barrier. Only a longer
  * match is handed to the whole block, which cooperatively extends it : 256 threads x 8 bytes = 2 KB per round,
  * so a whole-block match is ~64 rounds of coalesced 64-bit loads (the old
  * single-warp walk was 32 lanes x 8 B = 256 B/round, ~512 rounds, and each
@@ -801,6 +806,7 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
          * across the warp, so the 32 lanes stay converged. */
         if (warpId == 0) {
             unsigned pib = s_pib;
+            unsigned anchor = pib;   /* end of the previous match */
             for (;;) {
                 /* G23.3 : the walk is bounded by pib + MATCH_CAP <= size, the
                  * last slot the search is guaranteed to write (a candidate
@@ -818,12 +824,12 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
                 unsigned const off = __shfl_sync(0xFFFFFFFFu, cand, firstCand);
                 pib += (unsigned)firstCand;
 
-                /* Extend : lane l checks the 8 bytes at MATCH_CAP + 8*l (the
-                 * prefilter already matched the first MATCH_CAP bytes). */
+                /* Extend forward : lane l checks the 8 bytes at MIN_MATCH + 8*l
+                 * (the prefilter already matched the first MIN_MATCH). */
                 unsigned const maxLen = size - pib;
                 const unsigned char* const base = d_window + (absStart + pib - winBase);
                 const unsigned char* const srcp = base - off;
-                unsigned end = ZSTD_GPU_MATCH_CAP + lane*8;
+                unsigned end = ZSTD_GPU_MIN_MATCH + lane*8;
                 unsigned mismatch = 0;
                 if (end + 8 <= maxLen) {
                     unsigned long long const diff = gpuRead64(base + end) ^ gpuRead64(srcp + end);
@@ -835,12 +841,20 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
                     while (end < maxLen && base[end] == srcp[end]) end++;
                     mismatch = (end < maxLen);
                 }
+                /* G48 : extend backward over the pending literals, up to 32
+                 * bytes : lane l checks the byte l+1 before the match. The
+                 * source must stay inside the device window. */
+                unsigned const canStep = (lane < pib - anchor) && (lane < (unsigned)(srcp - d_window));
+                unsigned const stop = !canStep || base[-1 - (int)lane] != srcp[-1 - (int)lane];
                 unsigned const misMask = __ballot_sync(0xFFFFFFFFu, mismatch);
+                unsigned const stopMask = __ballot_sync(0xFFFFFFFFu, stop);
+                unsigned const back = stopMask ? (unsigned)__ffs(stopMask) - 1u : 32u;
                 unsigned len;
+                pib -= back;
                 if (misMask) {
-                    len = __shfl_sync(0xFFFFFFFFu, end, __ffs(misMask) - 1);
-                } else if (ZSTD_GPU_MATCH_CAP + ZSTD_GPU_GREEDY_WARP_SPAN >= maxLen) {
-                    len = maxLen;   /* equal up to the end of the frame block */
+                    len = back + __shfl_sync(0xFFFFFFFFu, end, __ffs(misMask) - 1);
+                } else if (ZSTD_GPU_MIN_MATCH + ZSTD_GPU_GREEDY_WARP_SPAN >= maxLen) {
+                    len = back + maxLen;   /* equal up to the end of the frame block */
                 } else {
                     if (lane == 0) { s_pib = pib; s_off = off; }
                     break;          /* long match : the whole block extends it */
@@ -853,6 +867,7 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
                     nbSeq++;
                 }
                 pib += len;
+                anchor = pib;
             }
         }
         __syncthreads();
@@ -860,14 +875,15 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
         unsigned const pib = s_pib;
         unsigned const off = s_off;
         /* Phase B : the block cooperatively extends the long match at pib.
-         * The first 8 bytes are known equal (the search's prefilter), so the
-         * extension covers [8, maxLen). Round r covers [8+GR*r, 8+GR*(r+1));
-         * thread t checks the 8 bytes at [8+GR*r+8t, +8). */
+         * The first M = ZSTD_GPU_MIN_MATCH bytes are known equal (the search's
+         * prefilter), so the extension covers [M, maxLen). Round r covers
+         * [M+GR*r, M+GR*(r+1)); thread t checks the 8 bytes at
+         * [M+GR*r+8t, +8). */
         unsigned const a = absStart + pib;
         unsigned const maxLen = size - pib;
         const unsigned char* const base = d_window + (a - winBase);
         const unsigned char* const srcp = d_window + (a - off - winBase);
-        unsigned len = ZSTD_GPU_MATCH_CAP;   /* 8 : the prefilter already matched */
+        unsigned len = ZSTD_GPU_MIN_MATCH;   /* already matched by the prefilter */
         /* Full rounds : [len, len+GR) fully in range. Pipelined : the next
          * round's loads (bn, sn) are issued before the current round's ballots
          * are aggregated, so the current round's loads were issued last

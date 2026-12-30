@@ -1592,3 +1592,15 @@ care). Design note in `doc/gpu_poc_notes.md` first, then implementation.
 Ordering note : G44 is cheap and makes G45/G46 benchmarks honest; G45 is
 independent; G46 is the big kernel item and should land after G44's warning
 so interim `--long --gpu` users are not silently misled.
+
+## G47 (2026-12-29) : warp-level greedy walk - DONE, positive, real files 1.9x faster
+
+Profiling real files instead of repeated text showed `gpuGreedy` as ~90% of
+the GPU work. Numbers in `doc/perf_results.md` (G47).
+
+## G48 (2026-12-29) : ratio on real files - DONE
+
+Shorter matches, backward extension and repcodes : the size gap to the CPU at
+-3 goes from +16.7% to +6.5% (`/usr/lib`) and +4.0% to +0.8% (`/usr/share`),
+for 25-31% more time. Numbers in `doc/perf_results.md` (G48). Still open : the
+GPU loses to the CPU's default multithreaded mode on wall time.

@@ -494,3 +494,37 @@ Frames bit-identical to the previous kernel : 288 file/level cases over the
 3070, 3060 and 5070 Ti, including match lengths around the 264 B handover.
 G5 48/48 on all three, with the daemon and small-buffer cells running. The
 small-buffer pin now also links against a make-built `libzstd.a`.
+
+## G48 : ratio on real files - shorter matches, backward extension, repcodes (2026-12-29)
+
+The GPU frames were up to 17% larger than the CPU's on real files. Three
+changes, measured cumulatively on the 3070 (256 MB inputs, median of 3; size
+relative to the CPU with one thread) :
+
+| arm | lib -1 | lib -3 | share -1 | share -3 |
+|---|---|---|---|---|
+| G47 | 0.93 s, +6.5% | 0.97 s, +16.7% | 0.84 s, +2.6% | 0.89 s, +4.0% |
+| 5-byte prefilter (was 8) | 1.04 s, +3.9% | 1.36 s, +7.8% | 0.92 s, +1.4% | 1.19 s, +1.5% |
+| + repcodes | 1.04 s, +2.9% | 1.37 s, +6.2% | 0.92 s, +1.1% | 1.19 s, +1.2% |
+| + backward extension | 1.10 s, +2.3% | 1.45 s, +5.6% | 0.96 s, +0.7% | 1.23 s, +1.0% |
+| **same, 6-byte prefilter (shipped)** | **1.10 s, +2.3%** | **1.27 s, +6.5%** | **0.95 s, +0.7%** | **1.11 s, +0.8%** |
+| same, 8-byte prefilter | 0.98 s, +4.9% | 1.00 s, +13.4% | 0.87 s, +1.9% | 0.93 s, +3.0% |
+| CPU, 1 thread | 1.14 s | 2.07 s | 0.91 s | 1.78 s |
+| CPU, default threads | 0.35 s | 0.58 s | 0.34 s | 0.58 s |
+
+`lib` = head of a `/usr/lib` tar, `share` = head of a `/usr/share` +
+`/usr/include` tar.
+
+- The ratio is paid for in speed : more sequences to walk on the device and to
+  encode on the host. -3 is 25-31% slower than G47, -1 13-19%.
+- 6 bytes was chosen over 5 : same size at -1, within 1% at -3, 10-12% faster
+  at -3. `ZSTD_GPU_MIN_MATCH` is the knob.
+- A 2 MB device window (vs 1 MB) changed the size by < 0.1% : not adopted.
+- Repcodes are mapped on the host, from the raw offsets the GPU emits. The
+  offset history must also be carried over blocks without matches, or the next
+  repcode decodes wrongly; the `rep_gap3` case in `tests/gpu_tests.sh` pins it
+  (verified to fail without the carry-over).
+
+G5 50/50 on the 3070, 3060 and 5070 Ti; 94 edge-case inputs/levels x chunk and
+sync paths round-trip through two decoders, with identical frames on all three
+GPUs; daemon == local.

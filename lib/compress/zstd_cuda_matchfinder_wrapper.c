@@ -35,6 +35,17 @@ static void ZSTD_storeLastLiterals_gpu(SeqStore_t* seqStorePtr, const BYTE* anch
     seqStorePtr->lit += lastLLSize;
 }
 
+/* Same as ZSTD_finalizeOffBase (static in zstd_compress.c) : the repcode for
+ * @rawOffset when it is one of the repeat offsets, the plain offBase if not. */
+static U32 ZSTD_finalizeOffBase_gpu(U32 rawOffset, const U32 rep[ZSTD_REP_NUM], U32 ll0)
+{
+    if (!ll0 && rawOffset == rep[0]) return REPCODE1_TO_OFFBASE;
+    if (rawOffset == rep[1]) return REPCODE_TO_OFFBASE(2 - ll0);
+    if (rawOffset == rep[2]) return REPCODE_TO_OFFBASE(3 - ll0);
+    if (ll0 && rawOffset == rep[0] - 1) return REPCODE3_TO_OFFBASE;
+    return OFFSET_TO_OFFBASE(rawOffset);
+}
+
 /* ======================================================================== */
 /* G20 host-side profiling (ZSTD_GPU_HOSTPROF=1)                            */
 /* ======================================================================== */
@@ -217,8 +228,8 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
     seqs = (ZSTD_GpuSequence*)malloc(maxNbSeq * sizeof(ZSTD_Sequence));
     if (!seqs) return ERROR(GPU_allocationFailed);
 
-    /* The GPU always emits raw offsets (rep = 0) : repcodes are not used,
-     * so the rep arrays are left at zero. */
+    /* The GPU always emits raw offsets : its rep arrays are left at zero, and
+     * the conversion below maps offsets to repcodes (G48). */
     rep[0] = rep[1] = rep[2] = 0;
 
     /* Run GPU match finding - delegates to .cu implementation. The chunk
@@ -256,6 +267,13 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
      * literal run. */
     ZSTD_resetSeqStore(&zc->seqStore);
 
+    /* G48 : track the repeat offsets exactly like the decoder. This must come
+     * before the no-match return : the entropy stage swaps nextCBlock in for
+     * every compressed block, so leaving nextCBlock->rep unset there would
+     * hand stale offsets to the following block. */
+    ZSTD_memcpy(zc->blockState.nextCBlock->rep, zc->blockState.prevCBlock->rep,
+                sizeof(zc->blockState.nextCBlock->rep));
+
     /* Handle the no-match case: store all data as literals. */
     if (nbSeq == 0)
     {
@@ -268,6 +286,7 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
     {
         size_t prevEnd = 0;
         const BYTE* const srcB = (const BYTE*) src;
+        U32* const nextRep = zc->blockState.nextCBlock->rep;
         for (i = 0; i < nbSeq; i++)
         {
             SeqDef* const seq = zc->seqStore.sequences + i;
@@ -297,9 +316,12 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
                 }
                 seq->mlBase = (U16) mlBase;
             }
-            /* GPU stores raw offset (distance); zstd format requires
-             * offBase = offset + ZSTD_REP_NUM. */
-            seq->offBase = seqs[i].offset + ZSTD_REP_NUM;
+            /* The GPU stores the raw offset (distance). */
+            {
+                U32 const ll0 = (litLength == 0);
+                seq->offBase = ZSTD_finalizeOffBase_gpu(seqs[i].offset, nextRep, ll0);
+                ZSTD_updateRep(nextRep, seq->offBase, ll0);
+            }
 
             /* Copy the literal run before this match. */
             ZSTD_memcpy(zc->seqStore.lit, srcB + prevEnd, litLength);
