@@ -1541,6 +1541,21 @@ ZSTDLIB_API void ZSTD_CCtx_returnGpuInputBuffers(ZSTD_CCtx* cctx);
 }
 #endif
 
+/* ZSTD_CCtx_announceGpuSeries (GPU POC, G66)
+ * Optional : several frames will follow, one after the other with this context and these
+ * parameters, of @totalSize bytes together, the largest one of @largestSize. Announce each of
+ * them with ZSTD_CCtx_announceGpuFrame() before it starts. The CPU then covers the time that
+ * the device needs to start only once, not at the beginning of each frame. So a frame
+ * depends on its place in the series (it is a valid frame of its own all the same).
+ * @totalSize == 0 : no series any more. */
+#if defined(__cplusplus)
+extern "C" {
+#endif
+ZSTDLIB_API size_t ZSTD_CCtx_announceGpuSeries(ZSTD_CCtx* cctx, unsigned long long totalSize, unsigned long long largestSize);
+#if defined(__cplusplus)
+}
+#endif
+
 /* ZSTD_CCtx_announceGpuFrame (GPU POC, G58)
  * Optional, for callers that want the last bit of speed : announce the next frame,
  * of @srcSize bytes, right after setting the parameters (ZSTD_c_gpuMatchFinder > 1).

@@ -1732,3 +1732,10 @@ A thread for the checksum, and literals collected and counted by the GPU when it
 time : through the server 14-22% less wall time with 2 threads, 3-12% with 4 on the 3070,
 nothing where the GPU is the limit. Same frames. Numbers in `doc/perf_results.md` (G65).
 Next candidate : codes of the sequences from the GPU, for the same reason.
+
+## G66 (2026-12-30) : several files in one command - DONE, positive
+
+One CPU start, one set of buffers, and the GPU for files from 256 KB : 256 files of 1 MB
+take 1.4 s instead of 4.4, and 0.8 s with the server (CPU : 4.4 s, 2.1 s with -T1). Numbers
+in `doc/perf_results.md` (G66). Next candidate : overlapping the files - each one still
+waits until the one before it is written.

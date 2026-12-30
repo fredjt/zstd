@@ -475,8 +475,6 @@ typedef struct {
     int      eof;             /* reader saw a short read / EOF */
     int      readErr;         /* reader saw ferror() */
     ZSTD_CCtx* lender;        /* G63 : buf[] are the GPU server's */
-    int      shmSlots;        /* G43 3d : slots allocated memfd-backed (registered
-                               * for the daemon transport's zero-copy borrow) */
 } FIO_FeedPrefetcher;
 
 static void* FIO_FeedPrefetcher_thread(void* arg)
@@ -521,19 +519,52 @@ static void* FIO_FeedPrefetcher_thread(void* arg)
     return NULL;
 }
 
-static void FIO_FeedPrefetcher_freeBuffers(FIO_FeedPrefetcher* pf)
+/* G66 : --gpu's input and output buffers, allocated when a file first needs them, and kept
+ * for the files after it : filling fresh memory, and releasing it, takes longer than
+ * compressing a file of 10 MB. */
+#define FIO_GW_NBBUF 3
+typedef struct {
+    U8* in[FIO_PF_MAXBUF];
+    U8* out[FIO_GW_NBBUF];   /* not [0] */
+} FIO_GpuBuffers;
+
+static int FIO_GpuBuffers_needInput(FIO_GpuBuffers* b, int nb, size_t cap)
 {
     int j;
-    if (pf->lender) ZSTD_CCtx_returnGpuInputBuffers(pf->lender);
-    for (j = 0; j < pf->depth; j++) {
-        /* G43 3d : memfd-backed slots go through the registry's release ;
-         * malloc'd ones (and NULLs) through free(). The daemon may still
-         * hold a mapping of a released slot - its SCM_RIGHTS reference and
-         * mapping keep the memfd alive ; it never reads consumed bytes. */
-        if (!pf->lender && !ZSTD_gpuRing_release((void*)pf->buf[j]))
-            free(pf->buf[j]);
-        pf->buf[j] = NULL;
+    for (j = 0; j < nb; j++) {
+        void* ringBuf = NULL;
+        if (b->in[j] != NULL) continue;
+        /* G43 phase 3d : a memfd-backed buffer for a GPU server's old protocol, which can
+         * hand the daemon the pages themselves. They take longer to fill. */
+        if (ZSTD_gpuMfRemote_wanted() && ZSTD_gpuRing_alloc(cap, &ringBuf) == 0) b->in[j] = (U8*)ringBuf;
+        else b->in[j] = (U8*)FIO_allocLarge(cap);
+        if (b->in[j] == NULL) return 0;
     }
+    return 1;
+}
+
+static void FIO_GpuBuffers_free(FIO_GpuBuffers* b)
+{
+    int j;
+    for (j = 0; j < FIO_PF_MAXBUF; j++) {
+        /* memfd-backed ones go through the registry's release */
+        if (b->in[j] != NULL && !ZSTD_gpuRing_release((void*)b->in[j])) free(b->in[j]);
+        b->in[j] = NULL;
+    }
+    for (j = 1; j < FIO_GW_NBBUF; j++) {
+        free(b->out[j]);
+        b->out[j] = NULL;
+    }
+}
+
+/* The buffers are not ours : they stay, or go back to the GPU server. */
+static void FIO_FeedPrefetcher_freeBuffers(FIO_FeedPrefetcher* pf)
+{
+    if (pf->lender) {
+        ZSTD_CCtx_setGpuInputBuffers(pf->lender, NULL, 0, 0);
+        ZSTD_CCtx_returnGpuInputBuffers(pf->lender);
+    }
+    memset(pf->buf, 0, sizeof(pf->buf));
     pf->lender = NULL;
 }
 
@@ -543,7 +574,7 @@ static void FIO_FeedPrefetcher_freeBuffers(FIO_FeedPrefetcher* pf)
  * synchronous fread would have). ZSTD_GPU_PF_DEPTH selects the ring depth
  * (2..4, default 3). @return : 1 on success (the caller must call _stop()
  * once done), 0 on any failure (caller keeps the synchronous feed path). */
-static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t cap, ZSTD_CCtx* cctx)
+static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t cap, ZSTD_CCtx* cctx, FIO_GpuBuffers* own)
 {
     int d = 3;
     int j;
@@ -567,21 +598,9 @@ static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t ca
             pf->lender = cctx;
             for (j = 0; j < d; j++) pf->buf[j] = (U8*)bufs[j];
     }   }
-    for (j = 0; j < d && pf->lender == NULL; j++) {
-        /* G43 phase 3d : a memfd-backed slot when the library can give us
-         * one (ZSTD_gpuRing_alloc registers it, so the remote transport can
-         * hand the daemon the ring's own pages - no per-chunk copy) ; plain
-         * malloc otherwise. To the reader thread and the compress loop both
-         * shapes are ordinary readable/writable buffers. */
-        void* ringBuf = NULL;
-        if (ZSTD_gpuRing_alloc(cap, &ringBuf) == 0) {
-            pf->buf[j] = (U8*)ringBuf;
-            pf->shmSlots++;
-            continue;
-        }
-        pf->buf[j] = (U8*)FIO_allocLarge(cap);
-        if (pf->buf[j] == NULL)
-            goto _end;
+    if (pf->lender == NULL) {
+        if (!FIO_GpuBuffers_needInput(own, d, cap)) goto _end;
+        for (j = 0; j < d; j++) pf->buf[j] = own->in[j];
     }
     if (pthread_mutex_init(&(pf->mx), NULL) != 0)
         goto _end;
@@ -678,7 +697,6 @@ static void FIO_FeedPrefetcher_stop(FIO_FeedPrefetcher* pf)
 /* The thread that compresses also feeds the GPU, which would idle during its
  * fwrite(). Same output as FIO_SyncCompressIO_commitOut(), in the same order.
  * As there, a write error ends the program, from the writer thread. */
-#define FIO_GW_NBBUF 3
 typedef struct {
     FIO_SyncCompressIO* io;
     U8*      buf[FIO_GW_NBBUF];   /* buf[0] is io->outBuffer */
@@ -711,30 +729,28 @@ static void* FIO_GpuWriter_thread(void* arg)
 }
 
 /* @return : 1 on success, 0 when the caller must write by itself. */
-static int FIO_GpuWriter_start(FIO_GpuWriter* w, FIO_SyncCompressIO* io)
+static int FIO_GpuWriter_start(FIO_GpuWriter* w, FIO_SyncCompressIO* io, FIO_GpuBuffers* own)
 {
     int j;
     memset(w, 0, sizeof(*w));
     w->io = io;
     w->buf[0] = io->outBuffer;
     for (j = 1; j < FIO_GW_NBBUF; j++) {
-        w->buf[j] = (U8*)FIO_allocLarge(io->outCapacity);
-        if (w->buf[j] == NULL) goto _fail;
+        if (own->out[j] == NULL) own->out[j] = (U8*)FIO_allocLarge(io->outCapacity);
+        w->buf[j] = own->out[j];
+        if (w->buf[j] == NULL) return 0;
     }
-    if (pthread_mutex_init(&w->mx, NULL) != 0) goto _fail;
+    if (pthread_mutex_init(&w->mx, NULL) != 0) return 0;
     if (pthread_cond_init(&w->cv, NULL) != 0) {
         pthread_mutex_destroy(&w->mx);
-        goto _fail;
+        return 0;
     }
     if (pthread_create(&w->th, NULL, FIO_GpuWriter_thread, w) != 0) {
         pthread_cond_destroy(&w->cv);
         pthread_mutex_destroy(&w->mx);
-        goto _fail;
+        return 0;
     }
     return 1;
-_fail:
-    for (j = 1; j < FIO_GW_NBBUF; j++) free(w->buf[j]);
-    return 0;
 }
 
 /* The buffer to fill next. */
@@ -754,10 +770,9 @@ static void FIO_GpuWriter_commit(FIO_GpuWriter* w, size_t size)
     pthread_mutex_unlock(&w->mx);
 }
 
-/* Write what is left, and release everything. */
+/* Write what is left. */
 static void FIO_GpuWriter_stop(FIO_GpuWriter* w)
 {
-    int j;
     pthread_mutex_lock(&w->mx);
     w->stop = 1;
     pthread_cond_signal(&w->cv);
@@ -765,7 +780,6 @@ static void FIO_GpuWriter_stop(FIO_GpuWriter* w)
     pthread_join(w->th, NULL);
     pthread_cond_destroy(&w->cv);
     pthread_mutex_destroy(&w->mx);
-    for (j = 1; j < FIO_GW_NBBUF; j++) free(w->buf[j]);
 }
 
 #endif /* FIO_GPU_FEED_PREFETCH */
@@ -1880,6 +1894,9 @@ typedef struct {
     stat_t dictFileStat;
     ZSTD_CStream* cctx;
     FIO_SyncCompressIO io;
+#ifdef FIO_GPU_FEED_PREFETCH
+    FIO_GpuBuffers gpuBufs;
+#endif
 } cRess_t;
 
 static void FIO_adjustParamsForPatchFromMode(FIO_prefs_t* const prefs,
@@ -2069,6 +2086,10 @@ static void FIO_freeCResources(cRess_t* const ress)
 {
     FIO_freeDict(&(ress->dict));
     FIO_SyncCompressIO_destroy(&ress->io);
+#ifdef FIO_GPU_FEED_PREFETCH
+    ZSTD_CCtx_setGpuInputBuffers(ress->cctx, NULL, 0, 0);
+    FIO_GpuBuffers_free(&ress->gpuBufs);
+#endif
 #ifdef ZSTD_CUDA
     if (ress->cctx && ress->cctx->gpuMF) {
         ZSTD_freeGpuMatchFinder((ZSTD_GpuMatchFinder*)ress->cctx->gpuMF);
@@ -2425,7 +2446,7 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
         int const singleChunk =
             (fileSize != UTIL_FILESIZE_UNKNOWN) && (fileSize <= (U64)syncIO->inCapacity);
         if (!pfEnvOff && !singleChunk)
-            pfOn = FIO_FeedPrefetcher_start(&pf, syncIO->srcFile, syncIO->inCapacity, ress->cctx);
+            pfOn = FIO_FeedPrefetcher_start(&pf, syncIO->srcFile, syncIO->inCapacity, ress->cctx, &ress->gpuBufs);
         if (pfOn) {
             const char* const primeEnv = getenv("ZSTD_GPU_PRIME");
             primeOn = (primeEnv == NULL) || (strcmp(primeEnv, "0") != 0);
@@ -2437,7 +2458,7 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
             }
             {   const char* const gwEnv = getenv("ZSTD_GPU_WRITER");
                 if (gwEnv == NULL || strcmp(gwEnv, "0") != 0)
-                    gwOn = FIO_GpuWriter_start(&gw, syncIO);
+                    gwOn = FIO_GpuWriter_start(&gw, syncIO, &ress->gpuBufs);
             }
         } else {
             /* G35b : no prefetcher for this file - drop any prime left over
@@ -2445,8 +2466,8 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
              * the prefetcher's buffers die with this call's stack frame). */
             ZSTD_CCtx_setGpuNextInput(ress->cctx, NULL, 0, NULL, NULL);
         }
-        DISPLAYLEVEL(6, "gpu feed prefetch : %s (%d/%d memfd slots), prime : %s \n",
-                    pfOn ? "on" : "off", pfOn ? pf.shmSlots : 0, pfOn ? pf.depth : 0,
+        DISPLAYLEVEL(6, "gpu feed prefetch : %s (%d buffers), prime : %s \n",
+                    pfOn ? "on" : "off", pfOn ? pf.depth : 0,
                     primeOn ? "on" : "off");
     }
 #endif
@@ -2662,10 +2683,8 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
 #ifdef FIO_GPU_FEED_PREFETCH
     if (gwOn)
         FIO_GpuWriter_stop(&gw);
-    if (pfOn) {
-        ZSTD_CCtx_setGpuInputBuffers(ress->cctx, NULL, 0, 0);
-        FIO_FeedPrefetcher_stop(&pf);
-    }
+    if (pfOn)
+        FIO_FeedPrefetcher_stop(&pf);   /* its buffers stay page-locked for the next file */
 #endif
 
     if (fileSize != UTIL_FILESIZE_UNKNOWN && *readsize != fileSize) {
@@ -3285,6 +3304,14 @@ FIO_createIncludedNamesTable(const FIO_prefs_t* const prefs, const char** srcNam
     return includedNamesTable;
 }
 
+/* The next file of the series */
+static void FIO_announceGpuFile(cRess_t* ress, const FIO_ctx_t* fCtx, const char** inFileNamesTable)
+{
+    U64 const size = UTIL_getFileSize(inFileNamesTable[fCtx->currFileIdx]);
+    ZSTD_CCtx_announceGpuFrame(ress->cctx, size == UTIL_FILESIZE_UNKNOWN ? ZSTD_CONTENTSIZE_UNKNOWN : size,
+                               fCtx->currFileIdx + 1 == fCtx->nbFilesTotal);
+}
+
 /* FIO_compressMultipleFilenames() :
  * compress nbFiles files
  * into either one destination (outFileName),
@@ -3302,6 +3329,7 @@ int FIO_compressMultipleFilenames(FIO_ctx_t* const fCtx,
 {
     int status;
     int error = 0;
+    int gpuSeries = 0;
     cRess_t ress;
 #ifdef FIO_GPU_FEED_PREFETCH
     FIO_startGpuServer(prefs, UTIL_getTotalFileSize(inFileNamesTable, (unsigned)fCtx->nbFilesTotal));
@@ -3309,6 +3337,17 @@ int FIO_compressMultipleFilenames(FIO_ctx_t* const fCtx,
     ress = FIO_createCResources(prefs, dictFileName,
         FIO_getLargestFileSize(inFileNamesTable, (unsigned)fCtx->nbFilesTotal),
         compressionLevel, comprParams);
+#ifdef ZSTD_CUDA
+    /* G66 : start the GPU once for all files. Without all sizes, or with a dictionary, they
+     * are independent, as before. */
+    if (prefs->gpuEnabled && ress.dict.dictBufferSize == 0) {
+        U64 const total = UTIL_getTotalFileSize(inFileNamesTable, (unsigned)fCtx->nbFilesTotal);
+        if (total != UTIL_FILESIZE_UNKNOWN) {
+            ZSTD_CCtx_announceGpuSeries(ress.cctx, total, FIO_getLargestFileSize(inFileNamesTable, (unsigned)fCtx->nbFilesTotal));
+            gpuSeries = 1;
+        }
+    }
+#endif
 
     /* init */
     assert(outFileName != NULL || suffix != NULL);
@@ -3331,6 +3370,7 @@ int FIO_compressMultipleFilenames(FIO_ctx_t* const fCtx,
         } else {
             FIO_SyncCompressIO_setDst(&ress.io, dstFile);
             for (; fCtx->currFileIdx < fCtx->nbFilesTotal; ++fCtx->currFileIdx) {
+                if (gpuSeries) FIO_announceGpuFile(&ress, fCtx, inFileNamesTable);
                 status = FIO_compressFilename_srcFile(fCtx, prefs, &ress, outFileName, inFileNamesTable[fCtx->currFileIdx], compressionLevel);
                 if (!status) fCtx->nbFilesProcessed++;
                 error |= status;
@@ -3369,6 +3409,7 @@ int FIO_compressMultipleFilenames(FIO_ctx_t* const fCtx,
             } else {
                 dstFileName = FIO_determineCompressedName(srcFileName, outDirName, suffix);  /* cannot fail */
             }
+            if (gpuSeries) FIO_announceGpuFile(&ress, fCtx, inFileNamesTable);
             status = FIO_compressFilename_srcFile(fCtx, prefs, &ress, dstFileName, srcFileName, compressionLevel);
             if (!status) fCtx->nbFilesProcessed++;
             error |= status;

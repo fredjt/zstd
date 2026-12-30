@@ -1335,3 +1335,41 @@ restart the daemon after an update (one started by ZSTD_GPU_SERVER=auto leaves b
 Verified on the 3070 and 3060 : the checks of G64, on the 3060 with the literals always
 collected; frames byte-identical to G64's in 2061 edge cases per GPU; the CPU's own output
 unchanged at levels 1 to 19.
+
+## G66 : several files in one command (2026-12-30)
+
+`zstd --gpu FILE1 FILE2 ...` had never been looked at. Each file started from scratch :
+its first 56 MB (-3) on the CPU, to hide a CUDA startup that was over since the first
+file; fresh buffers, which take longer to fill and to release than a file of 10 MB takes to
+compress; and files up to 1 MB never went to the GPU, even with a server waiting.
+
+- The files are a series (ZSTD_CCtx_announceGpuSeries) : the CPU covers the startup once,
+  the first 56 MB of all files together. A file's frame depends on its place in the command
+  then, but not on timing or the number of threads.
+- Once the GPU is there, or with a server, frames over 256 KB go to it (was : 1 MB).
+- The CLI keeps its input and output buffers for all files. The input buffers have huge
+  pages without a server too (G62 missed that : they came from another allocator).
+- Not for files with a dictionary, or when a size is not known : as before.
+
+CLI wall, -3 -T4, /usr/lib as files, output to memory, median of 2. Output within +-0.1%
+of the CPU's, or smaller (G65 : up to 3% larger without a server).
+
+| | CPU | G65 | **G66** | G65, server | **G66, server** |
+|---|---|---|---|---|---|
+| 3070, 256 x 1 MB | 4362 ms | 4404 ms | **1376 ms** | 4463 ms | **779 ms** |
+| 3070, 64 x 4 MB | 2723 ms | 931 ms | **621 ms** | 536 ms | 503 ms |
+| 3070, 16 x 16 MB | 1377 ms | 855 ms | **549 ms** | 527 ms | **373 ms** |
+| 3070, 4 x 64 MB | 735 ms | 670 ms | **430 ms** | 281 ms | **220 ms** |
+| 3060, 256 x 1 MB | 4133 ms | 4443 ms | **1395 ms** | 4364 ms | **792 ms** |
+| 3060, 16 x 16 MB | 1316 ms | 905 ms | **559 ms** | 604 ms | **420 ms** |
+
+The CPU is about twice as fast with -T1 as with -T4 on files of 1 MB (64 of them : 519 and
+1082 ms; the distribution's zstd is the same) : ~2.1 s for 256.
+
+One file per command : as G65.
+
+Verified on the 3070 and 3060 : the checks of G65; series of files of 0 bytes to 90 MB, 127
+commands per card, same frames on both (levels 1, 3, 5, with and without a server, 2 and 4
+threads, repeated; one output for all; missing files; dictionary, --long, --adapt, -T1;
+interrupted; server killed); context probe (new : series, with frames abandoned, not
+announced, or of another size); 4 new cells in the suite.

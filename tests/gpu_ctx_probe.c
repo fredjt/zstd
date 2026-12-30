@@ -45,6 +45,10 @@
  *   only with ZSTD_GPU_SERVER set : frames completed, abandoned half-way, never
  *   started, and of another size than announced; the context freed or used again.
  *
+ * - Series (ZSTD_CCtx_announceGpuSeries, G66) : frames of many sizes, some of them
+ *   abandoned, not announced, or not of the announced size; twice the same series
+ *   must give the same frames.
+ *
  * Exit status : the number of bad frames. */
 
 #define ZSTD_STATIC_LINKING_ONLY
@@ -434,6 +438,48 @@ int main(void)
         }
         ZSTD_freeCCtx(cctx);
     }
+    {   static const size_t sizes[] = { 3000000, 100, 0, 262144, 262145, 9000000, 1, 20000000, 1048576, 700000, 5000000, 20000000 };
+        size_t const nbSizes = sizeof(sizes) / sizeof(sizes[0]);
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        size_t first[4][12];
+        int round;
+        if (!cctx) exit(100);
+        for (round = 0; round < 12; round++) {
+            int const variant = round % 4;   /* 0, 1 : level; 2 : with irregularities; 3 : one thread */
+            unsigned long long total = 0;
+            for (i = 0; i < nbSizes; i++) total += sizes[i];
+            ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, variant == 3 ? 1 : 2 + round);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, variant == 1 ? 1 : 3);
+            ZSTD_CCtx_announceGpuSeries(cctx, total, 20000000);
+            for (i = 0; i < nbSizes; i++) {
+                size_t cSize;
+                size_t const announced = (variant == 2 && i % 4 == 3) ? sizes[i] / 2 + 10 : sizes[i];
+                if (!(variant == 2 && i % 5 == 4)) ZSTD_CCtx_announceGpuFrame(cctx, announced, variant != 2 && i + 1 == nbSizes);
+                if (variant == 2 && i % 6 == 5) {   /* abandon it first */
+                    ZSTD_inBuffer in;
+                    ZSTD_outBuffer o;
+                    in.src = src; in.size = sizes[i] / 2; in.pos = 0;
+                    o.dst = dst; o.size = cap; o.pos = 0;
+                    ZSTD_compressStream2(cctx, &o, &in, ZSTD_e_continue);
+                    ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+                }
+                cSize = ZSTD_compress2(cctx, dst, cap, src + (SRC_SIZE - sizes[i]) / 2, sizes[i]);
+                if (ZSTD_isError(cSize) || !decodes(dst, cSize, src + (SRC_SIZE - sizes[i]) / 2, sizes[i], NULL, 0)) {
+                    fprintf(stderr, "bad frame : series, round %d.%u\n", round, (unsigned)i);
+                    bad++;
+                } else if (round < 4) {
+                    first[variant][i] = cSize;
+                } else if (variant != 2 && cSize != first[variant][i]) {
+                    fprintf(stderr, "bad frame : series, round %d.%u differs : %u bytes, not %u\n", round, (unsigned)i, (unsigned)cSize, (unsigned)first[variant][i]);
+                    bad++;
+                }
+            }
+        }
+        ZSTD_CCtx_announceGpuSeries(cctx, 0, 0);
+        ZSTD_freeCCtx(cctx);
+    }
+
     /* how : 0, 1 : complete frame; 2 : abandoned half-way; 3 : never started;
      * 4 : not the announced size; 5 : abandoned, and the context freed */
     {   static const int hows[] = { 0, 2, 1, 3, 0, 4, 1, 5, 0, 2, 4, 0 };

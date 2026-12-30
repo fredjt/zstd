@@ -706,6 +706,26 @@ else
     note "G64 auto cells SKIPPED (no server at $G64_BIN)"
 fi
 
+# --- G66 : several files are one series for the GPU
+mkdir -p "$WORKDIR/series"
+i=0
+for n in 1000 300000 2000000 9000000 0 700000 12000000; do
+    i=$((i + 1)); head -c $n "$WORKDIR/nomf_in" > "$WORKDIR/series/f$i"
+done
+for o in "0 -T4" "4 -T4" "4 -T1" "- -T3"; do
+    set -- $o
+    [ "$1" = - ] && unset ZSTD_GPU_CPU_START || export ZSTD_GPU_CPU_START=$1
+    g66_ok=1
+    "$ZSTD_BIN" -q -3 $2 --gpu -f "$WORKDIR"/series/f? 2>"$WORKDIR/series.err" || g66_ok=0
+    [ -s "$WORKDIR/series.err" ] && g66_ok=0
+    for f in "$WORKDIR"/series/f?; do
+        "$ZSTD_BIN" -q -d -c "$f.zst" 2>/dev/null | cmp -s - "$f" || g66_ok=0
+    done
+    if [ $g66_ok = 1 ]; then pass=$((pass + 1)); note "G66 series : CPU start $1 MB, $2 OK"
+    else failcase "G66 series : CPU start $1 MB, $2"; showerr "$WORKDIR/series.err"; fi
+done
+unset ZSTD_GPU_CPU_START
+
 # --- baseline : the same binary without --gpu stays valid -----------------------
 gen base_rep 1048576 repeated
 gen base_rnd 1048576 random

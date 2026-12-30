@@ -556,6 +556,9 @@ struct ZSTD_CCtx_s {
     int gpuNoMF;  /* G62 : creating gpuMF has failed; not again within this frame */
     int gpuHold;  /* G51 : this chunk's blocks belong to the CPU, even with a live gpuMF */
     int gpuLast;  /* G58 : the next (1) or current (2) frame is the last one for the GPU */
+    U64 gpuSeriesTotal;   /* G66 : ZSTD_CCtx_announceGpuSeries, 0 : none */
+    U64 gpuSeriesNext;    /* bytes of the series' frames announced so far */
+    U64 gpuSeriesBefore;  /* idem, without the current one */
     int gpuCpuJobs;  /* G51 : this frame may have CPU jobs (no dictionary, no LDM) */
     void* gpuEnc; /* ZSTD_GpuEncoder* (zstd_compress.c) - host encoder threads, kept across frames */
     /* G35b : primed next input for the GPU chunk pipeline's cross-chunk
