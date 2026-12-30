@@ -1013,7 +1013,7 @@ delays (G57) gives the same frames; 168 injected GPU failures, all valid; interr
 at 12 points from start to exit leaves no file; compute-sanitizer memcheck clean;
 daemon == local.
 
-## G59 : fewer scattered stores, less for the driving thread - 10-16% less on the 3060 (2026-12-30)
+## G59 : fewer scattered stores, less for the driving thread - 8-16% less on the 3060 (2026-12-30)
 
 The 3060 is limited by its memory, and what costs most there is not the bytes but the
 number of separate places written to.
