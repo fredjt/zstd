@@ -357,7 +357,7 @@ on the CPU; one GPU context per process. Speed depends on the data and the
 machine. On real files (RTX 3070, 4 threads), `--gpu -3` takes about a third less
 time than the CPU at 256 MB and less than half as long at 1 GB, for output of the
 same size (-0.9% to +0.1%). `-1` gives 1-4% smaller output than the CPU, and is
-faster on larger files (about 40% at 1 GB). See G51 to G67 in
+faster on larger files (about 40% at 1 GB). See G51 to G68 in
 `doc/perf_results.md`.
 
 ## Testing

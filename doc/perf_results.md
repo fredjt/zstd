@@ -1419,3 +1419,45 @@ from another buffer, with another size, late, after a reset, after a frame of an
 or is abandoned first); files skipped, missing, unreadable, twice, symlinks, FIFO, --rm,
 replaced, removed or appended to while they are read ahead; several files with random
 delays in the reader, the main thread and the jobs, and with the thread sanitizer.
+
+## G68 : small files (2026-12-30)
+
+G67's note guessed that files of 1 MB are slow because they half-fill a GPU batch. Not so :
+such a batch takes 0.52 ms of GPU time, a full one 0.97. The CLI took 1.4 ms per file, with
+any number of threads. A trace of the main thread showed why, step by step :
+
+- The GPU had one file ahead at most. A next file shorter than a batch was staged early, but
+  submitted only when its first sequences were asked for. A batch that is complete is now
+  submitted at once.
+- ZSTD_CCtx_setGpuNextFrame can be called twice : the next frame, and the one after it.
+- Each file, of whatever size, took one of the reader's 3 buffers of 8 MB, so the second
+  file after the current one was read too late. Several files now share a buffer (up to 16
+  chunks ahead).
+- While the main thread waited for a job, it did not notice that the next file's sequences
+  had arrived, and the other encoder threads had nothing to do. It now looks every 50 us,
+  and does not wait for the GPU when it could finish the current file.
+- All jobs of a next file can start early if it is there entirely (was : not the last one).
+- Without a server : the CPU compresses the first 56 MB (-3) while CUDA starts, which is
+  what 4 threads do in that time. A file of 1 MB is one job, so there it was one thread's
+  work, 3 times too much. Files under 4 MB now count for the thread time they take : 14
+  files of 1 MB. This changes which files go to the GPU, by their sizes only. All other
+  frames are the same as before.
+
+CLI wall, -3 -T4, /usr/lib as files, output to memory, median of 2 :
+
+| | CPU | G67 | **G68** | G67, server | **G68, server** |
+|---|---|---|---|---|---|
+| 3070, 256 x 1 MB | 4544 ms | 1058 ms | **488 ms** | 411 ms | **246 ms** |
+| 3070, 64 x 4 MB | 2743 ms | 404 ms | 384 ms | 230 ms | **206 ms** |
+| 3070, 16 x 16 MB | 1337 ms | 355 ms | 354 ms | 196 ms | 195 ms |
+| 3070, 4 x 64 MB | 728 ms | 359 ms | 339 ms | 170 ms | 163 ms |
+| 3060, 256 x 1 MB | 4425 ms | 1109 ms | **524 ms** | 464 ms | **279 ms** |
+| 3060, 64 x 4 MB | 2710 ms | 447 ms | **411 ms** | 296 ms | **247 ms** |
+| 3060, 16 x 16 MB | 1326 ms | 393 ms | 412 ms | 255 ms | 250 ms |
+| 3060, 4 x 64 MB | 738 ms | 401 ms | 422 ms | 258 ms | 256 ms |
+
+(CPU, 1 MB files : -T1 is about twice as fast as -T4, see G66.) 256 x 1 MB without a server
+is 0.2% smaller, the rest is the same. One file per command : as G67.
+
+Verified on the 3070 and 3060 : the checks of G67, against G67 plus the last item (same
+frames); context probe (new : the second frame after the current one, also wrong or late).

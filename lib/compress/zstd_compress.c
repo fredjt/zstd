@@ -54,6 +54,7 @@ static void ZSTD_gpuEnc_free(void* gpuEnc);
 static void ZSTD_gpuEnc_dropEarly(void* gpuEnc);
 static void ZSTD_gpuEnc_dropNext(ZSTD_CCtx* cctx);
 static int ZSTD_gpuEnc_isNext(const ZSTD_CCtx* cctx);
+static void ZSTD_gpuEnc_takeNext(ZSTD_CCtx* cctx);
 #endif
 #endif
 
@@ -2394,7 +2395,7 @@ static size_t ZSTD_resetCCtx_internal(ZSTD_CCtx* zc,
         if (zbuff != ZSTDb_buffered) ZSTD_CCtx_setGpuNextInput(zc, NULL, 0, NULL, NULL);
 #ifdef ZSTD_MULTITHREAD
         if (zbuff == ZSTDb_buffered && loadedDictSize == 0 && ZSTD_gpuEnc_isNext(zc)) {
-            ((ZSTD_GpuMatchFinder*)zc->gpuMF)->aheadFrame = 0;   /* G67 : this is the frame it has started */
+            ZSTD_gpuEnc_takeNext(zc);   /* G67 : this is the frame it has started */
         } else {
             ZSTD_gpuEnc_dropNext(zc);
 #else
@@ -4902,6 +4903,8 @@ size_t ZSTD_CCtx_setGpuNextInput(ZSTD_CCtx* zc,
         zc->gpuPrimeLoaded = loadedFlag;
     }
     zc->gpuPrimeFrame = 0;
+    zc->gpuPrime2Frame = 0;
+    zc->gpuPrime2Src = NULL;
     return 0;
 }
 
@@ -4911,7 +4914,18 @@ size_t ZSTD_CCtx_setGpuNextFrame(ZSTD_CCtx* zc,
                                  const int* readyFlag, const size_t* loadedFlag,
                                  unsigned long long frameSize)
 {
-    size_t const err = ZSTD_CCtx_setGpuNextInput(zc, nextSrc, nextCap, readyFlag, loadedFlag);
+    size_t err;
+    if (zc == NULL) return ERROR(GENERIC);
+    if (nextSrc != NULL && zc->gpuPrimeFrame) {   /* G68 : one more */
+        if (zc->gpuPrime2Frame || frameSize == ZSTD_CONTENTSIZE_UNKNOWN) return 0;
+        zc->gpuPrime2Src = nextSrc;
+        zc->gpuPrime2Cap = nextCap;
+        zc->gpuPrime2Ready = readyFlag;
+        zc->gpuPrime2Loaded = loadedFlag;
+        zc->gpuPrime2Frame = frameSize;
+        return 0;
+    }
+    err = ZSTD_CCtx_setGpuNextInput(zc, nextSrc, nextCap, readyFlag, loadedFlag);
     if (ZSTD_isError(err)) return err;
     if (nextSrc != NULL) {
         if (frameSize == 0 || frameSize == ZSTD_CONTENTSIZE_UNKNOWN) return ZSTD_CCtx_setGpuNextInput(zc, NULL, 0, NULL, NULL);
@@ -5004,9 +5018,10 @@ typedef struct ZSTD_GpuEncoder_s {
     unsigned earlyJobs;
     size_t earlyBytes;           /* their input */
     size_t earlyErr;             /* the GPU failed after them */
-    /* G67 : the next frame, if mf->primeFrame or mf->aheadFrame say that there is one */
-    U64 nextSize;
-    ZSTD_CCtx_params nextParams; /* only what the jobs and ZSTD_gpuEnc_isNext() look at */
+    int earlyLast;               /* G68 : the last of them ends the frame, of which the chunk is all */
+    /* G67 : the next frames, as many as mf->nbPrimes or mf->nbStarted say */
+    U64 nextSize[ZSTD_GPU_MAX_PRIMES];
+    ZSTD_CCtx_params nextParams[ZSTD_GPU_MAX_PRIMES];   /* only what the jobs and ZSTD_gpuEnc_isNext() look at */
     /* G62 : the same for the CPU jobs */
     unsigned firstCpuJob;        /* the current chunk's, or the first early one */
     unsigned earlyCpuJobs;
@@ -5752,6 +5767,7 @@ static void ZSTD_gpuEnc_dropEarly(void* gpuEnc)
     enc->earlyJobs = 0;
     enc->earlyBytes = 0;
     enc->earlyErr = 0;
+    enc->earlyLast = 0;
     enc->earlyCpuJobs = 0;
 }
 
@@ -5759,7 +5775,7 @@ static void ZSTD_gpuEnc_dropEarly(void* gpuEnc)
 static void ZSTD_gpuEnc_dropNext(ZSTD_CCtx* cctx)
 {
     ZSTD_gpuEnc_dropEarly(cctx->gpuEnc);
-    if (cctx->gpuMF) ((ZSTD_GpuMatchFinder*)cctx->gpuMF)->aheadFrame = 0;
+    if (cctx->gpuMF) ((ZSTD_GpuMatchFinder*)cctx->gpuMF)->nbStarted = 0;
 }
 
 static int ZSTD_gpuEnc_sameParams(const ZSTD_CCtx_params* a, const ZSTD_CCtx_params* b)
@@ -5790,16 +5806,28 @@ static int ZSTD_gpuEnc_isNext(const ZSTD_CCtx* cctx)
 {
     const ZSTD_GpuEncoder* const enc = (const ZSTD_GpuEncoder*)cctx->gpuEnc;
     const ZSTD_GpuMatchFinder* const mf = (const ZSTD_GpuMatchFinder*)cctx->gpuMF;
-    return enc != NULL && mf != NULL && mf->aheadFrame
-        && cctx->pledgedSrcSizePlusOne == enc->nextSize + 1
+    return enc != NULL && mf != NULL && mf->nbStarted
+        && cctx->pledgedSrcSizePlusOne == enc->nextSize[0] + 1
         && ZSTD_gpuEnc_allowsNext(cctx, &cctx->appliedParams)
-        && ZSTD_gpuEnc_sameParams(&cctx->appliedParams, &enc->nextParams);
+        && ZSTD_gpuEnc_sameParams(&cctx->appliedParams, &enc->nextParams[0]);
+}
+
+/* It has, so go on with it. Those after it, if any, move up. */
+static void ZSTD_gpuEnc_takeNext(ZSTD_CCtx* cctx)
+{
+    ZSTD_GpuEncoder* const enc = (ZSTD_GpuEncoder*)cctx->gpuEnc;
+    unsigned u;
+    ZSTD_gpuMf_takeStarted((ZSTD_GpuMatchFinder*)cctx->gpuMF);
+    for (u = 0; u + 1 < ZSTD_GPU_MAX_PRIMES; u++) {
+        enc->nextSize[u] = enc->nextSize[u + 1];
+        enc->nextParams[u] = enc->nextParams[u + 1];
+    }
 }
 
 /* G60 : [src, src + srcSize) is the next chunk. If it is not the one that was announced,
  * and jobs for that one have been started, go on without them : the GPU has delivered
  * their sequences already, so it has to start afresh too (without history). */
-static size_t ZSTD_gpuEnc_checkEarly(ZSTD_CCtx* cctx, const void* src, size_t srcSize)
+static size_t ZSTD_gpuEnc_checkEarly(ZSTD_CCtx* cctx, const void* src, size_t srcSize, U32 lastFrameChunk)
 {
     ZSTD_GpuEncoder* const enc = (ZSTD_GpuEncoder*)cctx->gpuEnc;
     if (enc == NULL) return 0;
@@ -5809,6 +5837,7 @@ static size_t ZSTD_gpuEnc_checkEarly(ZSTD_CCtx* cctx, const void* src, size_t sr
     }
     if (enc->earlyBytes == 0 && !enc->earlyErr) return 0;
     if (cctx->gpuMF && ZSTD_gpuChunk_isExpected((ZSTD_GpuMatchFinder*)cctx->gpuMF, src, srcSize)
+     && (lastFrameChunk || !enc->earlyLast)
      && srcSize > (size_t)ZSTD_GPU_ENC_JOB_BLOCKS * ZSTD_BLOCKSIZE_MAX) return 0;
     ZSTD_gpuEnc_dropEarly(enc);
     if (cctx->gpuMF == NULL) return 0;
@@ -5855,7 +5884,7 @@ static size_t ZSTD_gpuEnc_postJob(ZSTD_CCtx* cctx, ZSTD_GpuEncoder* enc, unsigne
     unsigned nbBlocks = 0;
     job->params = &cctx->appliedParams;
     if (nextFrame) {
-        job->ownParams = enc->nextParams;
+        job->ownParams = enc->nextParams[0];
         job->params = &job->ownParams;
     }
     job->src = src;
@@ -5899,16 +5928,36 @@ static size_t ZSTD_gpuEnc_postJob(ZSTD_CCtx* cctx, ZSTD_GpuEncoder* enc, unsigne
 
 /* How much of the next chunk (ZSTD_CCtx_setGpuNextInput) is there to start jobs with.
  * Its last job is left alone : it may be the last one of the frame, which only the call
- * for that chunk tells. */
-static size_t ZSTD_gpuEnc_earlyInput(const ZSTD_GpuEncoder* enc, const ZSTD_GpuMatchFinder* mf)
+ * for that chunk tells. But not if it is known to be : *isLast. */
+static size_t ZSTD_gpuEnc_earlyInput(const ZSTD_GpuEncoder* enc, const ZSTD_GpuMatchFinder* mf, int* isLast)
 {
     size_t const jobSize = (size_t)ZSTD_GPU_ENC_JOB_BLOCKS * ZSTD_BLOCKSIZE_MAX;
     size_t loaded;
+    *isLast = 0;
     if (mf->remoteFd >= 0 || (enc->ldm && enc->ldm->active)) return 0;
-    if (mf->primeSrc == NULL || mf->primeReady == NULL || mf->primeLoaded == NULL) return 0;
-    if (!__atomic_load_n(mf->primeReady, __ATOMIC_ACQUIRE)) return 0;
-    loaded = MIN(__atomic_load_n(mf->primeLoaded, __ATOMIC_ACQUIRE), mf->primeCap);
+    if (mf->nbPrimes == 0 || mf->prime[0].src == NULL || mf->prime[0].ready == NULL || mf->prime[0].loaded == NULL) return 0;
+    if (!__atomic_load_n(mf->prime[0].ready, __ATOMIC_ACQUIRE)) return 0;
+    loaded = MIN(__atomic_load_n(mf->prime[0].loaded, __ATOMIC_ACQUIRE), mf->prime[0].cap);
+    if (loaded && loaded == mf->prime[0].frameSize) { *isLast = 1; return loaded; }
     return loaded ? (loaded - 1) / jobSize * jobSize : 0;
+}
+
+/* Wait for enc->cond, whose mutex is held, but not for long. */
+static void ZSTD_gpuEnc_waitShortly(ZSTD_GpuEncoder* enc)
+{
+#ifdef _WIN32
+    ZSTD_pthread_cond_wait(&enc->cond, &enc->mutex);   /* each job signals it */
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 50 * 1000;
+    if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec++; }
+#  if DEBUGLEVEL >= 1   /* see threading.h */
+    (void)pthread_cond_timedwait(*(&enc->cond), *(&enc->mutex), &ts);
+#  else
+    (void)pthread_cond_timedwait(&enc->cond, &enc->mutex, &ts);
+#  endif
+#endif
 }
 
 /* Compress the blocks of [src, src + srcSize) with the encoder threads.
@@ -5944,6 +5993,7 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
     enc->earlyJobs = 0;
     enc->earlyBytes = 0;
     enc->earlyErr = 0;
+    enc->earlyLast = 0;
     mf->litMode = ZSTD_gpuEnc_litMode(enc);
     ZSTD_gpuEnc_updateWindow(cctx, src, pos);
     ZSTD_pthread_mutex_lock(&enc->mutex);
@@ -5953,6 +6003,7 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
     enc->placeLimited = 0;
     ZSTD_pthread_mutex_unlock(&enc->mutex);
     if (posted) POOL_add(enc->pool, ZSTD_gpuEnc_place, enc);   /* those that are encoded already */
+    if (lastOfGpu && pos == srcSize && !gpuFailed) ZSTD_gpuEnc_startShutdown(cctx);
 
     for (;;) {
         int const morePosts = (pos < srcSize) && !gpuFailed && !err;
@@ -5964,21 +6015,34 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
 
         /* G60 : all jobs are posted. Rather than let the workers run out of work until
          * the last one is done, start with the next chunk. */
-        if (!morePosts && !full && !gpuFailed && !err && (!lastFrameChunk || mf->primeFrame) && !enc->earlyErr) {
-            size_t const available = ZSTD_gpuEnc_earlyInput(enc, mf);
+        if (!morePosts && !full && !gpuFailed && !err && (!lastFrameChunk || (mf->nbPrimes && mf->prime[0].frameSize)) && !enc->earlyErr) {
+            int isLast;
+            size_t const available = ZSTD_gpuEnc_earlyInput(enc, mf, &isLast);
             int done;
             ZSTD_pthread_mutex_lock(&enc->mutex);
             done = oldest->done;
             enc->placeEnd = firstJob + posted;
             enc->placeLimited = 1;
             ZSTD_pthread_mutex_unlock(&enc->mutex);
-            if (!done && earlyPos < available) {
-                const BYTE* const next = (const BYTE*)mf->primeSrc;
+            /* G68 : not if that means to wait for the GPU. The caller can write this frame meanwhile. */
+            if (!done && earlyPos < available && ZSTD_gpuChunk_isReady(mf)) {
+                const BYTE* const next = (const BYTE*)mf->prime[0].src;
+                int const nextFrame = mf->prime[0].frameSize != 0;
                 size_t const size = ZSTD_gpuEnc_postJob(cctx, enc, firstJob + posted + early,
                                         next + earlyPos, available - earlyPos,
-                                        mf->primeFrame && earlyPos == 0, mf->primeFrame, 0, &enc->earlyErr);
+                                        nextFrame && earlyPos == 0, nextFrame, (U32)isLast, &enc->earlyErr);
                 earlyPos += size;
                 early += (size != 0);
+                if (isLast && size && earlyPos == available) enc->earlyLast = 1;
+                continue;
+            }
+            if (!done && mf->nbPrimes && (available == 0 || earlyPos < available)) {
+                /* G68 : the next input, or its sequences, may be there before the job is done */
+                size_t const feedErr = ZSTD_gpuChunk_feed(mf);
+                if (ZSTD_isError(feedErr)) gpuFailed = feedErr;
+                ZSTD_pthread_mutex_lock(&enc->mutex);
+                if (!oldest->done) ZSTD_gpuEnc_waitShortly(enc);
+                ZSTD_pthread_mutex_unlock(&enc->mutex);
                 continue;
         }   }
 
@@ -6298,6 +6362,14 @@ static void ZSTD_gpuEnc_finishChunk(ZSTD_GpuEncoder* enc, const void* srcEnd, in
     ZSTD_gpuEnc_waitChecksum(enc);
 }
 
+/* G68 : how much of the CPU start (ZSTD_gpuCpuStartMB) a frame of @size bytes of a series
+ * uses up. That is what 4 threads compress, but a frame of less than 4 jobs does not
+ * occupy them : it takes as long as one of 4, or if it is a single job, of 4 like it. */
+static U64 ZSTD_gpuEnc_cpuCover(U64 size)
+{
+    return MAX(size, 4 * MIN(size, (U64)ZSTD_GPU_CPU_JOB_SIZE));
+}
+
 /* Where the GPU takes over a frame of @total bytes (0 : unknown), after @before bytes of the series.
  * @return : 0 if it is not worth starting the GPU : it must have enough left to do. */
 static int ZSTD_gpuEnc_plan(const ZSTD_CCtx* cctx, ZSTD_strategy strategy, U64 total, U64 before, U64* cpuStart)
@@ -6353,29 +6425,59 @@ static size_t ZSTD_gpuEnc_cpuPart(ZSTD_CCtx* cctx, size_t srcSize, U32 lastFrame
 
 static int ZSTD_gpuEnc_announcedParams(const ZSTD_CCtx* cctx, U64 srcSize, ZSTD_compressionParameters* cParams);
 
-/* G67 : the current chunk is the last one of its frame, and the next frame has been set.
- * @return : 1 if the GPU can start it now. It must be one that it compresses from its first
- * byte, with the match finder as it is. */
-static int ZSTD_gpuEnc_prepareNext(ZSTD_CCtx* cctx)
+/* G67 : @prime is to be the frame number @n (0, 1) after the current one, and follows @before
+ * bytes of the series. @return : 1 if the GPU can start it. It must be one that it compresses
+ * from its first byte, with the match finder as it is. */
+static int ZSTD_gpuEnc_prepareNext(ZSTD_CCtx* cctx, unsigned n, const ZSTD_GpuPrime* prime, U64 before)
 {
     ZSTD_GpuEncoder* const enc = (ZSTD_GpuEncoder*)cctx->gpuEnc;
     const ZSTD_GpuMatchFinder* const mf = (const ZSTD_GpuMatchFinder*)cctx->gpuMF;
-    U64 const size = cctx->gpuPrimeFrame;
+    U64 const size = prime->frameSize;
     ZSTD_compressionParameters cParams;
-    ZSTD_CCtx_params* const next = enc ? &enc->nextParams : NULL;
+    ZSTD_CCtx_params next;
     U64 cpuStart;
     if (enc == NULL || mf == NULL || mf->remoteFd >= 0 || enc->ldm != NULL) return 0;
     if (!ZSTD_gpuEnc_announcedParams(cctx, size, &cParams)) return 0;
-    *next = cctx->requestedParams;
-    next->cParams = cParams;
-    next->postBlockSplitter = ZSTD_resolveBlockSplitterMode(next->postBlockSplitter, &cParams);
-    next->ldmParams.enableLdm = ZSTD_resolveEnableLdm(next->ldmParams.enableLdm, &cParams);
-    next->maxBlockSize = ZSTD_resolveMaxBlockSize(next->maxBlockSize);
-    enc->nextSize = size;
-    return ZSTD_gpuEnc_allowsNext(cctx, next)
-        && ZSTD_gpuMf_fits(mf, &cParams, size)
-        && ZSTD_gpuEnc_plan(cctx, cParams.strategy, size, cctx->gpuSeriesNext, &cpuStart)
-        && cpuStart == 0;
+    next = cctx->requestedParams;
+    next.cParams = cParams;
+    next.postBlockSplitter = ZSTD_resolveBlockSplitterMode(next.postBlockSplitter, &cParams);
+    next.ldmParams.enableLdm = ZSTD_resolveEnableLdm(next.ldmParams.enableLdm, &cParams);
+    next.maxBlockSize = ZSTD_resolveMaxBlockSize(next.maxBlockSize);
+    if (!ZSTD_gpuEnc_allowsNext(cctx, &next)
+     || !ZSTD_gpuMf_fits(mf, &cParams, size)
+     || !ZSTD_gpuEnc_plan(cctx, cParams.strategy, size, before, &cpuStart)
+     || cpuStart != 0) return 0;
+    if (n < mf->nbStarted)   /* then it must be what has been started */
+        return enc->nextSize[n] == size && ZSTD_gpuEnc_sameParams(&enc->nextParams[n], &next);
+    enc->nextSize[n] = size;
+    enc->nextParams[n] = next;
+    return 1;
+}
+
+/* The inputs after the current chunk : more of this frame, or the next frames.
+ * @return : their number. */
+static unsigned ZSTD_gpuEnc_getPrimes(ZSTD_CCtx* cctx, ZSTD_GpuPrime* primes, int nextFrames)
+{
+    U64 before = cctx->gpuSeriesNext;
+    unsigned n;
+    if (cctx->gpuPrimeSrc == NULL) return 0;
+    primes[0].src = cctx->gpuPrimeSrc;
+    primes[0].cap = cctx->gpuPrimeCap;
+    primes[0].ready = cctx->gpuPrimeReady;
+    primes[0].loaded = cctx->gpuPrimeLoaded;
+    primes[0].frameSize = cctx->gpuPrimeFrame;
+    if (!nextFrames) return 1;
+    primes[1].src = cctx->gpuPrime2Src;
+    primes[1].cap = cctx->gpuPrime2Cap;
+    primes[1].ready = cctx->gpuPrime2Ready;
+    primes[1].loaded = cctx->gpuPrime2Loaded;
+    primes[1].frameSize = cctx->gpuPrime2Frame;
+    for (n = 0; n < ZSTD_GPU_MAX_PRIMES && primes[n].frameSize; n++) {
+        if (n && primes[n-1].frameSize > primes[n-1].cap) break;   /* it does not end in its buffer */
+        if (!ZSTD_gpuEnc_prepareNext(cctx, n, &primes[n], before)) break;
+        before += ZSTD_gpuEnc_cpuCover(primes[n].frameSize);
+    }
+    return n;
 }
 #endif   /* ZSTD_CUDA && ZSTD_MULTITHREAD */
 
@@ -6438,7 +6540,7 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
     cctx->gpuHold = 0;
     if (cctx->gpuPrimeFrame && !lastFrameChunk) ZSTD_CCtx_setGpuNextInput(cctx, NULL, 0, NULL, NULL);   /* not yet */
 #ifdef ZSTD_MULTITHREAD
-    if (gpuChunk) FORWARD_IF_ERROR(ZSTD_gpuEnc_checkEarly(cctx, src, srcSize), "GPU match finder reset failed");
+    if (gpuChunk) FORWARD_IF_ERROR(ZSTD_gpuEnc_checkEarly(cctx, src, srcSize, lastFrameChunk), "GPU match finder reset failed");
     /* G51 : the start of the frame, or all of it without a GPU, on the CPU.
      * Pieces too small for jobs go through the regular loop below. */
     if (gpuChunk && cctx->appliedParams.gpuMatchFinder > 1) {
@@ -6522,15 +6624,23 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
                  * end while the GPU still works on this chunk. */
                 ZSTD_gpuMf_setInputBuffers((ZSTD_GpuMatchFinder*)cctx->gpuMF,
                                            cctx->gpuInBufs, cctx->gpuNbInBufs, cctx->gpuInBufSize);
-                {   int prime = !lastFrameChunk;
+                {   ZSTD_GpuPrime primes[ZSTD_GPU_MAX_PRIMES];
+                    unsigned nbPrimes = 0;
 #ifdef ZSTD_MULTITHREAD
-                    prime = prime || (cctx->gpuPrimeFrame && mtEnc
-                                      && remaining > (size_t)ZSTD_GPU_ENC_JOB_BLOCKS * ZSTD_BLOCKSIZE_MAX
-                                      && ZSTD_gpuEnc_prepareNext(cctx));
+                    if (!lastFrameChunk || (cctx->gpuPrimeFrame && mtEnc
+                                         && remaining > (size_t)ZSTD_GPU_ENC_JOB_BLOCKS * ZSTD_BLOCKSIZE_MAX))
+                        nbPrimes = ZSTD_gpuEnc_getPrimes(cctx, primes, (int)lastFrameChunk);
+#else
+                    if (!lastFrameChunk && cctx->gpuPrimeSrc) {
+                        primes[0].src = cctx->gpuPrimeSrc;
+                        primes[0].cap = cctx->gpuPrimeCap;
+                        primes[0].ready = cctx->gpuPrimeReady;
+                        primes[0].loaded = cctx->gpuPrimeLoaded;
+                        primes[0].frameSize = 0;
+                        nbPrimes = 1;
+                    }
 #endif
-                    ZSTD_gpuMatchFinder_setPrime((ZSTD_GpuMatchFinder*)cctx->gpuMF,
-                                                 prime ? cctx->gpuPrimeSrc : NULL, cctx->gpuPrimeCap,
-                                                 cctx->gpuPrimeReady, cctx->gpuPrimeLoaded, lastFrameChunk != 0);
+                    ZSTD_gpuMatchFinder_setPrime((ZSTD_GpuMatchFinder*)cctx->gpuMF, primes, nbPrimes);
                 }
             }
         }
@@ -6681,6 +6791,13 @@ size_t ZSTD_CCtx_announceGpuSeries(ZSTD_CCtx* cctx, unsigned long long totalSize
 {
     if (cctx == NULL) return ERROR(GENERIC);
     cctx->gpuSeriesTotal = (totalSize == ZSTD_CONTENTSIZE_UNKNOWN) ? 0 : totalSize;
+#if defined(ZSTD_CUDA) && defined(ZSTD_MULTITHREAD)
+    {   /* G68 : counted as ZSTD_gpuEnc_cpuCover() does, at least */
+        U64 const all = 4 * ZSTD_GPU_CPU_JOB_SIZE;
+        if (largestSize && largestSize < all && cctx->gpuSeriesTotal < ((U64)1 << 40))
+            cctx->gpuSeriesTotal = (U64)MIN(4 * cctx->gpuSeriesTotal, cctx->gpuSeriesTotal * all / largestSize);
+    }
+#endif
     cctx->gpuSeriesNext = 0;
     cctx->gpuSeriesBefore = 0;
 #if defined(ZSTD_CUDA) && defined(ZSTD_MULTITHREAD)
@@ -6702,7 +6819,13 @@ size_t ZSTD_CCtx_announceGpuFrame(ZSTD_CCtx* cctx, unsigned long long srcSize, i
 {
     if (cctx == NULL) return ERROR(GENERIC);
     cctx->gpuSeriesBefore = cctx->gpuSeriesNext;
-    if (srcSize != ZSTD_CONTENTSIZE_UNKNOWN) cctx->gpuSeriesNext += srcSize;
+    if (srcSize != ZSTD_CONTENTSIZE_UNKNOWN) {
+#if defined(ZSTD_CUDA) && defined(ZSTD_MULTITHREAD)
+        cctx->gpuSeriesNext += ZSTD_gpuEnc_cpuCover(srcSize);
+#else
+        cctx->gpuSeriesNext += srcSize;
+#endif
+    }
 #if defined(ZSTD_CUDA) && defined(ZSTD_MULTITHREAD)
     {   ZSTD_compressionParameters cParams;
         U64 cpuStart;
@@ -6712,7 +6835,7 @@ size_t ZSTD_CCtx_announceGpuFrame(ZSTD_CCtx* cctx, unsigned long long srcSize, i
             if (ZSTD_gpuEnc_plan(cctx, cParams.strategy, srcSize, cctx->gpuSeriesBefore, &cpuStart)) {
                 const ZSTD_GpuEncoder* const enc = (const ZSTD_GpuEncoder*)cctx->gpuEnc;
                 const ZSTD_GpuMatchFinder* const mf = (const ZSTD_GpuMatchFinder*)cctx->gpuMF;
-                if (!(enc && mf && mf->aheadFrame && enc->nextSize == srcSize)) {   /* G67 : started already */
+                if (!(enc && mf && mf->nbStarted && enc->nextSize[0] == srcSize)) {   /* G67 : started already */
                     /* an earlier frame's, if any */
                     ZSTD_gpuEnc_dropNext(cctx);
                     ZSTD_gpuMf_dropIfUnfitFor(cctx, &cParams, srcSize);

@@ -183,20 +183,32 @@ int ZSTD_shouldUseGpu(ZSTD_CCtx const* zc)
  * SeqStore format (literal runs + sequences) exactly like the CPU
  * matchfinders do.
  */
-/* G35b : set (or clear, with primeSrc == NULL) the primed next input used by
+/* G35b : set (or clear, with nbPrimes == 0) the primed next input used by
  * the chunk pipeline's cross-chunk look-ahead. Pure host-side metadata ; the
  * staging code (zstd_cuda_matchfinder.cu) reads the flags with acquire
- * semantics and never reads past *primeLoaded bytes. */
-void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF,
-                                  const void* primeSrc, size_t primeCap,
-                                  const int* primeReady, const size_t* primeLoaded, int newFrame)
+ * semantics and never reads past *loaded bytes.
+ * G68 : the frames that have been started already must come first. If they do not, nothing is
+ * added to them : they turn out not to be the next ones when that one begins. */
+void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF, const ZSTD_GpuPrime* primes, unsigned nbPrimes)
 {
+    unsigned u;
     if (!gpuMF) return;
-    gpuMF->primeSrc = primeSrc;
-    gpuMF->primeCap = primeCap;
-    gpuMF->primeReady = primeReady;
-    gpuMF->primeLoaded = primeLoaded;
-    gpuMF->primeFrame = newFrame && primeSrc != NULL;
+    gpuMF->nbPrimes = 0;
+    if (nbPrimes < gpuMF->nbStarted || nbPrimes > ZSTD_GPU_MAX_PRIMES) return;
+    for (u = 0; u < gpuMF->nbStarted; u++)
+        if (primes[u].src != gpuMF->started[u].src || primes[u].frameSize != gpuMF->started[u].frameSize) return;
+    for (u = 0; u < nbPrimes; u++) gpuMF->prime[u] = primes[u];
+    gpuMF->nbPrimes = nbPrimes;
+}
+
+void ZSTD_gpuMf_takeStarted(ZSTD_GpuMatchFinder* gpuMF)
+{
+    unsigned u;
+    if (gpuMF->nbStarted == 0) return;
+    gpuMF->aheadSrc = gpuMF->started[0].src;
+    gpuMF->aheadSize = gpuMF->started[0].cap;
+    gpuMF->nbStarted--;
+    for (u = 0; u < gpuMF->nbStarted; u++) gpuMF->started[u] = gpuMF->started[u + 1];
 }
 
 /* Fill @seqStore from one block's GPU sequences. Touches nothing but its

@@ -1766,11 +1766,7 @@ size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     }
     /* G35b : drop any primed input : its buffers belong to the
      * previous stream/job and may be gone. */
-    gpuMF->primeSrc = NULL;
-    gpuMF->primeCap = 0;
-    gpuMF->primeReady = NULL;
-    gpuMF->primeLoaded = NULL;
-    gpuMF->primeFrame = gpuMF->aheadFrame = 0;
+    gpuMF->nbPrimes = gpuMF->nbStarted = 0;
     return 0;
 }
 
@@ -1845,11 +1841,7 @@ size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->chunkMode = 0;
     /* G35b : drop any primed input : its buffers belong to the
      * previous stream/job and may be gone. */
-    gpuMF->primeSrc = NULL;
-    gpuMF->primeCap = 0;
-    gpuMF->primeReady = NULL;
-    gpuMF->primeLoaded = NULL;
-    gpuMF->primeFrame = gpuMF->aheadFrame = 0;
+    gpuMF->nbPrimes = gpuMF->nbStarted = 0;
     return 0;
 }
 
@@ -2476,71 +2468,83 @@ size_t ZSTD_gpuChunk_begin(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
  * chunk-limited look-ahead above. */
 static size_t gpuChunk_stageLookahead(ZSTD_GpuMatchFinder* gpuMF, unsigned globalBlockIdx)
 {
+    /* What there is to stage : the current chunk, and the primed inputs that are there. */
+    struct { const char* src; size_t size; unsigned start, end; } region[1 + ZSTD_GPU_MAX_PRIMES];
+    unsigned nbRegions = 1, r = 0;
     unsigned const windowEnd = globalBlockIdx + ZSTD_GPU_DEPTH * gpuMF->B;
-    unsigned upTo = (windowEnd < gpuMF->chunkEndBlock)
-                  ? windowEnd : gpuMF->chunkEndBlock;
-    if (upTo == gpuMF->chunkEndBlock) {
-        /* G35b : how far the primed next input can carry the look-ahead.
-         * ready==1 means the producer's fread is done and *primeLoaded is
+    int const frames = gpuMF->nbPrimes && gpuMF->prime[0].frameSize != 0;
+    region[0].src = (const char*)gpuMF->chunkSrc;
+    region[0].size = gpuMF->chunkSize;
+    region[0].start = gpuMF->chunkStartBlock;
+    region[0].end = gpuMF->chunkEndBlock;
+    for (unsigned p = 0; p < gpuMF->nbPrimes && region[p].end < windowEnd; p++) {
+        /* G35b : ready==1 means the producer's fread is done and *loaded is
          * final ; the bytes below it stay stable until the producer's next
          * kick, which the single-threaded caller issues only after this
          * call returned. A partial tail block is the stream's last one. */
-        unsigned primeBlocks = 0;
-        if ((gpuMF->primeSrc != NULL) && (gpuMF->primeReady != NULL) && (gpuMF->primeLoaded != NULL)) {
-            if (__atomic_load_n(gpuMF->primeReady, __ATOMIC_ACQUIRE) != 0) {
-                size_t loaded = __atomic_load_n(gpuMF->primeLoaded, __ATOMIC_ACQUIRE);
-                if (loaded > gpuMF->primeCap) loaded = gpuMF->primeCap;
-                primeBlocks = (unsigned)((loaded + ZSTD_GPU_BLOCKSIZE - 1) / ZSTD_GPU_BLOCKSIZE);
-                gpuMF->aheadSrc = gpuMF->primeSrc;
-                gpuMF->aheadSize = loaded;
-            }
+        ZSTD_GpuPrime const* const prime = &gpuMF->prime[p];
+        size_t loaded;
+        if (prime->src == NULL || prime->ready == NULL || prime->loaded == NULL) break;
+        if (__atomic_load_n(prime->ready, __ATOMIC_ACQUIRE) == 0) break;
+        loaded = __atomic_load_n(prime->loaded, __ATOMIC_ACQUIRE);
+        if (loaded > prime->cap) loaded = prime->cap;
+        if (loaded == 0) break;
+        region[p + 1].src = (const char*)prime->src;
+        region[p + 1].size = loaded;
+        region[p + 1].start = region[p].end;
+        region[p + 1].end = region[p].end + (unsigned)((loaded + ZSTD_GPU_BLOCKSIZE - 1) / ZSTD_GPU_BLOCKSIZE);
+        nbRegions++;
+        if (prime->frameSize == 0) {
+            gpuMF->aheadSrc = prime->src;
+            gpuMF->aheadSize = loaded;
         }
-        if (primeBlocks != 0) {
-            unsigned const primeEnd = gpuMF->chunkEndBlock + primeBlocks;
-            upTo = (windowEnd < primeEnd) ? windowEnd : primeEnd;
-        }
+        if (loaded != prime->frameSize) break;   /* what follows it is not known yet */
     }
-    while (gpuMF->curBatchStart + gpuMF->batchCount < upTo) {
+    for (;;) {
+        unsigned const b = gpuMF->curBatchStart + gpuMF->batchCount;
+        while (r + 1 < nbRegions && b >= region[r].end) r++;
         /* G57 : a batch ends with its chunk. Filling it up from the next one if that
-         * happens to be there already would make the output depend on timing. */
+         * happens to be there already would make the output depend on timing.
+         * G68 : it is complete then, so don't keep it until something else is staged. */
         if (gpuMF->batchCount >= gpuMF->B
-         || (gpuMF->batchCount && gpuMF->curBatchStart + gpuMF->batchCount == gpuMF->chunkEndBlock)) {
+         || (gpuMF->batchCount && (b == region[r].start || b == region[r].end))) {
             if (gpuMF->inFlight >= ZSTD_GPU_DEPTH) break;   /* pipeline full; resume on the next block */
             FORWARD_IF_ERROR(gpuChunk_submitBatch(gpuMF), "GPU chunk batch submit failed");
         }
-        {
-            unsigned const b = gpuMF->curBatchStart + gpuMF->batchCount;
-            const char* blockSrc;
-            size_t blockSz;
-            if (gpuMF->primeFrame && !gpuMF->aheadFrame && b == gpuMF->chunkEndBlock) {
-                /* G67 : this frame's last batch has been submitted just above */
-                FORWARD_IF_ERROR(ZSTD_gpuMf_startFrame(gpuMF), "GPU frame start failed");
-                gpuMF->aheadFrame = 1;
-            }
-            if (b < gpuMF->chunkEndBlock) {
-                size_t const off = (size_t)(b - gpuMF->chunkStartBlock) * ZSTD_GPU_BLOCKSIZE;
-                blockSz = (gpuMF->chunkSize - off < ZSTD_GPU_BLOCKSIZE)
-                        ? (gpuMF->chunkSize - off) : (size_t)ZSTD_GPU_BLOCKSIZE;
-                blockSrc = (const char*)gpuMF->chunkSrc + off;
-            } else {
-                /* G35b : a block of the primed next input. b >= chunkEndBlock
-                 * only when the extension above applied, so primeSrc/Ready/
-                 * Loaded are non-NULL and ready was observed 1. off < loaded
-                 * always : primeBlocks = ceil(loaded / ZSTD_GPU_BLOCKSIZE). */
-                size_t const off = (size_t)(b - gpuMF->chunkEndBlock) * ZSTD_GPU_BLOCKSIZE;
-                size_t loaded = __atomic_load_n(gpuMF->primeLoaded, __ATOMIC_ACQUIRE);
-                if (loaded > gpuMF->primeCap) loaded = gpuMF->primeCap;
-                blockSz = (loaded - off < ZSTD_GPU_BLOCKSIZE)
-                        ? (loaded - off) : (size_t)ZSTD_GPU_BLOCKSIZE;
-                blockSrc = (const char*)gpuMF->primeSrc + off;
-            }
-            int const inBatch = ZSTD_gpuBatch_addBlock(gpuMF, blockSrc, blockSz);
+        if (b >= region[r].end || b >= windowEnd) break;
+        /* G68 : small frames make short batches, of which more than the pipeline holds fit
+         * the window. The next one would have to wait for its slot here. */
+        if (frames && gpuMF->batchCount == 0 && gpuMF->inFlight >= ZSTD_GPU_DEPTH) break;
+        if (frames && r > gpuMF->nbStarted) {
+            /* G67 : the first block of a new frame. The last batch of the one before it has
+             * been submitted just above, or earlier. */
+            FORWARD_IF_ERROR(ZSTD_gpuMf_startFrame(gpuMF), "GPU frame start failed");
+            gpuMF->started[gpuMF->nbStarted] = gpuMF->prime[r - 1];
+            gpuMF->started[gpuMF->nbStarted].cap = region[r].size;
+            gpuMF->nbStarted++;
+        }
+        {   size_t const off = (size_t)(b - region[r].start) * ZSTD_GPU_BLOCKSIZE;
+            size_t const left = region[r].size - off;
+            int const inBatch = ZSTD_gpuBatch_addBlock(gpuMF, region[r].src + off,
+                                                       left < ZSTD_GPU_BLOCKSIZE ? left : (size_t)ZSTD_GPU_BLOCKSIZE);
             if (inBatch < 0) return ERROR(GPU_allocationFailed);
         }
     }
-    /* G52 : don't keep a full batch until the next block is staged. */
-    if (gpuMF->batchCount >= gpuMF->B && gpuMF->inFlight < ZSTD_GPU_DEPTH)
-        FORWARD_IF_ERROR(gpuChunk_submitBatch(gpuMF), "GPU chunk batch submit failed");
+    return 0;
+}
+
+int ZSTD_gpuChunk_isReady(const ZSTD_GpuMatchFinder* gpuMF)
+{
+    unsigned const g = gpuMF->nextWait;
+    if (gpuMF->remoteFd >= 0) return 1;
+    if (g >= gpuMF->curBatchStart) return 0;
+    for (unsigned i = 0; i < ZSTD_GPU_DEPTH; i++) {
+        if (g >= gpuMF->histStart[i] && g < gpuMF->histStart[i] + gpuMF->histCount[i]) {
+            unsigned const slot = gpuMF->histBatchIdx[i] % ZSTD_GPU_DEPTH;
+            if (gpuMF->batchInfo[slot].synced || gpuMF->batchInfo[slot].seqsCopied) return 1;
+            return gpuMF->remotePipe ? ZSTD_gpuMfRemote_pipeIsDone(gpuMF, slot)
+                                     : cudaEventQuery(gpuMF->evNbSeq[slot]) == cudaSuccess;
+    }   }
     return 0;
 }
 

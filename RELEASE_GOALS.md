@@ -1745,3 +1745,11 @@ waits until the one before it is written.
 The look-ahead from one chunk to the next now also crosses the end of a file. 256 files of
 1 MB : 1.05 s instead of 1.44, with the server 0.40 s instead of 0.84. Same frames. Numbers
 in `doc/perf_results.md` (G67). Next candidate : files of 1 MB fill only half a GPU batch.
+
+## G68 (2026-12-30) : small files - DONE, positive
+
+256 files of 1 MB : 0.49 s instead of 1.06, with the server 0.25 s instead of 0.41. The GPU
+has two files queued, the reader is further ahead, idle encoder threads take the next file's
+jobs, and the CPU start is counted in thread time. Numbers in `doc/perf_results.md` (G68).
+Next candidate : creating and writing the output takes 0.4 of the ~0.9 ms per file, on the
+main thread.

@@ -90,6 +90,16 @@ typedef struct {
  */
 typedef struct ZSTD_GpuMatchFinder_s ZSTD_GpuMatchFinder;
 
+/* G68 : input that will follow the current chunk (see prime below). */
+#define ZSTD_GPU_MAX_PRIMES 2
+typedef struct {
+    const void*   src;
+    size_t        cap;
+    const int*    ready;
+    const size_t* loaded;
+    unsigned long long frameSize;   /**< G67 : it is the start of a frame of this size. 0 : more of the current one */
+} ZSTD_GpuPrime;
+
 /**
  * Per-submitted-batch bookkeeping (double-buffered: batch j uses slot j%2).
  */
@@ -175,18 +185,16 @@ struct ZSTD_GpuMatchFinder_s {
     /* G35b : primed next input - the buffer the producer (the CLI feed
      * prefetcher) is filling for the chunk after the current one. The chunk
      * pipeline's look-ahead may stage blocks from it across the chunk end,
-     * but only while primeReady is 1 (acquire load) and within *primeLoaded
+     * but only while *ready is 1 (acquire load) and within *loaded
      * bytes, so the bytes it reads are always stable (the producer fills the
      * whole buffer in one go and publishes loaded then ready). All-NULL/0 :
      * disabled (default, bit-identical to the unprimed look-ahead). Set by
      * ZSTD_gpuMatchFinder_setPrime() at each ZSTD_gpuChunk_begin(); cleared
      * by the resets. */
-    const void* primeSrc;
-    size_t      primeCap;
-    const int*  primeReady;
-    const size_t* primeLoaded;
-    int         primeFrame;             /**< G67 : it is the start of the next frame, not more of this one */
-    int         aheadFrame;             /**< G67 : ... and the look-ahead has started that frame */
+    ZSTD_GpuPrime prime[ZSTD_GPU_MAX_PRIMES];   /**< G68 : several, if they are whole frames */
+    unsigned    nbPrimes;
+    ZSTD_GpuPrime started[ZSTD_GPU_MAX_PRIMES]; /**< G67 : the frames that the look-ahead has started, in order. If they are primed, these come first in prime[] */
+    unsigned    nbStarted;
     const void* aheadSrc;               /**< G60 : what the look-ahead has staged of the next chunk is from there ... */
     size_t      aheadSize;              /**< ... assuming a chunk of this size */
     /* G59 : the caller's input buffers, page-locked : their blocks are uploaded from
@@ -415,14 +423,18 @@ int ZSTD_gpuChunk_isExpected(const ZSTD_GpuMatchFinder* gpuMF, const void* src, 
  * instead of those given before. Does nothing if they are the same. */
 void ZSTD_gpuMf_setInputBuffers(ZSTD_GpuMatchFinder* gpuMF, const void* const* buffers, unsigned nbBuffers, size_t size);
 
-/* G35b : set (or clear, with primeSrc == NULL) the primed next input used by
+/* G35b : set (or clear, with nbPrimes == 0) the primed next input used by
  * the chunk pipeline's cross-chunk look-ahead. Pure host-side metadata ; the
  * staging code (zstd_cuda_matchfinder.cu) reads the flags with acquire
- * semantics and never reads past *primeLoaded bytes. Called at each
+ * semantics and never reads past *loaded bytes. Called at each
  * ZSTD_gpuChunk_begin() from ZSTD_compress_frameChunk(). */
-void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF,
-                                  const void* primeSrc, size_t primeCap,
-                                  const int* primeReady, const size_t* primeLoaded, int newFrame);
+void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF, const ZSTD_GpuPrime* primes, unsigned nbPrimes);
+
+/* G67 : the first frame that has been started begins now. Its first chunk follows. */
+void ZSTD_gpuMf_takeStarted(ZSTD_GpuMatchFinder* gpuMF);
+
+/* G68 : would ZSTD_gpuChunk_processBlock() return without waiting for the GPU's kernels ? */
+int ZSTD_gpuChunk_isReady(const ZSTD_GpuMatchFinder* gpuMF);
 
 /* G67 : the batches from here on belong to a new frame. Unlike the resets, it does not
  * disturb those of the current one, which may still be in the pipeline. */

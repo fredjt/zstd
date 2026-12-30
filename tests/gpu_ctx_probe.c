@@ -50,7 +50,7 @@
  *   must give the same frames.
  * - Next frame (ZSTD_CCtx_setGpuNextFrame, G67) : the GPU starts a frame while the one
  *   before is finished. It then comes as announced, or from elsewhere, or with another size
- *   or level, or after a reset, or its input is ready late. Always the same frames as without.
+ *   or level, or after a reset, or its input is ready late; the frame after it too (G68). Always the same frames as without.
  *
  * Exit status : the number of bad frames. */
 
@@ -488,14 +488,14 @@ int main(void)
         static size_t ref[3][12];
         static unsigned long long refHash[3][12];
         size_t const chunk = (size_t)8 << 20;
-        size_t const textSize = (size_t)34 << 20;   /* all of them, and the first again */
+        size_t const textSize = (size_t)37 << 20;   /* all of them, and the first two again */
         char* const text = (char*)malloc(textSize);
         char* const copy = (char*)malloc(cap);
         ZSTD_CCtx* const cctx = ZSTD_createCCtx();
         int round;
         if (!cctx || !text || !copy) exit(100);
         for (i = 0; i < textSize; i++) text[i] = src[(i + (i >> 21) * 4111) % SRC_SIZE];
-        for (round = 0; round < 3 + 7 * 3; round++) {
+        for (round = 0; round < 3 + 9 * 3; round++) {
             int const how = round < 3 ? 0 : 1 + (round - 3) / 3;   /* 0 : not announced */
             int const variant = round % 3;                         /* level 3, 1, 3 without checksum */
             unsigned long long total = (unsigned long long)200 << 20;
@@ -530,6 +530,15 @@ int main(void)
                         ready = how != 5;      /* 5 : not in time */
                         loaded = next < chunk ? next : chunk;
                         ZSTD_CCtx_setGpuNextFrame(cctx, text + nextStart, chunk, &ready, &loaded, how == 3 && i % 2 ? next + 1 : next);
+                        /* G68 : and the frame after it; 1 : without; 8 : a wrong one; 9 : its input is late */
+                        if (how != 1) {
+                            static int ready2;
+                            static size_t loaded2;
+                            size_t const next2 = sizes[(i + 2) % nbSizes] + (how == 8 && i % 2);
+                            ready2 = how != 9;
+                            loaded2 = next2 < chunk ? next2 : chunk;
+                            ZSTD_CCtx_setGpuNextFrame(cctx, text + nextStart + next, chunk, &ready2, &loaded2, next2);
+                        }
                     }
                     r = ZSTD_compressStream2(cctx, &o, &ib, last ? ZSTD_e_end : ZSTD_e_continue);
                     if (ZSTD_isError(r)) { fprintf(stderr, "next frame, how %d : %s\n", how, ZSTD_getErrorName(r)); cSize = r; break; }

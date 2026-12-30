@@ -1515,7 +1515,9 @@ ZSTDLIB_API size_t ZSTD_CCtx_setGpuNextInput(ZSTD_CCtx* zc,
  * should have the same parameters, no dictionary, and its first call should pass this very
  * buffer. If not, or after ZSTD_CCtx_reset(), what has been started is dropped. The buffer
  * and the flags must stay until that first call, or ZSTD_CCtx_reset(), has returned. Frames are the
- * same with and without. Only used if the GPU compresses the next frame from its first
+ * same with and without. Called again before that ZSTD_compressStream2(), it adds the frame
+ * after that one (G68; no more than these two are used). Its buffer must stay likewise, until its
+ * own first call. Only used if the GPU compresses the next frame from its first
  * byte (see ZSTD_CCtx_announceGpuSeries). */
 #if defined(__cplusplus)
 extern "C" {

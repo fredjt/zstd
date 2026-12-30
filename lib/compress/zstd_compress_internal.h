@@ -556,8 +556,8 @@ struct ZSTD_CCtx_s {
     int gpuNoMF;  /* G62 : creating gpuMF has failed; not again within this frame */
     int gpuHold;  /* G51 : this chunk's blocks belong to the CPU, even with a live gpuMF */
     int gpuLast;  /* G58 : the next (1) or current (2) frame is the last one for the GPU */
-    U64 gpuSeriesTotal;   /* G66 : ZSTD_CCtx_announceGpuSeries, 0 : none */
-    U64 gpuSeriesNext;    /* bytes of the series' frames announced so far */
+    U64 gpuSeriesTotal;   /* G66 : ZSTD_CCtx_announceGpuSeries, 0 : none. Counted like gpuSeriesNext */
+    U64 gpuSeriesNext;    /* the series' frames announced so far, as ZSTD_gpuEnc_cpuCover() counts them */
     U64 gpuSeriesBefore;  /* idem, without the current one */
     int gpuCpuJobs;  /* G51 : this frame may have CPU jobs (no dictionary, no LDM) */
     void* gpuEnc; /* ZSTD_GpuEncoder* (zstd_compress.c) - host encoder threads, kept across frames */
@@ -569,6 +569,11 @@ struct ZSTD_CCtx_s {
     const int*    gpuPrimeReady;   /* producer stores 1 once the bytes are stable */
     const size_t* gpuPrimeLoaded;  /* number of stable bytes in gpuPrimeSrc */
     U64           gpuPrimeFrame;   /* G67 : != 0 : it starts the next frame, of this size */
+    const void*   gpuPrime2Src;    /* G68 : the same for the frame after it. gpuPrime2Frame == 0 : not set */
+    size_t        gpuPrime2Cap;
+    const int*    gpuPrime2Ready;
+    const size_t* gpuPrime2Loaded;
+    U64           gpuPrime2Frame;
     const void*   gpuInBufs[4];    /* G59 : ZSTD_CCtx_setGpuInputBuffers */
     unsigned      gpuNbInBufs;
     size_t        gpuInBufSize;

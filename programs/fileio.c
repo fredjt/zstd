@@ -455,10 +455,14 @@ static void FIO_SyncCompressIO_finish(FIO_SyncCompressIO* io)
  * prime for chunk k+1 is filled a full chunk before the look-ahead needs
  * it, and the alternation disappears. */
 #define FIO_PF_MAXBUF 4
+#define FIO_PF_MAXCHUNK 16
 typedef struct {
     U8*      buf[FIO_PF_MAXBUF]; /* the ring of feed buffers */
     size_t   cap;         /* capacity of each buffer */
     int      depth;       /* ring depth, 2..FIO_PF_MAXBUF */
+    /* Chunk c is described by slot c % nbSlots. For one file, that is also its buffer. */
+    int      nbSlots;
+    U8*      at[FIO_PF_MAXCHUNK];     /* its bytes */
     FILE*    src;
     pthread_t th;
     int      thStarted;
@@ -470,8 +474,8 @@ typedef struct {
     long long fillNext;        /* next chunk index the reader picks up */
     long long kickTo;          /* last chunk index the reader may fill */
     long long doneSeq;         /* last chunk index filled by the reader, -1 : none */
-    size_t   loaded[FIO_PF_MAXBUF]; /* bytes read into each buffer */
-    int      ready[FIO_PF_MAXBUF];  /* G35b : 1 once loaded[i] is final and the bytes are stable (atomic) */
+    size_t   loaded[FIO_PF_MAXCHUNK]; /* bytes read */
+    int      ready[FIO_PF_MAXCHUNK];  /* G35b : 1 once loaded[i] is final and the bytes are stable (atomic) */
     int      eof;             /* reader saw a short read / EOF */
     int      readErr;         /* reader saw ferror() */
     ZSTD_CCtx* lender;        /* G63 : buf[] are the GPU server's */
@@ -482,10 +486,15 @@ typedef struct {
     int      fd;              /* idem : the open one, -1 : none */
     U64      left;            /* idem : of its bytes */
     long long opened;         /* last chunk index whose file is known, -1 : none. This and
-                               * the next three are protected by mx. */
-    int      file[FIO_PF_MAXBUF];   /* the file each buffer belongs to */
-    int      first[FIO_PF_MAXBUF];  /* it starts with this buffer */
-    stat_t   fileStat[FIO_PF_MAXBUF];   /* when it was opened */
+                               * the next four are protected by mx. */
+    int      file[FIO_PF_MAXCHUNK];   /* the file it belongs to */
+    int      first[FIO_PF_MAXCHUNK];  /* its first chunk */
+    int      more[FIO_PF_MAXCHUNK];   /* not its last one */
+    stat_t   fileStat[FIO_PF_MAXCHUNK];   /* when it was opened */
+    /* G68 : several small files share a buffer. The reader's : */
+    int      fillBuf;         /* where it is */
+    size_t   fillPos;
+    long long lastIn[FIO_PF_MAXBUF];   /* last chunk in each buffer, -1 : none */
 } FIO_FeedPrefetcher;
 
 /* Has a file not been written to in between ? */
@@ -524,28 +533,44 @@ static int FIO_FeedPrefetcher_nextFile(FIO_FeedPrefetcher* pf, stat_t* st)
     return -1;
 }
 
-/* Fill buffer @i, for chunk @c, from the current file or the next one.
- * @return : 0 if there is nothing left. */
+/* Read chunk @c, slot @i, from the current file or the next one, into the current buffer if there
+ * is room, else into the next one, as soon as that has been used up.
+ * @return : 0 if there is nothing left, or nobody wants it any more. */
 static int FIO_FeedPrefetcher_fillFromFiles(FIO_FeedPrefetcher* pf, long long c, int i, size_t* loaded)
 {
-    int const prev = (int)((c + pf->depth - 1) % pf->depth);
+    int const prev = (int)((c + pf->nbSlots - 1) % pf->nbSlots);
     int const first = pf->fd < 0;
     size_t want, n = 0;
+    int stop;
     stat_t st;
     int file = -1;
     if (first) {
         file = FIO_FeedPrefetcher_nextFile(pf, &st);
         if (file < 0) return 0;
     }
+    want = (size_t)MIN((U64)pf->cap, pf->left);
     pthread_mutex_lock(&(pf->mx));
+    if (want > pf->cap - pf->fillPos) {
+        pf->fillBuf = (pf->fillBuf + 1) % pf->depth;
+        pf->fillPos = 0;
+    }
+    pf->at[i] = pf->buf[pf->fillBuf] + pf->fillPos;
+    pf->more[i] = want < pf->left;
     pf->file[i] = first ? file : pf->file[prev];
     pf->fileStat[i] = first ? st : pf->fileStat[prev];
     pf->first[i] = first;
     pf->opened = c;
+    pthread_cond_signal(&(pf->cvReady));
+    /* Chunk seq-1 is in use, those before are not. */
+    while (pf->fillPos == 0 && pf->lastIn[pf->fillBuf] >= 0 && pf->lastIn[pf->fillBuf] >= pf->seq - 1 && !pf->stop)
+        pthread_cond_wait(&(pf->cvKick), &(pf->mx));
+    pf->lastIn[pf->fillBuf] = c;
+    pf->fillPos = MIN(pf->cap, (pf->fillPos + want + 4095) & ~(size_t)4095);
+    stop = pf->stop;
     pthread_mutex_unlock(&(pf->mx));
-    want = (size_t)MIN((U64)pf->cap, pf->left);
+    if (stop) return 0;
     while (n < want) {
-        ssize_t const got = read(pf->fd, pf->buf[i] + n, want - n);
+        ssize_t const got = read(pf->fd, pf->at[i] + n, want - n);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) break;   /* the file has become shorter, or an error : see FIO_FeedPrefetcher_next() */
         n += (size_t)got;
@@ -574,7 +599,7 @@ static void* FIO_FeedPrefetcher_thread(void* arg)
             break;
         }
         c = pf->fillNext++;
-        i = (int)(c % pf->depth);
+        i = (int)(c % pf->nbSlots);
         /* G35b : this buffer is being refilled - not stable yet */
         __atomic_store_n(&(pf->ready[i]), 0, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&(pf->mx));
@@ -590,7 +615,7 @@ static void* FIO_FeedPrefetcher_thread(void* arg)
                 break;
             }
         } else
-            n = fread(pf->buf[i], 1, pf->cap, pf->src);
+            n = fread(pf->at[i], 1, pf->cap, pf->src);
 
         pthread_mutex_lock(&(pf->mx));
         /* G35b : publish the fill for the library's lock-free look-ahead :
@@ -687,7 +712,9 @@ static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, const cha
     pf->opened = -1;
     pf->seq = 0;
     pf->fillNext = 0;
-    pf->kickTo = (long long)d - 1;
+    pf->nbSlots = names ? FIO_PF_MAXCHUNK : d;
+    pf->kickTo = (long long)pf->nbSlots - 1;
+    for (j = 0; j < FIO_PF_MAXBUF; j++) pf->lastIn[j] = -1;
     pf->doneSeq = -1;
     {   void* bufs[FIO_PF_MAXBUF];
         if (ZSTD_CCtx_borrowGpuInputBuffers(cctx, bufs, (unsigned)d, cap)) {
@@ -698,6 +725,7 @@ static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, const cha
         if (!FIO_GpuBuffers_needInput(own, d, cap)) goto _end;
         for (j = 0; j < d; j++) pf->buf[j] = own->in[j];
     }
+    for (j = 0; j < d; j++) pf->at[j] = pf->buf[j];
     if (pthread_mutex_init(&(pf->mx), NULL) != 0)
         goto _end;
     if (pthread_cond_init(&(pf->cvKick), NULL) != 0)
@@ -736,7 +764,7 @@ static int FIO_FeedPrefetcher_openFile(FIO_FeedPrefetcher* pf, int file, FILE* s
         int i;
         while (pf->doneSeq < pf->seq && !pf->eof) pthread_cond_wait(&(pf->cvReady), &(pf->mx));
         if (pf->doneSeq < pf->seq) break;   /* no more files */
-        i = (int)(pf->seq % pf->depth);
+        i = (int)(pf->seq % pf->nbSlots);
         if (pf->file[i] > file) break;
         if (pf->file[i] == file && pf->first[i]) {
             const stat_t* const then = &pf->fileStat[i];
@@ -749,24 +777,22 @@ static int FIO_FeedPrefetcher_openFile(FIO_FeedPrefetcher* pf, int file, FILE* s
         ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
         pthread_mutex_lock(&(pf->mx));
         pf->seq++;
-        if (pf->kickTo < pf->seq + pf->depth - 1) {
-            pf->kickTo = pf->seq + pf->depth - 1;
-            pthread_cond_signal(&(pf->cvKick));
-        }
+        if (pf->kickTo < pf->seq + pf->nbSlots - 2) pf->kickTo = pf->seq + pf->nbSlots - 2;
+        pthread_cond_signal(&(pf->cvKick));
     }
     pthread_mutex_unlock(&(pf->mx));
     return found;
 }
 
-/* G67 : the start of the file after number @file, if it has been opened already.
- * @return : its buffer's index, or -1. */
-static int FIO_FeedPrefetcher_fileAfter(FIO_FeedPrefetcher* pf, int file, U64* size)
+/* G67 : the start of file number @file + @n (1, 2), if it has been opened already, and is
+ * chunk number @n after the current one. @return : its slot, or -1. */
+static int FIO_FeedPrefetcher_fileAfter(FIO_FeedPrefetcher* pf, int file, int n, U64* size)
 {
     int i = -1;
     pthread_mutex_lock(&(pf->mx));
-    if (pf->opened >= pf->seq) {
-        int const next = (int)(pf->seq % pf->depth);
-        if (pf->first[next] && pf->file[next] == file + 1) {
+    if (pf->opened >= pf->seq + n - 1) {
+        int const next = (int)((pf->seq + n - 1) % pf->nbSlots);
+        if (pf->first[next] && pf->file[next] == file + n) {
             i = next;
             *size = (U64)pf->fileStat[next].st_size;
         }
@@ -781,7 +807,7 @@ static int FIO_FeedPrefetcher_fileAfter(FIO_FeedPrefetcher* pf, int file, U64* s
  * `depth - 1` chunks further ahead (this is the prefetch). Returns a
  * zero-size probe at EOF (same shape as FIO_SyncCompressIO_fillBuffer()'s
  * EOF iteration), and EXM_THROW(37) on a read error, from the calling
- * thread. *nextIdx : ring index of the buffer holding - or being filled
+ * thread. *nextIdx : slot of the buffer holding - or being filled
  * with - the NEXT chunk (the GPU look-ahead's prime), or -1 at EOF.
  * With several files, a file that ended early ends in the same way : with size 0. */
 static void FIO_FeedPrefetcher_next(FIO_FeedPrefetcher* pf, int file,
@@ -792,7 +818,7 @@ static void FIO_FeedPrefetcher_next(FIO_FeedPrefetcher* pf, int file,
     int i, err;
     pthread_mutex_lock(&(pf->mx));
     k = pf->seq;
-    i = (int)(k % pf->depth);
+    i = (int)(k % pf->nbSlots);
     while ((pf->doneSeq < k) && (pf->readErr == 0) && (pf->eof == 0))
         pthread_cond_wait(&(pf->cvReady), &(pf->mx));
     err = pf->readErr;
@@ -806,18 +832,21 @@ static void FIO_FeedPrefetcher_next(FIO_FeedPrefetcher* pf, int file,
              * if the reader has not picked this buffer up yet, mark it not
              * ready now (the reader clears it again on pick-up). */
             if (pf->fillNext <= k + 1)
-                __atomic_store_n(&(pf->ready[(k + 1) % pf->depth]), 0, __ATOMIC_RELAXED);
-            /* authorize the reader up to chunk k+depth-1 : the buffers it
+                __atomic_store_n(&(pf->ready[(k + 1) % pf->nbSlots]), 0, __ATOMIC_RELAXED);
+            /* authorize the reader up to chunk k+nbSlots-1 : the buffers it
              * may then overwrite held chunks fully consumed at least one
              * _next() ago (and, for the look-ahead, at least two). */
-            if (pf->kickTo < k + pf->depth - 1) {
-                pf->kickTo = k + pf->depth - 1;
+            if (pf->kickTo < k + pf->nbSlots - 1) {
+                pf->kickTo = k + pf->nbSlots - 1;
                 pthread_cond_signal(&(pf->cvKick));
             }
         }
         /* G67 : also when the reader has seen the end already : it is in a later buffer */
-        if (pf->eof == 0 || pf->doneSeq > k) *nextIdx = (int)((k + 1) % pf->depth);
-        *buffer = pf->buf[i];
+        if (pf->names != NULL) {   /* where it is, is only known when the reader has got to it */
+            while (pf->more[i] && pf->opened <= k && !pf->eof) pthread_cond_wait(&(pf->cvReady), &(pf->mx));
+            if (pf->opened > k) *nextIdx = (int)((k + 1) % pf->nbSlots);
+        } else if (pf->eof == 0 || pf->doneSeq > k) *nextIdx = (int)((k + 1) % pf->nbSlots);
+        *buffer = pf->at[i];
     }
     pthread_mutex_unlock(&(pf->mx));
     if (err)
@@ -2662,18 +2691,24 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
             FIO_FeedPrefetcher_next(pf, fCtx->currFileIdx, &chunk, &chunkLoaded, &nextIdx);
             if (pf == &ress->series && *readsize + chunkLoaded >= fileSize) {   /* the file's last chunk */
                 nextIdx = -1;
-                nextFile = FIO_FeedPrefetcher_fileAfter(pf, fCtx->currFileIdx, &nextSize);
+                nextFile = FIO_FeedPrefetcher_fileAfter(pf, fCtx->currFileIdx, 1, &nextSize);
             }
             if (primeOn) {
                 /* G35b : hand the next chunk's buffer - filled, or being
                  * filled, by the reader (G42 ring) - to the GPU look-ahead ;
                  * at EOF clear any prime. */
                 if (nextIdx >= 0)
-                    ZSTD_CCtx_setGpuNextInput(ress->cctx, pf->buf[nextIdx], pf->cap,
+                    ZSTD_CCtx_setGpuNextInput(ress->cctx, pf->at[nextIdx], pf->cap,
                                               &pf->ready[nextIdx], &pf->loaded[nextIdx]);
-                else if (nextFile >= 0)
-                    ZSTD_CCtx_setGpuNextFrame(ress->cctx, pf->buf[nextFile], pf->cap,
+                else if (nextFile >= 0) {
+                    ZSTD_CCtx_setGpuNextFrame(ress->cctx, pf->at[nextFile], pf->cap,
                                               &pf->ready[nextFile], &pf->loaded[nextFile], nextSize);
+                    /* G68 : and the file after it */
+                    nextFile = FIO_FeedPrefetcher_fileAfter(pf, fCtx->currFileIdx, 2, &nextSize);
+                    if (nextFile >= 0)
+                        ZSTD_CCtx_setGpuNextFrame(ress->cctx, pf->at[nextFile], pf->cap,
+                                                  &pf->ready[nextFile], &pf->loaded[nextFile], nextSize);
+                }
                 else
                     ZSTD_CCtx_setGpuNextInput(ress->cctx, NULL, 0, NULL, NULL);
             }
