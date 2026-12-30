@@ -1650,3 +1650,11 @@ smaller than the CPU's at -1, and within -0.3% to +2% at -3 (was +0.7% to +6.7%)
 for ~0-10% more time on the 3070 and up to ~30% on the 3060 at -3. Numbers in
 `doc/perf_results.md` (G54). Next candidates : the 3060's scatter and search
 (4-byte keys in the second radix pass), and a long hash like dfast's at -3.
+
+## G55 (2026-12-30) : search in row order, 4-byte sort keys - DONE, positive
+
+A third less GPU time on the 3060, and 16 candidates per position at no cost : the
+output is now about the CPU's size at -3 (-0.9% to +0.1%) and 1-4% smaller at -1.
+Numbers in `doc/perf_results.md` (G55). Next candidates : the insert at -5 on the
+3060 (61 ms, one atomic per position), long matches (G46), and the CPU start,
+whose part of the frame now compresses less well than the GPU's.

@@ -800,3 +800,66 @@ copies at repeated distances); 1050 edge cases per GPU, same frames on all three
 CPU-only output unchanged; one frame per level over 10 runs with 2 to 64 threads;
 126 injected GPU failures, all valid; compute-sanitizer memcheck, address,
 undefined-behaviour and thread sanitizers clean; daemon == local.
+
+## G55 : search in row order, 4-byte keys - 3060 up to 30% faster, and smaller output (2026-12-30)
+
+On the 3060 the search and the radix scatter took 75% of the GPU time at -3, both
+limited by memory. Per position, the search read two permutations, the row, the
+table and up to 3 candidates, nearly all at random.
+
+- The search runs in row order (the sorted array) instead of position order. The
+  candidates are then the preceding elements. Each thread loads the 32 bytes at
+  its own position into shared memory, where its neighbours find them : one random
+  read per position instead of one per candidate, plus the permutations.
+- Its result goes to a scattered address, so only candidates are stored, into an
+  array cleared beforehand. (Storing every position : search 197 ms instead of
+  100 on the 3060 at -1.)
+- Sort keys are 4 bytes instead of 8 : the first pass sorts on the low hash bits,
+  which are then dropped, and packs the rest with the position. The permutations
+  and the cached 8-byte (position, hash) words are gone, ~100 MB less device
+  memory. hashLog is capped at 20 on the GPU.
+
+With the same candidates as G54 the frames are byte-identical. GPU time for 256 MB
+(lib), ms :
+
+| | 3060 -1 | 3060 -3 | 3060 -5 | 3070 -1 | 3070 -3 | 3070 -5 |
+|---|---|---|---|---|---|---|
+| G54 | 312 | 448 | 603 | 150 | 189 | 241 |
+| G55, same candidates | 243 | 278 | 333 | 122 | 138 | 157 |
+
+More candidates are now nearly free (3060 -3 : 280 ms for 2, 289 ms for 12), so
+every level compares 16. GPU only (`ZSTD_GPU_CPU_START=0`), MB :
+
+| candidates | lib -1 | lib -3 | share -1 | share -3 |
+|---|---|---|---|---|
+| 2 (G54) | 123.91 | 111.04 | 157.77 | 153.85 |
+| 4 | 122.27 | 109.75 | 156.47 | 153.12 |
+| 8 | 120.70 | 108.93 | 155.44 | 152.62 |
+| 12 | 119.50 | 108.61 | 154.61 | 152.45 |
+| **16** | **118.80** | **108.43** | | |
+
+CLI, default settings, 4 threads, runs interleaved, median of 3 :
+
+| | G54 | **G55** | CPU |
+|---|---|---|---|
+| 3060, 1 GB -1 | 1.46 s, 564.8 MB | **1.24 s, 549.5 MB** | |
+| 3060, 1 GB -3 | 2.06 s, 530.0 MB | **1.41 s, 522.4 MB** | |
+| 3060, lib -3 | 0.61 s, 111.2 MB | **0.49 s, 109.2 MB** | |
+| 3060, lib -5 | 0.81 s, 109.2 MB | **0.58 s, 108.3 MB** | |
+| 3060, share -3 | 0.67 s, 154.1 MB | **0.49 s, 153.1 MB** | |
+| 3070, 1 GB -1 | 0.92 s, 564.8 MB | **0.83 s, 549.5 MB** | 1.28 s, 574.0 MB |
+| 3070, 1 GB -3 | 1.14 s, 530.0 MB | **0.90 s, 522.4 MB** | 2.11 s, 527.3 MB |
+| 3070, lib -1 | 0.38 s, 125.4 MB | **0.35 s, 122.0 MB** | 0.36 s, 127.4 MB |
+| 3070, lib -3 | 0.42 s, 111.2 MB | **0.38 s, 109.2 MB** | 0.59 s, 109.1 MB |
+| 3070, lib -5 | 0.50 s, 109.2 MB | **0.41 s, 108.3 MB** | 0.92 s, 106.3 MB |
+| 3070, share -3 | 0.44 s, 154.1 MB | **0.41 s, 153.1 MB** | 0.58 s, 154.6 MB |
+
+Slower : a short text repeated for 256 MB, where every position is a candidate
+(GPU only, -3 : 3060 0.40 -> 0.48 s, 3070 0.31 -> 0.36 s).
+
+Verified : G5 93/93 on the 3070, 3060 and 5070 Ti; `tests/gpu_sort_test.cu` 11/11
+on each (now with a full batch and 20 hash bits); 1122 edge cases per GPU,
+including hashLog 6 to 22, same frames on all three; one frame per level over 10
+runs with 2 to 64 threads; 126 injected GPU failures, all valid; compute-sanitizer
+memcheck, address, undefined-behaviour and thread sanitizers clean;
+daemon == local.

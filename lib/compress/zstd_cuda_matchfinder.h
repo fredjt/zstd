@@ -181,32 +181,18 @@ struct ZSTD_GpuMatchFinder_s {
      * is gone. Per-buffer capacity is unchanged by the G26 deepening (the
      * shift logic bounds usage at windowSize + 2*B*BLOCKSIZE at any depth). */
     unsigned*      d_table;           /**< persistent fingerprint -> latest pos+1 */
-    unsigned long long* d_keyA;       /**< sorted row array (d_sorted): (absPos,hash) words grouped
-                                         by hash row, each row in position order (G27 stable radix).
-                                         The ping-pong partner of d_keyB; which one holds the sorted
-                                         rows after a batch depends on the pass-count parity (G30 :
-                                         the driver tracks it in sortedRow). */
-    unsigned long long* d_keyB;       /**< radix ping-pong partner (G27) */
-    unsigned*      d_permA;           /**< G31 : pass-0 permutation in INPUT (position) order :
-                                       *   d_permA[t] = intermediate index (or the final j when
-                                       *   nPasses == 1). Stored by the scatter's own threads ->
-                                       *   coalesced. Replaces the scattered d_slot[pos] store. */
-    unsigned*      d_permB;           /**< G31 : pass-1 permutation in INPUT order :
-                                       *   d_permB[s0] = index in pass 1's output. */
-    unsigned*      d_permC;           /**< G31 : pass-2 permutation in INPUT order. The search
-                                       *   composes j = permC[permB[permA[t]]] (nPasses <= 3). */
-    /* Device search (G6; G27 : deterministic rows). d_posHash packs
-     * (absolute position, fingerprint) into one 64-bit word ((absPos << 32)
-     * | hash), filled in position order by gpuFillHist. The stable LSD radix
-     * (hash bits only) copies it into the row array, leaving each row in
-     * position order; the search reads the predecessor's (absPos, hash) from
-     * a single 8-byte load and neither the search nor the insert re-hashes
-     * the window or re-runs the block-locate loop (the frame-block index is
-     * derived from the absolute position). d_blockHist/d_blockStartLocal are
-     * the radix's per-CUDA-block digit scratch [nBlocksMax][maxBins] (G30 :
-     * rows are maxBins wide, was fixed 256); d_groupTotal/d_groupPrefix the
-     * per-group scans; d_digitTotal/d_digitStart the digit scans. */
-    unsigned long long* d_posHash[ZSTD_GPU_DEPTH]; /**< per-position (absPos<<32)|hash [totalPos], ONE ARRAY PER PIPELINE SLOT (G38 : the side-stream insert of batch k reads posHash[k's slot] while fillHist of a later batch rewrites it) */
+    unsigned*      d_keyA;            /**< radix ping-pong pair (G27). One of them ends up with the row array,
+                                       *   grouped by hash, each row in position order (which one depends on
+                                       *   the number of passes; the driver tracks it in sortedRow). G55 :
+                                       *   (upper hash bits << ZSTD_GPU_POSBITS) | index in the batch.
+                                       *   d_keyA is then the greedy's scratch space. */
+    unsigned*      d_keyB;
+    unsigned*      d_hash[ZSTD_GPU_DEPTH]; /**< per-position hash, filled in position order by gpuFillHist; one array
+                                       *   per pipeline slot (G38 : the insert of batch k reads it while a
+                                       *   later batch's fillHist runs) */
+    /* d_blockHist/d_blockStartLocal are the radix's per-CUDA-block digit scratch
+     * [nBlocksMax][maxBins], d_groupTotal/d_groupPrefix the per-group scans,
+     * d_digitTotal/d_digitStart the digit scans. */
     unsigned*      d_blockHist;       /**< radix per-CUDA-block digit counts [nBlocksMax][maxBins] */
     unsigned*      d_blockStartLocal; /**< radix within-group exclusive prefix [nBlocksMax][maxBins] */
     unsigned*      d_groupTotal;      /**< radix per-group digit totals [nGroups][maxBins] */
@@ -282,10 +268,7 @@ struct ZSTD_GpuMatchFinder_s {
     void* d_window[ZSTD_GPU_DEPTH];
     void* d_keyA;
     void* d_keyB;
-    void* d_permA;
-    void* d_permB;
-    void* d_permC;
-    void* d_posHash[ZSTD_GPU_DEPTH];   /* G38 : per slot, mirrors the CUDA branch */
+    void* d_hash[ZSTD_GPU_DEPTH];   /* G38 : per slot, mirrors the CUDA branch */
     void* d_blockHist;
     void* d_blockStartLocal;
     void* d_groupTotal;
