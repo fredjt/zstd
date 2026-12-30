@@ -645,6 +645,102 @@ static void FIO_FeedPrefetcher_stop(FIO_FeedPrefetcher* pf)
     pf->thStarted = 0;
 }
 
+/* *************************************
+*  FIO_GpuWriter : output on a thread of its own (G51)
+***************************************/
+/* The thread that compresses also feeds the GPU, which would idle during its
+ * fwrite(). Same output as FIO_SyncCompressIO_commitOut(), in the same order.
+ * As there, a write error ends the program, from the writer thread. */
+#define FIO_GW_NBBUF 3
+typedef struct {
+    FIO_SyncCompressIO* io;
+    U8*      buf[FIO_GW_NBBUF];   /* buf[0] is io->outBuffer */
+    size_t   size[FIO_GW_NBBUF];
+    unsigned filled;              /* buffers handed over so far */
+    unsigned written;             /* buffers written so far */
+    int      stop;
+    pthread_t th;
+    pthread_mutex_t mx;
+    pthread_cond_t  cv;           /* both directions : each side has one waiter at most, never both at once */
+} FIO_GpuWriter;
+
+static void* FIO_GpuWriter_thread(void* arg)
+{
+    FIO_GpuWriter* const w = (FIO_GpuWriter*)arg;
+    pthread_mutex_lock(&w->mx);
+    for (;;) {
+        unsigned i;
+        while (w->written == w->filled && !w->stop) pthread_cond_wait(&w->cv, &w->mx);
+        if (w->written == w->filled) break;
+        i = w->written % FIO_GW_NBBUF;
+        pthread_mutex_unlock(&w->mx);
+        FIO_SyncCompressIO_commitOut(w->io, w->buf[i], w->size[i]);
+        pthread_mutex_lock(&w->mx);
+        w->written++;
+        pthread_cond_signal(&w->cv);
+    }
+    pthread_mutex_unlock(&w->mx);
+    return NULL;
+}
+
+/* @return : 1 on success, 0 when the caller must write by itself. */
+static int FIO_GpuWriter_start(FIO_GpuWriter* w, FIO_SyncCompressIO* io)
+{
+    int j;
+    memset(w, 0, sizeof(*w));
+    w->io = io;
+    w->buf[0] = io->outBuffer;
+    for (j = 1; j < FIO_GW_NBBUF; j++) {
+        w->buf[j] = (U8*)malloc(io->outCapacity);
+        if (w->buf[j] == NULL) goto _fail;
+    }
+    if (pthread_mutex_init(&w->mx, NULL) != 0) goto _fail;
+    if (pthread_cond_init(&w->cv, NULL) != 0) {
+        pthread_mutex_destroy(&w->mx);
+        goto _fail;
+    }
+    if (pthread_create(&w->th, NULL, FIO_GpuWriter_thread, w) != 0) {
+        pthread_cond_destroy(&w->cv);
+        pthread_mutex_destroy(&w->mx);
+        goto _fail;
+    }
+    return 1;
+_fail:
+    for (j = 1; j < FIO_GW_NBBUF; j++) free(w->buf[j]);
+    return 0;
+}
+
+/* The buffer to fill next. */
+static U8* FIO_GpuWriter_buffer(const FIO_GpuWriter* w)
+{
+    return w->buf[w->filled % FIO_GW_NBBUF];   /* only this thread changes `filled` */
+}
+
+/* Hand the current buffer over, then wait until the next one is free. */
+static void FIO_GpuWriter_commit(FIO_GpuWriter* w, size_t size)
+{
+    pthread_mutex_lock(&w->mx);
+    w->size[w->filled % FIO_GW_NBBUF] = size;
+    w->filled++;
+    pthread_cond_signal(&w->cv);
+    while (w->filled - w->written == FIO_GW_NBBUF) pthread_cond_wait(&w->cv, &w->mx);
+    pthread_mutex_unlock(&w->mx);
+}
+
+/* Write what is left, and release everything. */
+static void FIO_GpuWriter_stop(FIO_GpuWriter* w)
+{
+    int j;
+    pthread_mutex_lock(&w->mx);
+    w->stop = 1;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mx);
+    pthread_join(w->th, NULL);
+    pthread_cond_destroy(&w->cv);
+    pthread_mutex_destroy(&w->mx);
+    for (j = 1; j < FIO_GW_NBBUF; j++) free(w->buf[j]);
+}
+
 #endif /* FIO_GPU_FEED_PREFETCH */
 
 #endif /* ZSTD_NOCOMPRESS */
@@ -1888,7 +1984,9 @@ static cRess_t FIO_createCResources(FIO_prefs_t* const prefs,
          * finder creation, which the library warns about once and falls back
          * from, as before. */
         /* G43 2b : wanted() first - cudaAvailable()'s first call pays the G39 init floor. */
-        if (!ZSTD_gpuMfRemote_wanted() && !ZSTD_cudaAvailable()) {
+        /* G51 : with several threads the library initializes CUDA in the
+         * background, and warns if there is no device : don't wait for it here. */
+        if (prefs->nbWorkers <= 1 && !ZSTD_gpuMfRemote_wanted() && !ZSTD_cudaAvailable()) {
             DISPLAYLEVEL(2, "Warning: CUDA not available, falling back to CPU match finder\n");
         } else {
             DISPLAYLEVEL(3, "Using GPU-accelerated match finder\n");
@@ -2235,6 +2333,8 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
     FIO_FeedPrefetcher pf;
     int pfOn = 0;
     int primeOn = 0;   /* G35b : hand the filling buffer to the GPU look-ahead */
+    FIO_GpuWriter gw;
+    int gwOn = 0;      /* G51 : write on another thread */
 #endif
 
     /* stats */
@@ -2297,6 +2397,10 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
         if (pfOn) {
             const char* const primeEnv = getenv("ZSTD_GPU_PRIME");
             primeOn = (primeEnv == NULL) || (strcmp(primeEnv, "0") != 0);
+            {   const char* const gwEnv = getenv("ZSTD_GPU_WRITER");
+                if (gwEnv == NULL || strcmp(gwEnv, "0") != 0)
+                    gwOn = FIO_GpuWriter_start(&gw, syncIO);
+            }
         } else {
             /* G35b : no prefetcher for this file - drop any prime left over
              * from a previous one (the context is reused across files, and
@@ -2354,7 +2458,11 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
             || (directive == ZSTD_e_end && stillToFlush != 0) ) {
 
             size_t const oldIPos = inBuff.pos;
+#ifdef FIO_GPU_FEED_PREFETCH
+            ZSTD_outBuffer outBuff = setOutBuffer( gwOn ? FIO_GpuWriter_buffer(&gw) : syncIO->outBuffer, syncIO->outCapacity, 0 );
+#else
             ZSTD_outBuffer outBuff = setOutBuffer( syncIO->outBuffer, syncIO->outCapacity, 0 );
+#endif
             size_t const toFlushNow = ZSTD_toFlushNow(ress->cctx);
             CHECK_V(stillToFlush, ZSTD_compressStream2(ress->cctx, &outBuff, &inBuff, directive));
 #ifdef FIO_GPU_FEED_PREFETCH
@@ -2371,6 +2479,10 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
             DISPLAYLEVEL(6, "ZSTD_compress_generic(end:%u) => input pos(%u)<=(%u)size ; output generated %u bytes \n",
                          (unsigned)directive, (unsigned)inBuff.pos, (unsigned)inBuff.size, (unsigned)outBuff.pos);
             if (outBuff.pos) {
+#ifdef FIO_GPU_FEED_PREFETCH
+                if (gwOn) FIO_GpuWriter_commit(&gw, outBuff.pos);
+                else
+#endif
                 FIO_SyncCompressIO_commitOut(syncIO, syncIO->outBuffer, outBuff.pos);
                 compressedfilesize += outBuff.pos;
             }
@@ -2510,6 +2622,8 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
     } while (directive != ZSTD_e_end);
 
 #ifdef FIO_GPU_FEED_PREFETCH
+    if (gwOn)
+        FIO_GpuWriter_stop(&gw);
     if (pfOn)
         FIO_FeedPrefetcher_stop(&pf);
 #endif

@@ -1,0 +1,107 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under both the BSD-style license (found in the
+ * LICENSE file in the root directory of this source tree) and the GPLv2 (found
+ * in the COPYING file in the root directory of this source tree).
+ * You may select, at your option, one of the above-listed licenses.
+ */
+
+/* One compression context, reused with --gpu parameters across frames (G51).
+ *
+ * - The level changes from frame to frame, and with it the window : a match
+ *   finder kept from a larger window must not emit offsets the new frame does
+ *   not allow. The data repeats at a distance between the windows of levels 1
+ *   and 3, and is decoded by the streaming decoder, which enforces the window.
+ * - Some frames are abandoned right after they started the match finder in the
+ *   background; the next frame has to cope, with or without a dictionary.
+ *
+ * Exit status : the number of bad frames. */
+
+#define ZSTD_STATIC_LINKING_ONLY
+#include "zstd.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SRC_SIZE ((size_t)20 << 20)
+#define PERIOD   900000
+
+static int decodes(const void* c, size_t cSize, const char* src, size_t srcSize,
+                   const void* dict, size_t dictSize)
+{
+    char* const out = (char*)malloc(srcSize + 1);
+    ZSTD_DCtx* const dctx = ZSTD_createDCtx();
+    ZSTD_inBuffer in;
+    size_t pos = 0, r = 1;
+    int ok;
+    if (!out || !dctx) exit(100);
+    in.src = c; in.size = cSize; in.pos = 0;
+    if (dict) ZSTD_DCtx_loadDictionary(dctx, dict, dictSize);
+    while (r) {
+        size_t const room = srcSize + 1 - pos < 300000 ? srcSize + 1 - pos : 300000;
+        size_t const inPos = in.pos;
+        ZSTD_outBuffer o;
+        o.dst = out + pos; o.size = room; o.pos = 0;
+        r = ZSTD_decompressStream(dctx, &o, &in);
+        if (ZSTD_isError(r)) { fprintf(stderr, "decoding : %s\n", ZSTD_getErrorName(r)); break; }
+        pos += o.pos;
+        if (r && o.pos == 0 && in.pos == inPos) break;   /* truncated */
+    }
+    ok = (r == 0) && in.pos == cSize && pos == srcSize && !memcmp(out, src, srcSize);
+    ZSTD_freeDCtx(dctx);
+    free(out);
+    return ok;
+}
+
+int main(void)
+{
+    static const int levels[] = { 3, 1, 5, 1, 3, 9, 1 };
+    size_t const cap = ZSTD_compressBound(SRC_SIZE);
+    char* const src = (char*)malloc(SRC_SIZE);
+    char* const dst = (char*)malloc(cap);
+    int threads, abandon, bad = 0;
+    size_t i;
+    if (!src || !dst) return 100;
+    srand(7);
+    for (i = 0; i < PERIOD; i++) src[i] = (char)rand();
+    for (; i < SRC_SIZE; i++) src[i] = src[i - PERIOD];
+    for (i = 0; i < SRC_SIZE; i += 4096) src[i] = (char)rand();
+
+    for (threads = 1; threads <= 4; threads += 3)
+    for (abandon = 0; abandon <= 1; abandon++) {
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        if (!cctx) return 100;
+        for (i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+            int const useDict = abandon && (i & 1);
+            size_t const srcSize = (i % 3 == 2) ? SRC_SIZE / 7 : SRC_SIZE;
+            size_t cSize;
+            ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, threads);
+            if (abandon) {
+                ZSTD_inBuffer in;
+                ZSTD_outBuffer o;
+                in.src = src; in.size = (size_t)9 << 20; in.pos = 0;
+                o.dst = dst; o.size = cap; o.pos = 0;
+                ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, levels[(i + 1) % 5]);
+                cSize = ZSTD_compressStream2(cctx, &o, &in, ZSTD_e_continue);
+                if (ZSTD_isError(cSize)) { fprintf(stderr, "abandoned frame : %s\n", ZSTD_getErrorName(cSize)); bad++; }
+                ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+            }
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, levels[i]);
+            if (useDict) ZSTD_CCtx_loadDictionary(cctx, src + 5000, 300000);
+            cSize = ZSTD_compress2(cctx, dst, cap, src, srcSize);
+            if (ZSTD_isError(cSize)
+                || !decodes(dst, cSize, src, srcSize, useDict ? src + 5000 : NULL, 300000)) {
+                fprintf(stderr, "bad frame : threads %d, level %d, frame %u%s\n",
+                        threads, levels[i], (unsigned)i, useDict ? ", dictionary" : "");
+                bad++;
+            }
+        }
+        ZSTD_freeCCtx(cctx);
+    }
+    free(src);
+    free(dst);
+    return bad;
+}

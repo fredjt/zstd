@@ -602,3 +602,59 @@ Verified : G5 58/58 on the 3070, 3060 and 5070 Ti (new : -T1/-T2/-T4 cells);
 thread count above 1 and on all three GPUs; daemon == local; a GPU error
 injected at 9 different blocks with -T1 and -T4 leaves a valid frame; no
 ThreadSanitizer reports.
+
+## G51 : the CPU starts while the GPU does (2026-12-30)
+
+Of the 0.5 s for 256 MB (G50), ~0.15 s was CUDA starting and exiting (none of the
+settings tried shortens it further than G39), and ~50 ms was the driving thread
+writing the output. With more than one thread :
+
+- The start of the frame is compressed by CPU jobs (1 MB each, like zstdmt)
+  while a background thread creates the match finder. The handover position is
+  fixed per strategy (fast 112 MB, dfast 64 MB, greedy 32 MB), so the output does
+  not depend on timing. Inputs up to 1.5x that size (2x for fast) stay on the
+  CPU and never start CUDA. Inputs with a dictionary or --long go to the GPU
+  from the start, as before.
+- The CLI writes the output on a thread of its own.
+- Without a usable GPU the CPU jobs do the whole frame, on all threads.
+
+CLI wall, real files (see G48), default 4 threads, median of 5 :
+
+| 256 MB | lib -1 | lib -3 | share -1 | share -3 |
+|---|---|---|---|---|
+| 3070, G50 | 0.48 s | 0.50 s | 0.47 s | 0.51 s |
+| **3070, G51** | **0.35 s** | **0.43 s** | **0.37 s** | **0.43 s** |
+| CPU | 0.34 s | 0.57 s | 0.33 s | 0.55 s |
+
+| 3070, lib | 20 MB -1 | 20 MB -3 | 1 GB -1 | 1 GB -3 |
+|---|---|---|---|---|
+| G50 | 0.20 s | 0.23 s | 1.41 s | 1.46 s |
+| **G51** | **0.05 s** | **0.08 s** | **1.02 s** | **1.22 s** |
+| CPU | 0.04 s | 0.09 s | 1.23 s | 2.10 s |
+
+(1 GB : lib + share, twice.) The 3060 takes 0.42 s and 0.58 s for lib at -1 and
+-3 (G50 : 0.58 s, 0.65 s). Level 5 gains nothing at 256 MB (0.51 s; CPU 0.89 s).
+Sizes : 0.3-0.6% below G50. With -T8 the CPU alone is still faster at 256 MB
+(0.37 s at -3, vs 0.45 s). Feed chunks of 16 and 32 MB : no gain or slower.
+
+Two bugs older than this change, found while testing it :
+
+- **Corrupt frames when the match finder could not be created** (daemon
+  unreachable, no free device memory) on inputs over 24 MB : a warning, exit
+  status 0, and a frame that does not decompress. The streaming shortcut made for
+  the GPU compresses straight from the caller's buffer, and the CPU match finder
+  then looked for matches in earlier buffers, which the CLI's reader thread had
+  refilled. bcce0bd88 (before G47) fails too, about every time at -3. The CPU
+  match finder now forgets the data before the block it takes over at
+  (ZSTD_gpuDropHistory), and the shortcut is off when it has the whole frame.
+- **Library only : corrupt frames after lowering the level on a reused context**
+  (e.g. 3 then 1). The match finder kept its larger window, and emitted offsets
+  the new frame does not allow. It is now recreated.
+
+Verified : G5 93/93 on the 3070, 3060 and 5070 Ti, 16/16 without a GPU (new :
+CPU start, reused context, no match finder - the last two fail on G50); 1000
+edge cases per GPU, unchanged paths byte-identical to G50, same frames on all
+GPUs and for any thread count above 1; 504 injected GPU failures around the
+handover and chunk boundaries, all valid; address, undefined-behaviour and
+thread sanitizers clean; interrupting during the startup leaves no file;
+daemon == local.

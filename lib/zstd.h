@@ -1459,7 +1459,8 @@ ZSTDLIB_API size_t ZSTD_sizeof_DDict(const ZSTD_DDict* ddict);
  * if CUDA is available and the GPU context is properly initialized.
  * Default: 0 (disabled).
  * 1 enables it with single-threaded encoding on the host. N > 1 (up to 64)
- * enables it with N host encoder threads (needs a ZSTD_MULTITHREAD build, else
+ * enables it with N host threads, which also compress the start of each frame,
+ * and all of a small one, on the CPU while the GPU starts (needs a ZSTD_MULTITHREAD build, else
  * same as 1) : slightly larger frames, whose content does not depend on N.
  * ZSTD_c_nbWorkers must stay 0 : its workers cannot share the one GPU context.
  *

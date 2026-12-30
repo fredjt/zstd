@@ -897,6 +897,17 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
 
 static int g_gpuRefCount = 0;   /* POC: at most one GPU match finder per process */
 
+/* G51 : the one environment change ZSTD_cudaAvailable() needs (see there), on
+ * its own : setenv() must not run while another thread calls getenv(), so the
+ * caller does this before a background thread initializes CUDA. */
+void ZSTD_gpuMf_prepareEnv(void)
+{
+    static int prepared = 0;
+    if (prepared) return;
+    prepared = 1;
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1", 0);
+}
+
 int ZSTD_cudaAvailable(void)
 {
     static int avail = -1;
@@ -917,7 +928,7 @@ int ZSTD_cudaAvailable(void)
          * explicit user setting always wins. An embedding application that
          * already made CUDA calls before reaching here simply does not get
          * the saving (harmless no-op). */
-        setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1", 0);
+        ZSTD_gpuMf_prepareEnv();
         int n = 0;
         avail = (cudaGetDeviceCount(&n) == cudaSuccess && n > 0) ? 1 : 0;
     }

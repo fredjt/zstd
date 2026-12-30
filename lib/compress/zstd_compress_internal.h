@@ -551,6 +551,9 @@ struct ZSTD_CCtx_s {
 
     /* GPU-accelerated match finder */
     void* gpuMF;  /* ZSTD_GpuMatchFinder* - opaque handle */
+    int gpuNoHistory;  /* the CPU match finder must not look at the data before the next block */
+    int gpuHold;  /* G51 : this chunk's blocks belong to the CPU, even with a live gpuMF */
+    int gpuCpuJobs;  /* G51 : this frame may have CPU jobs (no dictionary, no LDM) */
     void* gpuEnc; /* ZSTD_GpuEncoder* (zstd_compress.c) - host encoder threads, kept across frames */
     /* G35b : primed next input for the GPU chunk pipeline's cross-chunk
      * look-ahead (ZSTD_CCtx_setGpuNextInput) ; copied to the match finder at

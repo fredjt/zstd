@@ -320,6 +320,9 @@ struct ZSTD_GpuMatchFinder_s {
  */
 int ZSTD_cudaAvailable(void);
 
+/* G51 : call before creating a match finder on a background thread. */
+void ZSTD_gpuMf_prepareEnv(void);
+
 /**
  * Create a GPU match finder context.
  * @param gpuMF[out] Pointer to receive the created context
@@ -357,6 +360,9 @@ void ZSTD_gpuHostProfPhase(unsigned phase, double t0, double t1);
  * Called when GPU mode is first requested.
  */
 size_t ZSTD_initGpuMatchFinderForCtx(ZSTD_CCtx* zc);
+
+/* The match finder parameters a context's applied parameters call for. */
+void ZSTD_gpuMf_getParams(ZSTD_GpuCompressionParameters* gpuParams, const ZSTD_CCtx* zc);
 
 /**
  * Reset the match finder to its full fresh state : window/table, the batch

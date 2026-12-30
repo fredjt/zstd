@@ -1619,3 +1619,12 @@ delivers the speed goal of G16 without sharing the match finder between
 workers. `--gpu -3` passes the CPU's default (4 threads) on real files; `-1`
 does not. Numbers in `doc/perf_results.md` (G50). Next candidates : the output
 write on the driving thread, the ~0.17 s startup, and the ratio at -3.
+
+## G51 (2026-12-30) : CPU start, writer thread, fallback fixes - DONE, positive
+
+The CPU compresses the start of the frame while CUDA initializes. `--gpu -3` is
+~25% faster than the CPU's default at 256 MB and ~40% at 1 GB; `-1` now passes
+it at 1 GB. Fixes corrupt frames when the match finder cannot be created, and
+when a context is reused at a lower level. Numbers in `doc/perf_results.md`
+(G51). Next candidates : the GPU still idles ~25% of its phase, waiting for the
+driving thread, and the ratio at -3.

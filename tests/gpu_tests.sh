@@ -61,6 +61,11 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# G51 : with several threads, the start of a frame (and all of a small one) is
+# compressed on the CPU. These cases are about the GPU, so turn that off; the
+# cases that test it set their own value.
+ZSTD_GPU_CPU_START=0; export ZSTD_GPU_CPU_START
+
 pass=0; fail=0; t_start=$(date +%s)
 note()     { echo "  [gpu] $*"; }
 failcase() { echo "  [gpu] FAIL: $*"; fail=$((fail + 1)); }
@@ -191,17 +196,18 @@ probe() {
     else
         CUDA_VISIBLE_DEVICES="$_d"; export CUDA_VISIBLE_DEVICES
     fi
-    PROBE_OUT=$("$ZSTD_BIN" -v3 -3 --gpu -f "$WORKDIR/probe" -o "$WORKDIR/probe.zst" 2>&1)
+    # -T1 : with several threads, so small an input never asks for the GPU
+    PROBE_OUT=$("$ZSTD_BIN" -v3 -3 -T1 --gpu -f "$WORKDIR/probe" -o "$WORKDIR/probe.zst" 2>&1)
     _rc=$?
     case "$PROBE_OUT" in
+        *"no CUDA device"*|*"CUDA not available"*)
+            return 1 ;;
         *"Using GPU-accelerated match finder"*)
             case "$PROBE_OUT" in
                 *"falling back"*|*"initialization failed"*) return 2 ;;
             esac
             [ "$_rc" -eq 0 ] || return 2
             return 0 ;;
-        *"no CUDA device"*|*"CUDA not available"*)
-            return 1 ;;
         *)
             return 2 ;;
     esac
@@ -264,6 +270,8 @@ if [ "$GPU" = "1" ]; then
     for s in $SIZES; do
         gen sz_$s "$s" repeated
         rt "sz_$s" 3 "$WORKDIR/sz_$s"
+        # with several threads, inputs below 128 KB stay on the CPU
+        [ "$s" -ge 131072 ] || rt "sz_${s}_T1" 3 "$WORKDIR/sz_$s" -T1
     done
 
     # content types at 1 MB
@@ -306,6 +314,30 @@ if [ "$GPU" = "1" ]; then
         fi
     done
 
+    # CPU start (G51) : 1 MB, then 9 MB (inside the second feed chunk), on the CPU
+    for c in 1 9; do
+        ZSTD_GPU_CPU_START=$c
+        for l in 1 3 5; do
+            rt "start${c}_T2_$l" $l "$WORKDIR/mt_in" -T2
+            rt "start${c}_T4_$l" $l "$WORKDIR/mt_in" -T4
+            if cmp -s "$WORKDIR/start${c}_T2_$l.zst" "$WORKDIR/start${c}_T4_$l.zst"; then
+                pass=$((pass + 1)); note "G51 start $c MB lvl $l : same frame with 2 and 4 threads"
+            else
+                failcase "G51 start $c MB lvl $l : the frame depends on the number of threads"
+            fi
+        done
+    done
+    rt_stdin "start_stdin" 3 "$WORKDIR/mt_in"
+    # a file too small for the GPU must not touch it : no device, no warning
+    ZSTD_GPU_CPU_START=64
+    if env -u ZSTD_GPU_SERVER CUDA_VISIBLE_DEVICES= "$ZSTD_BIN" -q -3 --gpu -T4 -f "$WORKDIR/mt_in" -o "$WORKDIR/small.zst" 2>"$WORKDIR/small.err" \
+       && [ ! -s "$WORKDIR/small.err" ] && "$ZSTD_BIN" -q -d -c "$WORKDIR/small.zst" | cmp -s - "$WORKDIR/mt_in"; then
+        pass=$((pass + 1)); note "G51 small file : CPU only, GPU untouched"
+    else
+        failcase "G51 small file : warning or bad frame"; showerr "$WORKDIR/small.err"
+    fi
+    ZSTD_GPU_CPU_START=0
+
     # stdin streaming vs file
     rt_stdin "stdin_blk" 3 "$WORKDIR/sz_131072"
     rt_stdin "stdin_rep" 1 "$WORKDIR/ct_repeated"
@@ -347,24 +379,41 @@ if [ ! -f "$WORKDIR/g44_in.bin" ]; then
     head -c 65536 "$WORKDIR/g44_full" > "$WORKDIR/g44_dict.bin"
     tail -c +65537 "$WORKDIR/g44_full" > "$WORKDIR/g44_in.bin"
 fi
-SB="$WORKDIR/gpu_sb_probe"
-if [ ! -x "$SB" ]; then
+# build_probe <name> : tests/<name>.c -> $WORKDIR/<name>
+build_probe() {
     bindir=$(CDPATH= cd -- "$(dirname -- "$ZSTD_BIN")" && pwd)
     for libdir in "$bindir/../lib" "$ROOT/build-gpu/build/cmake/lib" "$ROOT/lib"; do
         [ -f "$libdir/libzstd.a" ] || continue
         libdir=$(CDPATH= cd -- "$libdir" && pwd)
         cudart=$(ldd "$ZSTD_BIN" 2>/dev/null | awk '/libcudart/ && $3 ~ /^\// {print $3; exit}')
         if [ -f "$libdir/libzstd_gpu_shared.so" ] && [ -n "$cudart" ]; then
-            "${CC:-cc}" -O1 -I"$ROOT/lib" -I"$ROOT/lib/common" "$ROOT/tests/gpu_sb_probe.c" \
+            "${CC:-cc}" -O1 -I"$ROOT/lib" -I"$ROOT/lib/common" "$ROOT/tests/$1.c" \
                 -Wl,-rpath,"$libdir" -Wl,-rpath,"$(dirname -- "$cudart")" -Wl,--start-group \
                 "$libdir/libzstd.a" "$libdir/libzstd_gpu_shared.so" "$cudart" -Wl,--end-group \
-                -lm -lpthread -o "$SB" 2>"$WORKDIR/sb_build.log" && break
+                -lm -lpthread -o "$WORKDIR/$1" 2>"$WORKDIR/sb_build.log" && break
         fi
-        "${CC:-cc}" -O1 -I"$ROOT/lib" -I"$ROOT/lib/common" "$ROOT/tests/gpu_sb_probe.c" \
+        "${CC:-cc}" -O1 -I"$ROOT/lib" -I"$ROOT/lib/common" "$ROOT/tests/$1.c" \
             -Wl,-rpath,"$libdir" -Wl,--start-group "$libdir/libzstd.a" -Wl,--end-group \
             ${cudart:+"$cudart" "-Wl,-rpath,$(dirname -- "$cudart")" -lstdc++ -ldl} \
-            -lm -lpthread -o "$SB" 2>>"$WORKDIR/sb_build.log" && break
+            -lm -lpthread -o "$WORKDIR/$1" 2>>"$WORKDIR/sb_build.log" && break
     done
+}
+SB="$WORKDIR/gpu_sb_probe"
+build_probe gpu_sb_probe
+CTXP="$WORKDIR/gpu_ctx_probe"
+build_probe gpu_ctx_probe
+
+# one context over frames with different levels, windows and dictionaries (G51)
+if [ -x "$CTXP" ]; then
+    for c in 0 4; do
+        if ZSTD_GPU_CPU_START=$c "$CTXP" 2>"$WORKDIR/ctx.err"; then
+            pass=$((pass + 1)); note "G51 reused context (CPU start $c MB) OK"
+        else
+            failcase "G51 reused context (CPU start $c MB)"; showerr "$WORKDIR/ctx.err"
+        fi
+    done
+else
+    note "G51 reused context SKIPPED (gpu_ctx_probe link failed - see sb_build.log)"
 fi
 
 if [ -x "$SB" ]; then
@@ -530,6 +579,36 @@ else
     failcase "CPU-fallback contract (warning and/or valid frame)"
     showerr "$WORKDIR/fb.log"
 fi
+
+# --- the match finder cannot be created (G51) : the CLI feeds large inputs from a
+#     ring of buffers that are refilled while the library compresses. The CPU
+#     fallback must not look for matches in a buffer it was given earlier.
+#     An unreachable daemon does it without a GPU. The input is 1 MB of noise
+#     over and over, with other bytes changed in each of 5 turns : what a buffer
+#     is refilled with (24 MB further) then matches where its previous content
+#     did not, and the frame decodes to something else.
+gen nomf_r 1048576 random
+LC_ALL=C tr '\200-\377' '\000-\177' < "$WORKDIR/nomf_r" > "$WORKDIR/nomf_u"
+i=0; : > "$WORKDIR/nomf_in"
+while [ $i -lt 12 ]; do
+    for set in a-h i-p A-H I-P 0-7; do
+        LC_ALL=C tr "$set" '[X*8]' < "$WORKDIR/nomf_u" >> "$WORKDIR/nomf_in"
+    done
+    i=$((i + 1))
+done
+for l in 1 3 5; do
+    for o in "-T1 0" "-T4 0" "-T4 9"; do
+        set -- $o
+        if ZSTD_GPU_CPU_START=$2 ZSTD_GPU_SERVER=1 ZSTD_GPU_SERVER_SOCK="$WORKDIR/none.sock" \
+               "$ZSTD_BIN" -q -$l $1 --gpu -f "$WORKDIR/nomf_in" -o "$WORKDIR/nomf.zst" 2>"$WORKDIR/nomf.err" \
+           && [ "$(grep -c 'initialization failed' "$WORKDIR/nomf.err")" -eq 1 ] \
+           && "$ZSTD_BIN" -q -d -c "$WORKDIR/nomf.zst" 2>/dev/null | cmp -s - "$WORKDIR/nomf_in"; then
+            pass=$((pass + 1)); note "G51 no match finder : -$l $1, CPU start $2 MB OK"
+        else
+            failcase "G51 no match finder : -$l $1, CPU start $2 MB"; showerr "$WORKDIR/nomf.err"
+        fi
+    done
+done
 
 # --- baseline : the same binary without --gpu stays valid -----------------------
 gen base_rep 1048576 repeated
