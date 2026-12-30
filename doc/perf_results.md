@@ -1222,5 +1222,6 @@ local runs; 8 clients at a time; 60 clients and 25 daemons killed at random mome
 client with new daemon and the reverse; random delays inside the daemon; context probe
 through it under the thread and address sanitizers, thread sanitizer on the daemon. 96
 runs with 11 to 261 MB of device memory, all valid. Not done : the 5070 Ti (in use, its
-memory was full), and repeating the server's stress test after the last fix (-T1, above) :
-the test machine went down as it started, for a reason its logs do not show.
+memory was full). The test machine went down once, at the start of the server's stress test
+on both cards at a time, for a reason its logs do not show; one card at a time it passes on
+both.
