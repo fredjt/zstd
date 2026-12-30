@@ -135,6 +135,7 @@ size_t ZSTD_gpuMfRemote_reset(ZSTD_GpuMatchFinder* gpuMF);
  */
 size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf);
 size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot);
+int ZSTD_gpuMfRemote_pipeIsDone(const ZSTD_GpuMatchFinder* gpuMF, unsigned slot);   /* without waiting */
 size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF);
 
 /**

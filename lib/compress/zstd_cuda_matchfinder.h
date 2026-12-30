@@ -98,6 +98,7 @@ typedef struct {
     unsigned count;      /**< number of blocks in the batch */
     unsigned seqsCopied; /**< the batch's sequence D2H has been issued */
     unsigned seqBuf;     /**< G62 : its sequences are in h_seq[seqBuf] */
+    unsigned hasLits;    /**< G65 : and its literals in h_lit[seqBuf], h_litCount[seqBuf] */
     unsigned synced;     /**< this batch's evNbSeq/evD2H have been synchronized
                           *  once; the slot cannot be re-recorded until the
                           *  whole batch is consumed (inFlight < 2), so the
@@ -192,6 +193,11 @@ struct ZSTD_GpuMatchFinder_s {
     int         inBufLocked[ZSTD_GPU_MAX_INBUFS];
     unsigned    nbInBufs;
     size_t      inBufSize;
+    int litMode;                        /**< G65 : collect the literals of the next batches ? 0 : no, 1 : yes, 2 : if the GPU has the time */
+    int wantLits;                       /**< the answer, for the batch being submitted */
+    const unsigned char* blockLits;     /**< the last block waited for : its literals, NULL : not collected */
+    const unsigned* blockLitCounts;
+    size_t blockNbLits;
     const unsigned char* batchDirect;   /**< the unsubmitted batch's input in such a buffer, NULL : in h_staging */
 
     /* CUDA resources */
@@ -229,6 +235,11 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned char* h_staging[ZSTD_GPU_DEPTH];      /**< pinned H2D staging (one slot per pipeline depth) */
     unsigned*      h_nbSeq[ZSTD_GPU_DEPTH];        /**< pinned mirror of d_nbSeq */
     ZSTD_GpuSequence* h_seq[ZSTD_GPU_MAX_SEQBUFS];  /**< pinned mirror of d_seq (per slot, or see nbSeqBufs) */
+    unsigned char* h_lit[ZSTD_GPU_MAX_SEQBUFS];   /**< G65 : literals of a batch's blocks, one after the other */
+    unsigned* h_litCount[ZSTD_GPU_MAX_SEQBUFS];   /**< and how often each value occurs, [B][256] */
+    unsigned char* d_lit[ZSTD_GPU_DEPTH];
+    unsigned* d_litCount[ZSTD_GPU_DEPTH];
+    unsigned* d_litSeg;                           /**< where each segment's literals start in its block's */
     unsigned nbSeqBufs;
     int h_blockFd;                      /**< G62 : h_block is this shared memory, -1 : it is not */
     size_t h_blockSize;
@@ -282,6 +293,11 @@ struct ZSTD_GpuMatchFinder_s {
     void* h_staging[ZSTD_GPU_DEPTH];
     void* h_nbSeq[ZSTD_GPU_DEPTH];
     void* h_seq[ZSTD_GPU_MAX_SEQBUFS];
+    void* h_lit[ZSTD_GPU_MAX_SEQBUFS];
+    void* h_litCount[ZSTD_GPU_MAX_SEQBUFS];
+    void* d_lit[ZSTD_GPU_DEPTH];
+    void* d_litCount[ZSTD_GPU_DEPTH];
+    void* d_litSeg;
     unsigned nbSeqBufs;
     int h_blockFd;
     size_t h_blockSize;
@@ -520,11 +536,15 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, size_t srcSize);
  * Fill @seqStore from the GPU sequences of the block @src, mapping offsets to
  * repcodes : @prevRep is the history before the block, @nextRep receives the
  * one after it. Thread-safe on distinct arguments (G50).
+ * @lits (G65) : the block's literals, already collected, or NULL. They are not copied then :
+ * @seqStore refers to them. @return : 0 if @nbLits does not fit the sequences, nothing is
+ * of any use then.
  */
-void ZSTD_gpuConvertSequences(SeqStore_t* seqStore,
+int ZSTD_gpuConvertSequences(SeqStore_t* seqStore,
                               const U32 prevRep[ZSTD_REP_NUM], U32 nextRep[ZSTD_REP_NUM],
                               const ZSTD_GpuSequence* seqs, size_t nbSeq,
-                              const void* src, size_t srcSize);
+                              const void* src, size_t srcSize,
+                              const BYTE* lits, size_t nbLits);
 
 
 #ifdef __cplusplus

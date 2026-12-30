@@ -1725,3 +1725,10 @@ zstd --gpu starts the GPU server when it is needed, and the server leaves when i
 half the time for 256 MB, a third for 64 MB, from the second run on. Off by default.
 Numbers in `doc/perf_results.md` (G64). Next candidate : the encoder threads, which are the
 limit with 4 threads.
+
+## G65 (2026-12-30) : less work for the encoder threads - DONE, positive
+
+A thread for the checksum, and literals collected and counted by the GPU when it has the
+time : through the server 14-22% less wall time with 2 threads, 3-12% with 4 on the 3070,
+nothing where the GPU is the limit. Same frames. Numbers in `doc/perf_results.md` (G65).
+Next candidate : codes of the sequences from the GPU, for the same reason.

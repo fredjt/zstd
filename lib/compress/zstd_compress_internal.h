@@ -100,6 +100,7 @@ typedef struct {
     SeqDef* sequences;      /* ptr to end of sequences */
     BYTE*  litStart;
     BYTE*  lit;             /* ptr to end of literals */
+    const unsigned* litCounts;  /* occurrences of each byte value in the literals, or NULL : not known */
     BYTE*  llCode;
     BYTE*  mlCode;
     BYTE*  ofCode;

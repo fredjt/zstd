@@ -135,7 +135,8 @@ size_t ZSTD_compressLiterals (
                   ZSTD_strategy strategy,
                   int disableLiteralCompression,
                   int suspectUncompressible,
-                  int bmi2)
+                  int bmi2,
+                  const unsigned* counts)
 {
     size_t const lhSize = 3 + (srcSize >= 1 KB) + (srcSize >= 16 KB);
     BYTE*  const ostart = (BYTE*)dst;
@@ -164,12 +165,14 @@ size_t ZSTD_compressLiterals (
             | (bmi2 ? HUF_flags_bmi2 : 0)
             | (strategy < ZSTD_lazy && srcSize <= 1024 ? HUF_flags_preferRepeat : 0)
             | (strategy >= HUF_OPTIMAL_DEPTH_THRESHOLD ? HUF_flags_optimalDepth : 0)
-            | (suspectUncompressible ? HUF_flags_suspectUncompressible : 0);
+            | (suspectUncompressible ? HUF_flags_suspectUncompressible : 0)
+            | (counts ? HUF_flags_countsPreset : 0);
 
         typedef size_t (*huf_compress_f)(void*, size_t, const void*, size_t, unsigned, unsigned, void*, size_t, HUF_CElt*, HUF_repeat*, int);
         huf_compress_f huf_compress;
         if (repeat == HUF_repeat_valid && lhSize == 3) singleStream = 1;
         huf_compress = singleStream ? HUF_compress1X_repeat : HUF_compress4X_repeat;
+        if (counts) HUF_presetCounts(entropyWorkspace, entropyWorkspaceSize, counts);
         cLitSize = huf_compress(ostart+lhSize, dstCapacity-lhSize,
                                 src, srcSize,
                                 HUF_SYMBOLVALUE_MAX, LitHufLog,

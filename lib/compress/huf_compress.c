@@ -1369,20 +1369,31 @@ HUF_compress_internal (void* dst, size_t dstSize,
     /* If uncompressible data is suspected, do a smaller sampling first */
     DEBUG_STATIC_ASSERT(SUSPECT_INCOMPRESSIBLE_SAMPLE_RATIO >= 2);
     if ((flags & HUF_flags_suspectUncompressible) && srcSize >= (SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE * SUSPECT_INCOMPRESSIBLE_SAMPLE_RATIO)) {
+        unsigned* const sampleCount = (unsigned*)table->wksps.hist_wksp;   /* not table->count, which may be preset */
         size_t largestTotal = 0;
         DEBUGLOG(5, "input suspected incompressible : sampling to check");
         {   unsigned maxSymbolValueBegin = maxSymbolValue;
-            CHECK_V_F(largestBegin, HIST_count_simple (table->count, &maxSymbolValueBegin, (const BYTE*)src, SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE) );
+            CHECK_V_F(largestBegin, HIST_count_simple (sampleCount, &maxSymbolValueBegin, (const BYTE*)src, SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE) );
             largestTotal += largestBegin;
         }
         {   unsigned maxSymbolValueEnd = maxSymbolValue;
-            CHECK_V_F(largestEnd, HIST_count_simple (table->count, &maxSymbolValueEnd, (const BYTE*)src + srcSize - SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE, SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE) );
+            CHECK_V_F(largestEnd, HIST_count_simple (sampleCount, &maxSymbolValueEnd, (const BYTE*)src + srcSize - SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE, SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE) );
             largestTotal += largestEnd;
         }
         if (largestTotal <= ((2 * SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE) >> 7)+4) return 0;   /* heuristic : probably not compressible enough */
     }
 
     /* Scan input and build symbol stats */
+    if (flags & HUF_flags_countsPreset) {
+        unsigned largest = 0, s, max = 0;
+        for (s = 0; s <= maxSymbolValue; s++) {
+            if (table->count[s]) max = s;
+            if (table->count[s] > largest) largest = table->count[s];
+        }
+        maxSymbolValue = max;
+        if (largest == srcSize) { *ostart = ((const BYTE*)src)[0]; return 1; }   /* same as below */
+        if (largest <= (srcSize >> 7)+4) return 0;
+    } else
     {   CHECK_V_F(largest, HIST_count_wksp (table->count, &maxSymbolValue, (const BYTE*)src, srcSize, table->wksps.hist_wksp, sizeof(table->wksps.hist_wksp)) );
         if (largest == srcSize) { *ostart = ((const BYTE*)src)[0]; return 1; }   /* single symbol, rle */
         if (largest <= (srcSize >> 7)+4) return 0;   /* heuristic : probably not compressible enough */
@@ -1435,6 +1446,12 @@ HUF_compress_internal (void* dst, size_t dstSize,
     return HUF_compressCTable_internal(ostart, op, oend,
                                        src, srcSize,
                                        nbStreams, table->CTable, flags);
+}
+
+void HUF_presetCounts(void* workSpace, size_t wkspSize, const unsigned* counts)
+{
+    HUF_compress_tables_t* const table = (HUF_compress_tables_t*)HUF_alignUpWorkspace(workSpace, &wkspSize, ZSTD_ALIGNOF(size_t));
+    ZSTD_memcpy(table->count, counts, sizeof(table->count));
 }
 
 size_t HUF_compress1X_repeat (void* dst, size_t dstSize,

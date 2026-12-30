@@ -960,7 +960,9 @@ __global__ void gpuGreedyStitch(unsigned B,
                           const ZSTD_GpuSequence* __restrict__ d_tmp,
                           const GpuGreedySeg* __restrict__ d_seg,
                           ZSTD_GpuSequence* __restrict__ d_seq,
-                          unsigned* __restrict__ d_nbSeq)
+                          unsigned* __restrict__ d_nbSeq,
+                          const unsigned* __restrict__ d_blockMeta,
+                          unsigned* __restrict__ d_litSeg)   /* NULL : no literals wanted */
 {
     unsigned const i = blockIdx.x;   /* frame block */
     if (i >= B) return;
@@ -1005,6 +1007,25 @@ __global__ void gpuGreedyStitch(unsigned B,
         }
         d_nbSeq[i] = out;
     }
+    if (d_litSeg) {   /* G65 : where each segment's literals go, for gpuLiterals */
+        __shared__ unsigned s_match[ZSTD_GPU_GREEDY_WARPS];   /* bytes covered */
+        if (lane == 0) s_match[w] = 0;
+        __syncthreads();
+        unsigned sum = 0;
+        for (unsigned k = lane; k < nb; k += ZSTD_GPU_STITCH_LANES) sum += tmp[k].matchLength;
+        if (sum) atomicAdd(&s_match[w], sum);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned const size = d_blockMeta[i*2 + 1];
+            unsigned start = 0;
+            for (unsigned k = 0; k < ZSTD_GPU_GREEDY_WARPS; k++) {
+                unsigned const from = k * ZSTD_GPU_GREEDY_SEG;
+                d_litSeg[i * ZSTD_GPU_GREEDY_WARPS + k] = start;
+                if (from < size) start += ((size - from < ZSTD_GPU_GREEDY_SEG) ? size - from : ZSTD_GPU_GREEDY_SEG) - s_match[k];
+            }
+            d_nbSeq[ZSTD_GPU_MAX_BATCH + i] = start;
+        }
+    }
     __syncthreads();
     {
         ZSTD_GpuSequence* const seq = d_seq + (size_t)i * ZSTD_GPU_MAX_SEQS;
@@ -1019,6 +1040,71 @@ __global__ void gpuGreedyStitch(unsigned B,
     }
 }
 
+/* G65 : collect the literals - the bytes that no match covers - of a batch, block after
+ * block, and count the values in each block. One CUDA block per segment of the greedy :
+ * the matches lie within it. The host then has neither to pick them out of the input
+ * nor to count them. */
+__global__ void gpuLiterals(const unsigned char* __restrict__ d_window, unsigned winBase,
+                            const unsigned* __restrict__ d_blockMeta, unsigned B,
+                            const ZSTD_GpuSequence* __restrict__ d_tmp,
+                            const GpuGreedySeg* __restrict__ d_seg,
+                            const unsigned* __restrict__ d_litSeg,
+                            const unsigned* __restrict__ d_nbLit,
+                            unsigned char* __restrict__ d_lit,
+                            unsigned* __restrict__ d_litCount)
+{
+    __shared__ unsigned s_mask[ZSTD_GPU_GREEDY_SEG / 32u];   /* 1 : literal */
+    __shared__ unsigned s_pre[ZSTD_GPU_GREEDY_SEG / 32u];
+    __shared__ unsigned s_count[256];
+    unsigned const gw = blockIdx.x;
+    unsigned const i = gw / ZSTD_GPU_GREEDY_WARPS;
+    unsigned const segStart = (gw % ZSTD_GPU_GREEDY_WARPS) * ZSTD_GPU_GREEDY_SEG;
+    if (i >= B) return;
+    unsigned const size = d_blockMeta[i*2 + 1];
+    if (segStart >= size) return;
+    unsigned const len = (size - segStart < ZSTD_GPU_GREEDY_SEG) ? size - segStart : ZSTD_GPU_GREEDY_SEG;
+    unsigned const nb = d_seg[gw].count;
+    unsigned const nbWords = ZSTD_GPU_GREEDY_SEG / 32u;
+    unsigned const tid = threadIdx.x;
+    if (tid < nbWords) {
+        unsigned const from = tid * 32u;
+        s_mask[tid] = (from >= len) ? 0u : (len - from >= 32u) ? 0xFFFFFFFFu : (1u << (len - from)) - 1u;
+    }
+    s_count[tid] = 0;   /* 256 threads */
+    __syncthreads();
+    const ZSTD_GpuSequence* const tmp = d_tmp + ((size_t)i * ZSTD_GPU_MAX_SEQS + (gw % ZSTD_GPU_GREEDY_WARPS) * ZSTD_GPU_GREEDY_SEGSEQS);
+    for (unsigned k = tid; k < nb; k += blockDim.x) {
+        unsigned p = tmp[k].position - segStart;
+        unsigned const end = p + tmp[k].matchLength;
+        while (p < end) {
+            unsigned const word = p >> 5, first = p & 31u;
+            unsigned const n = (end - p < 32u - first) ? end - p : 32u - first;
+            atomicAnd(&s_mask[word], ~((n == 32u ? 0xFFFFFFFFu : (1u << n) - 1u) << first));
+            p += n;
+        }
+    }
+    __syncthreads();
+    if (tid < nbWords) {
+        unsigned sum = 0;
+        for (unsigned k = 0; k < tid; k++) sum += __popc(s_mask[k]);
+        s_pre[tid] = sum;
+    }
+    unsigned dst = d_litSeg[gw];
+    for (unsigned k = 0; k < i; k++) dst += d_nbLit[k];
+    __syncthreads();
+    const unsigned char* const src = d_window + (d_blockMeta[i*2] + segStart - winBase);
+    #pragma unroll 1
+    for (unsigned p = tid; p < len; p += blockDim.x) {
+        unsigned const mask = s_mask[p >> 5], bit = 1u << (p & 31u);
+        if (mask & bit) {
+            unsigned const c = src[p];
+            d_lit[dst + s_pre[p >> 5] + __popc(mask & (bit - 1u))] = (unsigned char)c;
+            atomicAdd(&s_count[c], 1u);
+        }
+    }
+    __syncthreads();
+    if (s_count[tid]) atomicAdd(&d_litCount[i * 256u + tid], s_count[tid]);
+}
 
 /* ======================================================================== */
 /* Host: context management                                                  */
@@ -1135,7 +1221,7 @@ size_t ZSTD_gpuMf_hostBlockSize(unsigned batchBlocks, unsigned nbSeqBufs, unsign
     size_t const huge = (size_t)2 << 20;
     size_t const size = nbInBufs * ZSTD_GPU_SHARED_INBUFSIZE
                       + ZSTD_GPU_DEPTH * ((size_t)batchBlocks * ZSTD_GPU_BLOCKSIZE + ZSTD_GPU_HOST_PAGE)
-                      + nbSeqBufs * ((size_t)batchBlocks * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence))
+                      + nbSeqBufs * ((size_t)batchBlocks * (ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence) + ZSTD_GPU_BLOCKSIZE + 256 * 4))
                       + ZSTD_GPU_HOST_PAGE;   /* zsrv_shared_t */
     return (size + huge - 1) & ~(huge - 1);
 }
@@ -1152,6 +1238,10 @@ void ZSTD_gpuMf_setHostBlock(ZSTD_GpuMatchFinder* gpuMF, void* block, unsigned n
     for (unsigned b = 0; b < nbSeqBufs; b++) {
         gpuMF->h_seq[b] = (ZSTD_GpuSequence*)p;
         p += (size_t)gpuMF->B * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence);
+        gpuMF->h_litCount[b] = (unsigned*)p;
+        p += (size_t)gpuMF->B * 256 * 4;
+        gpuMF->h_lit[b] = p;
+        p += (size_t)gpuMF->B * ZSTD_GPU_BLOCKSIZE;
     }
 }
 
@@ -1393,10 +1483,13 @@ size_t ZSTD_createGpuMatchFinder(
         }
         if (cudaMalloc(&mf->d_cand, (size_t)mf->B * ZSTD_GPU_BLOCKSIZE * 4) != cudaSuccess) goto fail;   /* G37 : one word (offset) per position */
         if (cudaMalloc(&mf->d_nbCand, (size_t)mf->B * 4) != cudaSuccess) goto fail;
+        if (cudaMalloc(&mf->d_litSeg, (size_t)mf->B * ZSTD_GPU_GREEDY_WARPS * 4) != cudaSuccess) goto fail;
         if (cudaMalloc(&mf->d_seg, (size_t)mf->B * ZSTD_GPU_GREEDY_WARPS * sizeof(GpuGreedySeg)) != cudaSuccess) goto fail;
         for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
             if (cudaMalloc(&mf->d_seq[b], (size_t)mf->B * ZSTD_GPU_MAX_SEQS * 12) != cudaSuccess) goto fail;
-            if (cudaMalloc(&mf->d_nbSeq[b], (size_t)mf->B * 4) != cudaSuccess) goto fail;
+            if (cudaMalloc(&mf->d_nbSeq[b], (size_t)ZSTD_GPU_MAX_BATCH * 2 * 4) != cudaSuccess) goto fail;   /* and the number of literals */
+            if (cudaMalloc(&mf->d_lit[b], (size_t)mf->B * ZSTD_GPU_BLOCKSIZE) != cudaSuccess) goto fail;
+            if (cudaMalloc(&mf->d_litCount[b], (size_t)mf->B * 256 * 4) != cudaSuccess) goto fail;
         }
         for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
             if (cudaMalloc(&mf->d_blockMeta[b], (size_t)mf->B * 8) != cudaSuccess) goto fail;
@@ -1528,9 +1621,12 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->d_cand) cudaFree(gpuMF->d_cand);
     if (gpuMF->d_nbCand) cudaFree(gpuMF->d_nbCand);
     if (gpuMF->d_seg) cudaFree(gpuMF->d_seg);
+    if (gpuMF->d_litSeg) cudaFree(gpuMF->d_litSeg);
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->d_seq[b]) cudaFree(gpuMF->d_seq[b]);
         if (gpuMF->d_nbSeq[b]) cudaFree(gpuMF->d_nbSeq[b]);
+        if (gpuMF->d_lit[b]) cudaFree(gpuMF->d_lit[b]);
+        if (gpuMF->d_litCount[b]) cudaFree(gpuMF->d_litCount[b]);
     }
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->d_blockMeta[b]) cudaFree(gpuMF->d_blockMeta[b]);
@@ -1827,6 +1923,16 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
         unsigned const count = gpuMF->batchCount;
         if (getenv("ZSTD_GPU_DEBUG_SEQS")) fprintf(stderr, "  submit: count=%u buf=%u batchIdx=%u\n", count, buf, gpuMF->batchIdx);
         if (count == 0) return 0;
+        /* G65 : it takes the GPU ~5% longer, but relieves the encoder threads of ~20% of
+         * their work. The slot of this batch has just become free : its last sequences
+         * have gone to the encoders. If the batch after it is finished already, they are
+         * behind the GPU. The output is the same either way. */
+        gpuMF->wantLits = gpuMF->litMode;
+        if (gpuMF->litMode == 2) {
+            unsigned const next = (buf + 1) % ZSTD_GPU_DEPTH;
+            gpuMF->wantLits = gpuMF->remotePipe ? ZSTD_gpuMfRemote_pipeIsDone(gpuMF, next)
+                                                : cudaEventQuery(gpuMF->evNbSeq[next]) == cudaSuccess;
+        }
         size_t const totalBytes = gpuMF->batchStagingOffset[count];
         unsigned seqBuf = buf;
 
@@ -2042,7 +2148,18 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 (ZSTD_GpuSequence*)gpuMF->d_hash,
                 (GpuGreedySeg*)gpuMF->d_seg,
                 (ZSTD_GpuSequence*)gpuMF->d_seq[buf],
-                (unsigned*)gpuMF->d_nbSeq[buf]);
+                (unsigned*)gpuMF->d_nbSeq[buf],
+                (unsigned*)gpuMF->d_blockMeta[buf], gpuMF->wantLits ? gpuMF->d_litSeg : NULL);
+            if (gpuMF->wantLits) {
+                if (cudaMemsetAsync(gpuMF->d_litCount[buf], 0, (size_t)count * 256 * 4, gpuMF->stream) != cudaSuccess)
+                    return ERROR(GPU_cudaMemcpyFailed);
+                gpuLiterals<<<count * ZSTD_GPU_GREEDY_WARPS, 256, 0, gpuMF->stream>>>(
+                    (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
+                    (unsigned*)gpuMF->d_blockMeta[buf], count,
+                    (ZSTD_GpuSequence*)gpuMF->d_hash, (GpuGreedySeg*)gpuMF->d_seg,
+                    gpuMF->d_litSeg, (unsigned*)gpuMF->d_nbSeq[buf] + ZSTD_GPU_MAX_BATCH,
+                    gpuMF->d_lit[buf], gpuMF->d_litCount[buf]);
+            }
             gpuProfRec(gpuMF, buf, 13, gpuMF->stream);
 
 
@@ -2067,7 +2184,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
          * batch's upload. */
         gpuProfRec(gpuMF, buf, 14, gpuMF->d2hStream);
         if (cudaMemcpyAsync(gpuMF->h_nbSeq[buf], gpuMF->d_nbSeq[buf],
-                            (size_t)count * 4,
+                            (size_t)(ZSTD_GPU_MAX_BATCH + count) * 4,
                             cudaMemcpyDeviceToHost, gpuMF->stream) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
         if (cudaEventRecord(gpuMF->evNbSeq[buf], gpuMF->stream) != cudaSuccess)
@@ -2080,6 +2197,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
         gpuMF->batchInfo[buf].buf = buf;
         gpuMF->batchInfo[buf].count = count;
         gpuMF->batchInfo[buf].seqBuf = seqBuf;
+        gpuMF->batchInfo[buf].hasLits = gpuMF->wantLits != 0;
         gpuMF->batchInfo[buf].seqsCopied = 0;
         gpuMF->batchInfo[buf].synced = 0;
 
@@ -2102,6 +2220,20 @@ size_t ZSTD_gpuBatch_finish(ZSTD_GpuMatchFinder* gpuMF, unsigned slot, unsigned 
     unsigned const count = gpuMF->batchInfo[slot].count;
     if (cudaEventSynchronize(gpuMF->evNbSeq[slot]) != cudaSuccess)
         return ERROR(GPU_cudaMemcpyFailed);
+    if (gpuMF->batchInfo[slot].hasLits) {
+        size_t total = 0;
+        for (unsigned i = 0; i < count; i++) {
+            unsigned const nb = gpuMF->h_nbSeq[slot][ZSTD_GPU_MAX_BATCH + i];
+            if (nb > ZSTD_GPU_BLOCKSIZE) return ERROR(GPU_allocationFailed);
+            total += nb;
+        }
+        if (total && cudaMemcpyAsync(gpuMF->h_lit[seqBuf], gpuMF->d_lit[slot], total,
+                                     cudaMemcpyDeviceToHost, gpuMF->d2hStream) != cudaSuccess)
+            return ERROR(GPU_cudaMemcpyFailed);
+        if (cudaMemcpyAsync(gpuMF->h_litCount[seqBuf], gpuMF->d_litCount[slot], (size_t)count * 256 * 4,
+                            cudaMemcpyDeviceToHost, gpuMF->d2hStream) != cudaSuccess)
+            return ERROR(GPU_cudaMemcpyFailed);
+    }
     for (unsigned i = 0; i < count; i++) {
         unsigned const nb = gpuMF->h_nbSeq[slot][i];
         if (nb > ZSTD_GPU_MAX_SEQS) return ERROR(GPU_allocationFailed);
@@ -2167,6 +2299,16 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
             if (nb > ZSTD_GPU_MAX_SEQS) return ERROR(GPU_allocationFailed);
             ZSTD_GpuSequence const* const s = gpuMF->h_seq[info->seqBuf] + (size_t)blockInBatch * ZSTD_GPU_MAX_SEQS;
             gpuMF->blockSeqs = s;
+            gpuMF->blockLits = NULL;
+            if (info->hasLits) {
+                const unsigned* const nbLits = gpuMF->h_nbSeq[slot] + ZSTD_GPU_MAX_BATCH;
+                size_t start = 0;
+                for (unsigned i = 0; i < blockInBatch; i++) start += nbLits[i];
+                gpuMF->blockNbLits = nbLits[blockInBatch];
+                gpuMF->blockLitCounts = gpuMF->h_litCount[info->seqBuf] + (size_t)blockInBatch * 256;
+                if (start + gpuMF->blockNbLits <= (size_t)gpuMF->B * ZSTD_GPU_BLOCKSIZE)
+                    gpuMF->blockLits = gpuMF->h_lit[info->seqBuf] + start;
+            }
             if (dst != NULL) {
                 if (nb > dstCapacity) return ERROR(GPU_allocationFailed);
                 for (unsigned i = 0; i < nb; i++) dst[i] = s[i];

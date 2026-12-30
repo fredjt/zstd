@@ -173,7 +173,8 @@ typedef struct {
 #define ZSRV_TAG_MF_SUBMIT     26u /* c->d : u32 slot + u32 offset + n * u32 block size ; the bytes are at
                                     * this offset of the memory. No reply : see zsrv_shared_t */
 #define ZSRV_TAG_MF_RESET_PIPE 27u /* c->d : len 0. MF_RESET without a reply */
-#define ZSRV_CAP_PIPE (1ull << 4)   /* 1 << 3 : G62's, without input buffers */
+#define ZSRV_CAP_PIPE (1ull << 5)   /* 1 << 3 : G62's, without input buffers; 1 << 4 : G63's, without literals */
+#define ZSRV_SUBMIT_LITERALS 0x100u /* G65 : with the slot : collect the literals too */
 
 typedef struct {
     uint64_t size;           /* of the memory */

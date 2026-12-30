@@ -200,10 +200,11 @@ void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF,
 
 /* Fill @seqStore from one block's GPU sequences. Touches nothing but its
  * arguments, so the encoder threads (G50) can run it concurrently. */
-void ZSTD_gpuConvertSequences(SeqStore_t* seqStore,
+int ZSTD_gpuConvertSequences(SeqStore_t* seqStore,
                               const U32 prevRep[ZSTD_REP_NUM], U32 nextRep[ZSTD_REP_NUM],
                               const ZSTD_GpuSequence* seqs, size_t nbSeq,
-                              const void* src, size_t srcSize)
+                              const void* src, size_t srcSize,
+                              const BYTE* lits, size_t nbLits)
 {
     const BYTE* const srcB = (const BYTE*) src;
     /* up to there, literals can be copied 16 bytes at a time, as in ZSTD_storeSeq() */
@@ -245,7 +246,19 @@ void ZSTD_gpuConvertSequences(SeqStore_t* seqStore,
         rep0 = off;
         rep1 = next1;
         rep2 = next2;
-        if (LIKELY((litLength <= 16) & (matchLength <= 0xFFFF) & (pos <= fastEnd))) {
+        if (lits) {
+            if (LIKELY((litLength <= 0xFFFF) & (matchLength <= 0xFFFF))) {
+                seq->offBase = offBase;
+                seq->litLength = (U16)litLength;
+                seq->mlBase = (U16)(matchLength - MINMATCH);
+                seq++;
+            } else {
+                seqStore->sequences = seq;
+                ZSTD_storeSeqOnly(seqStore, litLength, offBase, matchLength);
+                seq = seqStore->sequences;
+            }
+            lit += litLength;
+        } else if (LIKELY((litLength <= 16) & (matchLength <= 0xFFFF) & (pos <= fastEnd))) {
             ZSTD_copy16(lit, srcB + prevEnd);
             lit += litLength;
             seq->offBase = offBase;
@@ -267,7 +280,14 @@ void ZSTD_gpuConvertSequences(SeqStore_t* seqStore,
     nextRep[0] = rep0;
     nextRep[1] = rep1;
     nextRep[2] = rep2;
+    if (lits) {
+        size_t const collected = (size_t)(lit - seqStore->litStart) + (srcSize - prevEnd);
+        seqStore->litStart = (BYTE*)lits;   /* only read from here on */
+        seqStore->lit = seqStore->litStart + nbLits;
+        return collected == nbLits;
+    }
     ZSTD_storeLastLiterals_gpu(seqStore, srcB + prevEnd, srcSize - prevEnd);
+    return 1;
 }
 
 size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSize)
@@ -332,9 +352,9 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
     ht1 = gpuHostProfOn() ? gpuHostNowW() : 0;   /* G20 */
     if (gpuHostProfOn()) g_hp[1] += ht1 - ht0;
 
-    ZSTD_gpuConvertSequences(&zc->seqStore,
+    (void)ZSTD_gpuConvertSequences(&zc->seqStore,
                              zc->blockState.prevCBlock->rep, zc->blockState.nextCBlock->rep,
-                             seqs, nbSeq, src, srcSize);
+                             seqs, nbSeq, src, srcSize, NULL, 0);
     gpuHostProfEnd(ht0, ht1);
 
     free(seqs);

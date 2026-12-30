@@ -3064,7 +3064,7 @@ ZSTD_entropyCompressSeqStore_internal(
                                     &prevEntropy->huf, &nextEntropy->huf,
                                     cctxParams->cParams.strategy,
                                     ZSTD_literalsCompressionIsDisabled(cctxParams),
-                                    suspectUncompressible, bmi2);
+                                    suspectUncompressible, bmi2, seqStorePtr->litCounts);
         FORWARD_IF_ERROR(cSize, "ZSTD_compressLiterals failed");
         assert(cSize <= dstCapacity);
         op += cSize;
@@ -4272,6 +4272,7 @@ void ZSTD_deriveSeqStoreChunk(SeqStore_t* resultSeqStore,
                                      size_t startIdx, size_t endIdx)
 {
     *resultSeqStore = *originalSeqStore;
+    resultSeqStore->litCounts = NULL;
     if (startIdx > 0) {
         resultSeqStore->sequences = originalSeqStore->sequencesStart + startIdx;
         resultSeqStore->litStart += ZSTD_countSeqStoreLiteralsBytes(resultSeqStore);
@@ -4914,6 +4915,10 @@ typedef struct {
     int lastJobOfFrame;
     size_t nbSeq[ZSTD_GPU_ENC_JOB_BLOCKS];
     const ZSTD_GpuSequence* blockSeqs[ZSTD_GPU_ENC_JOB_BLOCKS];   /* in the match finder's buffers, or in seqs */
+    /* G65 : their literals and counts, if the GPU has collected them, else NULL */
+    const BYTE* blockLits[ZSTD_GPU_ENC_JOB_BLOCKS];
+    const unsigned* blockLitCounts[ZSTD_GPU_ENC_JOB_BLOCKS];
+    size_t nbLits[ZSTD_GPU_ENC_JOB_BLOCKS];
     unsigned firstBlock;         /* the match finder's index of the first block */
     ZSTD_GpuSequence* seqs;      /* [JOB_BLOCKS][MAX_NBSEQ], for the daemon's sequences */
     ZSTD_GpuSequence* merged;    /* [MAX_NBSEQ], a block's sequences with LDM's */
@@ -4942,6 +4947,7 @@ typedef struct ZSTD_GpuEncoder_s {
     const void* xxhSrc;
     size_t xxhSize;
     int xxhDone;                 /* protected by mutex */
+    POOL_ctx* xxhPool;           /* G65 : one thread, for the checksum only */
     POOL_ctx* pool;
     ZSTD_GpuEncJob* jobs;
     /* G59 : the output of the current chunk. The place of a job's blocks is known once
@@ -5117,6 +5123,7 @@ static void ZSTD_gpuEnc_free(void* gpuEnc)
     }
     if (enc->ldm) ZSTD_gpuLdm_stop(enc->ldm);
     POOL_free(enc->pool);   /* joins the threads */
+    POOL_free(enc->xxhPool);
     if (enc->cpuJobs) {
         for (u = 0; u < enc->nbJobs; u++) {
             ZSTD_freeCCtx(enc->cpuJobs[u].cctx);
@@ -5190,7 +5197,8 @@ static ZSTD_GpuEncoder* ZSTD_gpuEnc_create(unsigned nbThreads)
         ss->maxNbLit = ZSTD_BLOCKSIZE_MAX;
     }
     enc->pool = POOL_create(nbThreads, enc->nbJobs + 4);   /* + the checksum, LDM and ZSTD_gpuEnc_place() */
-    if (enc->pool == NULL) goto _failed;
+    enc->xxhPool = POOL_create(1, 1);
+    if (enc->pool == NULL || enc->xxhPool == NULL) goto _failed;
     return enc;
 _failed:
     ZSTD_gpuEnc_free(enc);
@@ -5280,6 +5288,7 @@ static size_t ZSTD_gpuEnc_encodeBlock(ZSTD_GpuEncJob* job, unsigned blockNb,
 {
     const U32 rleMaxLength = 25;   /* same estimate as ZSTD_compressBlock_internal() */
     ZSTD_blockState_t* const bs = &job->bs;
+    SeqStore_t seqStore;
     size_t cSize;
     RETURN_ERROR_IF(dstCapacity < ZSTD_blockHeaderSize + MIN_CBLOCK_SIZE + 1, dstSize_tooSmall, "");
     if (job->enc->ldm && job->enc->ldm->active) {
@@ -5290,12 +5299,21 @@ static size_t ZSTD_gpuEnc_encodeBlock(ZSTD_GpuEncJob* job, unsigned blockNb,
             job->nbSeq[blockNb] = ZSTD_gpuLdm_merge(job->merged, job->blockSeqs[blockNb], job->nbSeq[blockNb],
                                                     piece, blockStart, srcSize);
             job->blockSeqs[blockNb] = job->merged;
+            job->blockLits[blockNb] = NULL;   /* there are fewer now */
         }
     }
-    ZSTD_gpuConvertSequences(&job->seqStore, bs->prevCBlock->rep, bs->nextCBlock->rep,
-                             job->blockSeqs[blockNb], job->nbSeq[blockNb],
-                             src, srcSize);
-    cSize = ZSTD_entropyCompressSeqStore(&job->seqStore,
+    seqStore = job->seqStore;   /* it may refer to literals elsewhere */
+    if (!ZSTD_gpuConvertSequences(&seqStore, bs->prevCBlock->rep, bs->nextCBlock->rep,
+                                  job->blockSeqs[blockNb], job->nbSeq[blockNb],
+                                  src, srcSize, job->blockLits[blockNb], job->nbLits[blockNb])) {
+        assert(0);
+        seqStore = job->seqStore;
+        job->blockLits[blockNb] = NULL;
+        (void)ZSTD_gpuConvertSequences(&seqStore, bs->prevCBlock->rep, bs->nextCBlock->rep,
+                                       job->blockSeqs[blockNb], job->nbSeq[blockNb], src, srcSize, NULL, 0);
+    }
+    seqStore.litCounts = job->blockLits[blockNb] ? job->blockLitCounts[blockNb] : NULL;
+    cSize = ZSTD_entropyCompressSeqStore(&seqStore,
                 &bs->prevCBlock->entropy, &bs->nextCBlock->entropy,
                 job->params,
                 dst + ZSTD_blockHeaderSize, dstCapacity - ZSTD_blockHeaderSize,
@@ -5398,7 +5416,7 @@ static void ZSTD_gpuEnc_startChecksum(ZSTD_GpuEncoder* enc, ZSTD_CCtx* cctx,
     enc->xxhSize = srcSize;
     enc->xxhDone = 0;
     *checksumPending = 0;
-    POOL_add(enc->pool, ZSTD_gpuEnc_runChecksum, enc);
+    POOL_add(enc->xxhPool, ZSTD_gpuEnc_runChecksum, enc);
 }
 
 static void ZSTD_gpuEnc_waitChecksum(ZSTD_GpuEncoder* enc)
@@ -5729,6 +5747,14 @@ static void ZSTD_gpuEnc_updateWindow(ZSTD_CCtx* cctx, const BYTE* ip, size_t siz
     }
 }
 
+/* G65 : should the GPU collect the literals ? See ZSTD_gpuBatch_submit(). */
+static int ZSTD_gpuEnc_litMode(const ZSTD_GpuEncoder* enc)
+{
+    const char* const env = getenv("ZSTD_GPU_LITERALS");
+    if (enc->ldm && enc->ldm->active) return 0;   /* it changes the sequences */
+    return (env != NULL && (env[0] == '0' || env[0] == '1')) ? env[0] - '0' : 2;
+}
+
 /* Start job number @nb with the next blocks of [src, src + srcSize), whose sequences the
  * GPU delivers in order. If it fails, *gpuFailed is set, and the job is shorter.
  * @return : the input it covers, 0 if there is no job. */
@@ -5760,6 +5786,9 @@ static size_t ZSTD_gpuEnc_postJob(ZSTD_CCtx* cctx, ZSTD_GpuEncoder* enc, unsigne
         nbSeq = ZSTD_gpuChunk_processBlock(mf, copyTo, ZSTD_GPU_ENC_MAX_NBSEQ);
         if (ZSTD_isError(nbSeq)) { *gpuFailed = nbSeq; break; }
         job->blockSeqs[nbBlocks] = copyTo ? copyTo : mf->blockSeqs;
+        job->blockLits[nbBlocks] = copyTo ? NULL : mf->blockLits;
+        job->blockLitCounts[nbBlocks] = mf->blockLitCounts;
+        job->nbLits[nbBlocks] = mf->blockNbLits;
         job->nbSeq[nbBlocks++] = nbSeq;
         size += MIN(srcSize - size, ZSTD_BLOCKSIZE_MAX);
     }
@@ -5822,6 +5851,7 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
     enc->earlyJobs = 0;
     enc->earlyBytes = 0;
     enc->earlyErr = 0;
+    mf->litMode = ZSTD_gpuEnc_litMode(enc);
     ZSTD_gpuEnc_updateWindow(cctx, src, pos);
     ZSTD_pthread_mutex_lock(&enc->mutex);
     enc->out = dst;

@@ -1299,3 +1299,39 @@ Verified on the 3070 and 3060 : the checks of G63; 6 new cells in the suite; sta
 sharing and leaving, 6 clients at once without a daemon, clients interrupted while they
 start one, daemons killed, a wrong or missing program, no GPU, clients that arrive just as
 the daemon leaves.
+
+## G65 : less work for the encoder threads (2026-12-30)
+
+Through the server, up to ~4 threads the encoder threads are the limit on the 3070, and
+with 2 on the 3060 too.
+
+- The frame checksum has a thread of its own (it took ~7% of the encoder threads' time).
+  Like the threads that read and write, it comes on top of -T#.
+- The GPU collects the literals - the bytes that no match covers - and counts them. The
+  encoder threads no longer have to pick them out of the input, and the Huffman coder
+  gets its statistics for free (~20% of their work). This takes the GPU ~5% longer, so it
+  only happens while the GPU is ahead of them, batch by batch : when a batch is
+  submitted and the next one due is finished already. The frames are the same with and
+  without. ZSTD_GPU_LITERALS=0 or 1 forces it. Not with --long, which changes the
+  sequences on the host.
+
+CLI wall, runs interleaved, output to memory, median of 5 or 6 (1 GB : 3). Same frames as G64.
+
+| | G64, server | **G65, server** | G64, no server | G65, no server |
+|---|---|---|---|---|
+| 3070, lib -3 -T2 | 286 ms | **223 ms** | 484 ms | **431 ms** |
+| 3070, lib -1 -T4 | 164 ms | **144 ms** | 303 ms | 297 ms |
+| 3070, lib -3 -T4 | 162 ms | **153 ms** | 327 ms | 327 ms |
+| 3070, share -3 -T4 | 159 ms | 155 ms | 342 ms | 354 ms |
+| 3070, first 64 MB, -3 -T4 | 57 ms | **52 ms** | 175 ms | 166 ms |
+| 3070, 1 GB -3 -T4 | 578 ms | **545 ms** | 746 ms | 734 ms |
+| 3070, lib -3 -T8 | 141 ms | 141 ms | 328 ms | 329 ms |
+| 3060, lib -3 -T2 | 292 ms | **252 ms** | 497 ms | 485 ms |
+| 3060, lib -3 -T4 | 244 ms | 245 ms | 400 ms | 400 ms |
+
+A client of G62 to G64 with this daemon, or the reverse, uses the slow protocol of G43 :
+restart the daemon after an update (one started by ZSTD_GPU_SERVER=auto leaves by itself).
+
+Verified on the 3070 and 3060 : the checks of G64, on the 3060 with the literals always
+collected; frames byte-identical to G64's in 2061 edge cases per GPU; the CPU's own output
+unchanged at levels 1 to 19.

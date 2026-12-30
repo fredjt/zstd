@@ -583,6 +583,8 @@ static int zsrv_pipe_submit(zsrv_session_t* S, const unsigned char* payload, uin
     if (!S->attached || length % sizeof(uint32_t) || length < 3 * sizeof(uint32_t) || length > sizeof(msg)) return ZSRV_EPROTOCOL;
     memcpy(msg, payload, (size_t)length);
     count = (unsigned)(length / sizeof(uint32_t)) - 2;
+    g_mf->litMode = (msg[0] & ZSRV_SUBMIT_LITERALS) != 0;
+    msg[0] &= ~ZSRV_SUBMIT_LITERALS;
     if (msg[0] != g_mf->batchBuf || count > g_mf->B) return ZSRV_EPROTOCOL;
     for (u = 0; u < count; u++) if (msg[2 + u] > ZSRV_PIPE_BLOCK) return ZSRV_EPROTOCOL;
     if (msg[1] > g_mf->h_blockSize - (size_t)count * ZSRV_PIPE_BLOCK) return ZSRV_EPROTOCOL;

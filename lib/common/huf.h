@@ -117,7 +117,12 @@ typedef enum {
     /**
      * If set: Use APX optimized loops if applicable
      */
-    HUF_flags_apxf = (1 << 7)
+    HUF_flags_apxf = (1 << 7),
+    /**
+     * Compression only, for the GPU match finder.
+     * The workspace begins with the counts of @src : see HUF_presetCounts().
+     */
+    HUF_flags_countsPreset = (1 << 8)
 } HUF_flags_e;
 
 
@@ -151,6 +156,11 @@ typedef enum {
    HUF_repeat_check, /**< Can use the previous table but it must be checked. Note : The previous table must have been constructed by HUF_compress{1, 4}X_repeat */
    HUF_repeat_valid  /**< Can use the previous table and it is assumed to be valid */
  } HUF_repeat;
+
+/** HUF_presetCounts() :
+ *  Put the number of occurrences of each of the 256 byte values into @workSpace, for the next
+ *  HUF_compress4X_repeat() or HUF_compress1X_repeat() with it and HUF_flags_countsPreset. */
+void HUF_presetCounts(void* workSpace, size_t wkspSize, const unsigned* counts);
 
 /** HUF_compress4X_repeat() :
  *  Same as HUF_compress4X_wksp(), but considers using hufTable if *repeat != HUF_repeat_none.

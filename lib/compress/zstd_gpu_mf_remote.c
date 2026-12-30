@@ -576,7 +576,7 @@ size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf)
     unsigned const slot = gpuMF->batchBuf;
     const unsigned char* const bytes = gpuMF->batchDirect ? gpuMF->batchDirect : (const unsigned char*)gpuMF->h_staging[slot];
     unsigned u;
-    msg[0] = slot;
+    msg[0] = slot | (gpuMF->wantLits ? ZSRV_SUBMIT_LITERALS : 0);
     msg[1] = (uint32_t)(bytes - (const unsigned char*)pipe->map);
     for (u = 0; u < gpuMF->batchCount; u++) msg[2 + u] = gpuMF->batchSize[u];
     if (remote_send(pipe->fd, ZSRV_TAG_MF_SUBMIT, msg, (2 + (uint64_t)gpuMF->batchCount) * sizeof(msg[0])))
@@ -584,6 +584,13 @@ size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf)
     *seqBuf = pipe->submitted % gpuMF->nbSeqBufs;
     pipe->slotBatch[slot] = ++pipe->submitted;
     return 0;
+}
+
+int ZSTD_gpuMfRemote_pipeIsDone(const ZSTD_GpuMatchFinder* gpuMF, unsigned slot)
+{
+    const ZSTD_GpuRemotePipe* const pipe = gpuMF->remotePipe;
+    uint32_t const target = pipe->slotBatch[slot];
+    return target == 0 || (int32_t)(__atomic_load_n(&pipe->shared->finished, __ATOMIC_ACQUIRE) - target) >= 0;
 }
 
 size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot)
@@ -648,6 +655,7 @@ void ZSTD_gpuMfRemote_returnInput(void) { }
 static int remote_attach(ZSTD_GpuMatchFinder* gpuMF, int fd) { (void)gpuMF; (void)fd; return 0; }
 size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf) { (void)gpuMF; (void)seqBuf; return ERROR(GPU_serverUnreachable); }
 size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot) { (void)gpuMF; (void)slot; return ERROR(GPU_serverUnreachable); }
+int ZSTD_gpuMfRemote_pipeIsDone(const ZSTD_GpuMatchFinder* gpuMF, unsigned slot) { (void)gpuMF; (void)slot; return 0; }
 size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF) { (void)gpuMF; return ERROR(GPU_serverUnreachable); }
 static void remote_detach(ZSTD_GpuRemotePipe* pipe) { free(pipe); }
 #endif
