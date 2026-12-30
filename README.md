@@ -331,9 +331,10 @@ dictionaries or LZDM); levels 1-5 only - the device kernels implement the
 `fast`, `dfast` and `greedy` strategies, while level 6+ (`lazy`/`bt`) stays
 on the CPU; one GPU context per process. Speed depends on the data and the
 machine. On real files (RTX 3070, 4 threads), `--gpu -3` takes about 30% less
-time than the CPU at 256 MB and half as long at 1 GB, for 1-7% larger output.
-`-1` only gains on larger files (37% at 1 GB). With 8 threads the CPU is faster
-at 256 MB, and slower at 1 GB. See G51 to G53 in `doc/perf_results.md`.
+time than the CPU at 256 MB and half as long at 1 GB, for output between 0.3%
+smaller and 2% larger. `-1` gives 0.3-1.6% smaller output than the CPU, and is
+faster on larger files (about 30% at 1 GB). See G51 to G54 in
+`doc/perf_results.md`.
 
 ## Testing
 

@@ -21,6 +21,10 @@
  *   the encoder threads read the sequences straight from the GPU's transfer
  *   buffers, which are reused a few batches later (G53).
  *
+ * - Data made of short copies, often at the same distance as the one before :
+ *   the choice between a repeat offset and a candidate (G54), in all the
+ *   positions relative to the greedy's rows, windows and segments.
+ *
  * Exit status : the number of bad frames. */
 
 #define ZSTD_STATIC_LINKING_ONLY
@@ -78,6 +82,21 @@ static size_t compressPieces(ZSTD_CCtx* cctx, char* dst, size_t cap,
         pos += in.pos;
         out += o.pos;
         if (last && r == 0) return out;
+    }
+}
+
+static size_t rnd(size_t n) { return (((size_t)rand() << 12) ^ (size_t)rand()) % n; }
+
+static void genRepeats(char* buf, size_t size)
+{
+    static const size_t lengths[] = { 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 64, 200, 300, 4096 };
+    static const size_t literals[] = { 0, 0, 1, 1, 2, 3, 5, 12, 40 };
+    size_t pos = 0, dist = 77, n;
+    while (pos < 4096) buf[pos++] = (char)rand();
+    while (pos < size) {
+        if (rnd(10) >= 6) dist = 1 + (rnd(3) ? rnd(pos < 1000000 ? pos : 1000000) : rnd(8));
+        for (n = lengths[rnd(20)]; n && pos < size; n--, pos++) buf[pos] = buf[pos - dist];
+        for (n = literals[rnd(9)]; n && pos < size; n--) buf[pos++] = (char)rand();
     }
 }
 
@@ -142,6 +161,23 @@ int main(void)
                 fprintf(stderr, "bad frame : threads %d, pieces up to %u\n", threads, (unsigned)maxPiece[i % 3]);
                 bad++;
             }
+        }
+        ZSTD_freeCCtx(cctx);
+    }
+
+    for (i = 0; i < 12; i++) {
+        static const int lv[] = { 1, 3, 5 };
+        size_t const srcSize = SRC_SIZE / 4 - i * 4099;
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        size_t cSize;
+        if (!cctx) return 100;
+        genRepeats(src, srcSize);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, (i & 1) ? 4 : 1);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, lv[i % 3]);
+        cSize = ZSTD_compress2(cctx, dst, cap, src, srcSize);
+        if (ZSTD_isError(cSize) || !decodes(dst, cSize, src, srcSize, NULL, 0)) {
+            fprintf(stderr, "bad frame : repeats, level %d\n", lv[i % 3]);
+            bad++;
         }
         ZSTD_freeCCtx(cctx);
     }

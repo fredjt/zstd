@@ -217,6 +217,7 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned*      d_seq[ZSTD_GPU_DEPTH];          /**< final sequences [B][MAX_SEQS] x 12 B (one slot per pipeline depth: the greedy of a later batch must not overwrite a batch whose D2H is still in flight) */
     unsigned*      d_nbSeq[ZSTD_GPU_DEPTH];        /**< per-block sequence count [B] (per slot, same reason) */
     unsigned*      d_nbCand;          /**< per-block candidate count [B] (0 => no match) */
+    void*          d_seg;             /**< G54 : per-segment results of the greedy walk [B][GREEDY_WARPS] */
     unsigned*      d_blockMeta[ZSTD_GPU_DEPTH];    /**< per-block (absStart, size) [B][2], one slot per pipeline depth (G25/G26 : the next batch's meta H2D must not overwrite the one a live batch's kernels read) */
 
     unsigned char* h_staging[ZSTD_GPU_DEPTH];      /**< pinned H2D staging (one slot per pipeline depth) */
@@ -293,6 +294,7 @@ struct ZSTD_GpuMatchFinder_s {
     void* d_digitStart;
     void* d_cand;
     void* d_nbCand;
+    void* d_seg;
     void* h_staging[ZSTD_GPU_DEPTH];
     void* h_nbSeq[ZSTD_GPU_DEPTH];
     void* h_seq[ZSTD_GPU_DEPTH];

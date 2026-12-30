@@ -76,6 +76,9 @@
 #define ZSTD_GPU_CAND_BACK      8u                       /* bytes measured backward */
 #define ZSTD_GPU_CAND_OFFBITS   21u
 #define ZSTD_GPU_CAND_FWDBITS   5u
+/* G54 : how the greedy chooses. */
+#define ZSTD_GPU_LAZY           2u                       /* positions after a match that may beat it */
+#define ZSTD_GPU_REP_MIN        4u                       /* shortest match at the previous offset */
 #define ZSTD_GPU_WINDOW_PAD     64u                      /* readable bytes after the device window */
 #define ZSTD_GPU_THREADS        256u                     /* threads per CUDA block */
 /* G36 : "fat" radix CUDA blocks. The radix pipeline's position kernels
@@ -94,8 +97,9 @@
 #define ZSTD_GPU_RADIX_POS      (ZSTD_GPU_THREADS * ZSTD_GPU_RADIX_E)  /* 1024 */
 /* G49 : the greedy splits each frame block into one segment per warp and
  * parses the segments in parallel, so the walk's dependent-load chain is
- * ZSTD_GPU_GREEDY_WARPS times shorter. */
-#define ZSTD_GPU_GREEDY_THREADS 512u
+ * ZSTD_GPU_GREEDY_WARPS times shorter. 32 segments of 4 KB (G54; G50 : 16)
+ * cost ~0.05% of size. At most 32 : the stitch has one warp per segment. */
+#define ZSTD_GPU_GREEDY_THREADS 1024u
 #define ZSTD_GPU_GREEDY_WARPS   (ZSTD_GPU_GREEDY_THREADS / 32u)
 #define ZSTD_GPU_GREEDY_SEG     (ZSTD_GPU_BLOCKSIZE / ZSTD_GPU_GREEDY_WARPS)   /* bytes per segment */
 #define ZSTD_GPU_GREEDY_SEGSEQS (ZSTD_GPU_MAX_SEQS / ZSTD_GPU_GREEDY_WARPS)    /* sequences per segment, max */
@@ -126,6 +130,23 @@ __device__ __forceinline__ unsigned gpuRead32(const unsigned char* p)
     unsigned v;
     memcpy(&v, p, 4);
     return v;
+}
+
+/* Equal bytes at a and q, up to ZSTD_GPU_CAND_FWD; u : the 8 bytes at a. */
+__device__ __forceinline__ unsigned gpuMeasure(const unsigned char* a, unsigned long long u, const unsigned char* q)
+{
+    unsigned long long const d0 = u ^ gpuRead64(q);
+    if (d0) return (unsigned)(__ffsll((long long)d0) - 1) >> 3;
+    unsigned long long const d1 = gpuRead64(a + 8) ^ gpuRead64(q + 8);
+    unsigned long long const d2 = gpuRead64(a + 16) ^ gpuRead64(q + 16);
+    return d1 ? 8u + ((unsigned)(__ffsll((long long)d1) - 1) >> 3)
+         : d2 ? 16u + ((unsigned)(__ffsll((long long)d2) - 1) >> 3)
+         : ZSTD_GPU_CAND_FWD;
+}
+/* What a match saves, in units of 1/4 byte, like the lazy CPU strategies. */
+__device__ __forceinline__ int gpuGain(unsigned len, unsigned off)
+{
+    return (int)(len * 4u) - (int)(31u - (unsigned)__clz(off));
 }
 
 /* The CPU's exact fingerprint hash (zstd_compress_internal.h ZSTD_hashPtr),
@@ -575,6 +596,7 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
                           const unsigned* __restrict__ d_table,
                           unsigned B, unsigned windowSize,
                           unsigned totalPos,
+                          unsigned nbTries,
                           unsigned* __restrict__ d_cand,
                           unsigned* __restrict__ d_nbCand)
 {
@@ -611,80 +633,48 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
         unsigned long long const u = gpuRead64(d_window + (a - winBase));
         unsigned const h = gpuHashU64(u, hashLog, mls);
 
-        /* In-batch predecessor: the previous element of the row (j-1). With
-         * the G27 stable radix the row is in position order, so this is
-         * exactly the closest previous same-hash position; the same-hash and
-         * absPos tests are kept as guards (they cannot fail on sorted rows).
-         * Position 0 is a valid absolute position, so track validity
-         * separately. */
-        unsigned q1 = 0; int hasQ1 = 0;
+        /* G54 : the candidates are the @nbTries previous elements of the row
+         * (j-1, j-2, ...; with the G27 stable radix the row is in position
+         * order, so these are the closest previous same-hash positions of the
+         * batch), then the latest one before the batch, from the table. The one
+         * that saves most wins, a tie goes to the closest. The search stops at
+         * the first one that reaches the measuring limit. */
+        unsigned const aOff = a - winBase;
+        const unsigned char* const ap = d_window + aOff;
+        unsigned qc = 0, fwd = 0, back = 0;
+        int gain = -1000;
         {
             /* G31 : the sorted index = the composition of every pass's
-             * input-order permutation : j = permC[permB[permA[t]]], dropping
-             * the tail for fewer passes (single pass : j = permA[t]). Each
-             * perm array is stored by its own scatter's threads in INPUT
-             * order, so every store is coalesced; only permA[t] is a
-             * sequential read here - the rest are random 4-byte reads. */
+             * input-order permutation. */
             unsigned j = d_permA[t];
             if (nPasses > 1) j = d_permB[j];
             if (nPasses > 2) j = d_permC[j];
-            if (j > 0) {
-                unsigned long long const prev = d_sorted[j - 1];
-                unsigned const prevAbs = (unsigned)(prev >> 32);
-                if ((unsigned)prev == h && prevAbs < a) {
-                    q1 = prevAbs;
-                    hasQ1 = 1;
-                }
+            for (unsigned k = 1; k <= nbTries && j >= k; k++) {
+                unsigned long long const prev = d_sorted[j - k];
+                unsigned const q = (unsigned)(prev >> 32);
+                if ((unsigned)prev != h || q >= a) break;
+                if (a - q > windowSize) break;
+                unsigned const f = gpuMeasure(ap, u, d_window + (q - winBase));
+                if (f >= ZSTD_GPU_MIN_MATCH && gpuGain(f, a - q) > gain) { gain = gpuGain(f, a - q); fwd = f; qc = q; }
+                if (fwd >= ZSTD_GPU_CAND_FWD) break;
             }
         }
-        /* Pre-batch table entry (latest same-hash position before the batch),
-         * stored as pos+1 with 0 meaning empty. */
-        unsigned q2 = 0; int hasQ2 = 0;
-        if (d_table[h] != 0) { q2 = d_table[h] - 1; hasQ2 = 1; }
-
-        /* Candidate = the max of the valid entries (both are < a). */
-        unsigned qc = 0; int hasQ = 0;
-        if (hasQ1) { qc = q1; hasQ = 1; }
-        if (hasQ2 && (!hasQ1 || q2 > qc)) { qc = q2; hasQ = 1; }
-
-        int pass = hasQ;
-        unsigned fwd = 0, back = 0;   /* G53 : measured lengths */
-        if (pass) {
-            /* Window-age check (G12.2): skip candidates older than the window
-             * before touching the data. */
-            pass = (a - qc <= windowSize);
+        if (fwd < ZSTD_GPU_CAND_FWD && d_table[h] != 0) {   /* pos+1, 0 : empty */
+            unsigned const q = d_table[h] - 1;
+            if (a - q <= windowSize) {
+                unsigned const f = gpuMeasure(ap, u, d_window + (q - winBase));
+                if (f >= ZSTD_GPU_MIN_MATCH && gpuGain(f, a - q) > gain) { fwd = f; qc = q; }
+            }
         }
-        if (pass) {
-            unsigned char const* const qp = d_window + (qc - winBase);
-            /* Prefilter (G12.1, G48): two 64-bit loads at the candidate head,
-             * of which the first ZSTD_GPU_MIN_MATCH bytes must be equal.
-             * Valid positions always have 8 bytes left in the block (nValid =
-             * size-7), so the read stays inside the block. The greedy finds
-             * the full length. */
-            unsigned long long const diff = u ^ gpuRead64(qp);   /* G41 : u is the position's own window word */
-            pass = ((diff << (64 - 8*ZSTD_GPU_MIN_MATCH)) == 0);
-            if (pass) {
-                unsigned const aOff = a - winBase;
-                unsigned const qOff = qc - winBase;
-                const unsigned char* const ap = d_window + aOff;
-                /* Forward. This may run into the data after the block, or past
-                 * the batch : the greedy clips the length. */
-                if (diff) {
-                    fwd = (unsigned)(__ffsll((long long)diff) - 1) >> 3;
-                } else {
-                    unsigned long long const d1 = gpuRead64(ap + 8) ^ gpuRead64(qp + 8);
-                    unsigned long long const d2 = gpuRead64(ap + 16) ^ gpuRead64(qp + 16);
-                    fwd = d1 ? 8u + ((unsigned)(__ffsll((long long)d1) - 1) >> 3)
-                        : d2 ? 16u + ((unsigned)(__ffsll((long long)d2) - 1) >> 3)
-                        : ZSTD_GPU_CAND_FWD;
-                }
-                /* Backward, within the device window. */
-                if (qOff >= 8) {
-                    unsigned long long const db = gpuRead64(ap - 8) ^ gpuRead64(qp - 8);
-                    back = db ? (unsigned)__clzll((long long)db) >> 3 : ZSTD_GPU_CAND_BACK;
-                } else {
-                    while (back < qOff && ap[-1 - (int)back] == qp[-1 - (int)back]) back++;
-                }
+        int const pass = (fwd != 0);
+        if (pass) {   /* backward, within the device window */
+            unsigned const qOff = qc - winBase;
+            const unsigned char* const qp = d_window + qOff;
+            if (qOff >= 8) {
+                unsigned long long const db = gpuRead64(ap - 8) ^ gpuRead64(qp - 8);
+                back = db ? (unsigned)__clzll((long long)db) >> 3 : ZSTD_GPU_CAND_BACK;
+            } else {
+                while (back < qOff && ap[-1 - (int)back] == qp[-1 - (int)back]) back++;
             }
         }
         /* G37 : one word (the offset) per position, not the old (offset, cap)
@@ -784,43 +774,45 @@ __global__ void gpuInsert(unsigned totalPos,
 /* Device greedy (G18.1; G47 warp-level walk; G49 segmented) : one CUDA block
  * per frame block, one warp per ZSTD_GPU_GREEDY_SEG-byte segment of it.
  *
- * Walk : each warp parses its own segment greedily, in position order. It
- * tests 32 candidate slots per step, extends the first candidate backward over
- * the pending literals and forward 256 bytes per step, emits the match and
- * jumps past it. Only warp-level primitives are used. Matches are clipped at
- * the segment's end, so the segments never overlap; a match's source may lie
- * anywhere before it, as always.
+ * Walk (gpuGreedyWalk, one CUDA block per segment) : each warp parses its own
+ * segment, in position order. The search has measured the candidates, so most
+ * decisions only need the candidate words, 128 of which are loaded at once.
+ * G54 : like the CPU's strategies, it prefers what is cheap to encode :
+ * - a match at the previous offset (a repcode), tested in the data for the 32
+ *   positions around the current one, if it comes first and saves as much ;
+ * - a candidate up to ZSTD_GPU_LAZY positions later that saves clearly more.
+ * Matches are clipped at the segment's end, so the segments never overlap; a
+ * match's source may lie anywhere before it, as always.
  *
- * Stitch : when a segment starts with a match that continues the previous
+ * Stitch (gpuGreedyStitch, one CUDA block per frame block) : when a segment starts with a match that continues the previous
  * one (adjacent, same offset - a match clipped at the boundary), the two are
  * merged, across any number of segments. The per-segment lists (d_tmp) are
  * then copied into one contiguous list per frame block (d_seq), which is what
  * the host reads. A match that is clipped and not continued costs at most one
  * extra sequence per boundary.
  * ======================================================================== */
-__global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned winBase,
+/* What the stitch needs to know about a segment. */
+typedef struct {
+    unsigned count;                /* sequences found */
+    ZSTD_GpuSequence first, last;
+} GpuGreedySeg;
+
+__global__ void gpuGreedyWalk(const unsigned char* __restrict__ d_window, unsigned winBase,
                           const unsigned* __restrict__ d_blockMeta, unsigned B,
                           const unsigned* __restrict__ d_cand,
                           const unsigned* __restrict__ d_nbCand,
                           ZSTD_GpuSequence* __restrict__ d_tmp,
-                          ZSTD_GpuSequence* __restrict__ d_seq,
-                          unsigned* __restrict__ d_nbSeq)
+                          GpuGreedySeg* __restrict__ d_seg)
 {
-    unsigned const i = blockIdx.x;   /* frame block */
+    unsigned const gw = blockIdx.x;                  /* segment, over the batch */
+    unsigned const i = gw / ZSTD_GPU_GREEDY_WARPS;   /* frame block */
     if (i >= B) return;
-    __shared__ unsigned s_count[ZSTD_GPU_GREEDY_WARPS];            /* sequences found per segment */
-    __shared__ ZSTD_GpuSequence s_first[ZSTD_GPU_GREEDY_WARPS];
-    __shared__ ZSTD_GpuSequence s_last[ZSTD_GPU_GREEDY_WARPS];
-    __shared__ unsigned s_skip[ZSTD_GPU_GREEDY_WARPS];             /* 1 : first sequence merged away */
-    __shared__ unsigned s_dst[ZSTD_GPU_GREEDY_WARPS];              /* output index of the first kept one */
-    __shared__ unsigned s_fixIdx[ZSTD_GPU_GREEDY_WARPS];           /* merged sequence to patch ... */
-    __shared__ unsigned s_fixLen[ZSTD_GPU_GREEDY_WARPS];           /* ... and its final length (0 : none) */
-    if (d_nbCand[i] == 0) { if (threadIdx.x == 0) d_nbSeq[i] = 0; return; }
+    if (d_nbCand[i] == 0) { if (threadIdx.x == 0) d_seg[gw].count = 0; return; }
 
     unsigned const size = d_blockMeta[i*2+1];
     unsigned const absStart = d_blockMeta[i*2];
-    unsigned const w = threadIdx.x >> 5;
-    unsigned const lane = threadIdx.x & 31u;
+    unsigned const w = gw % ZSTD_GPU_GREEDY_WARPS;
+    unsigned const lane = threadIdx.x;
     unsigned const segStart = w * ZSTD_GPU_GREEDY_SEG;
     unsigned const segEnd = (segStart + ZSTD_GPU_GREEDY_SEG < size) ? segStart + ZSTD_GPU_GREEDY_SEG : size;
     ZSTD_GpuSequence* const tmp = d_tmp + ((size_t)i * ZSTD_GPU_MAX_SEQS + w * ZSTD_GPU_GREEDY_SEGSEQS);
@@ -837,27 +829,86 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
         unsigned const endA = (segEnd >= ZSTD_GPU_MIN_MATCH) ? segEnd - ZSTD_GPU_MIN_MATCH + 1 : 0;
         unsigned const endB = (size >= ZSTD_GPU_MATCH_CAP) ? size - ZSTD_GPU_MATCH_CAP + 1 : 0;
         unsigned const slotEnd = (endA < endB) ? endA : endB;   /* slots in [pib, slotEnd) are valid */
+        unsigned lastOff = 0;         /* offset of the previous match, 0 : none yet */
+        #define CAND_AT(pos_) __shfl_sync(0xFFFFFFFFu, c[((pos_) - win) >> 5], (pos_) & 31u)
+        #define CAND_OFF(cand_) ((cand_) & ((1u << ZSTD_GPU_CAND_OFFBITS) - 1u))
+        #define CAND_LEN(cand_) (((cand_) >> ZSTD_GPU_CAND_OFFBITS) & ((1u << ZSTD_GPU_CAND_FWDBITS) - 1u))
         while (pib < slotEnd) {
-            /* G53 : the candidates of 128 positions at once, 4 per lane. */
+            /* G53 : the candidates of 128 positions at once, 4 rows of 32. */
             unsigned const win = pib & ~127u;
             unsigned c[4], m[4];
+            unsigned repLen = 0, repMask = 0, repOff = 0, repRow = 4;   /* what the last repcode test found, and where */
             for (unsigned r = 0; r < 4; r++) {
                 unsigned const slot = win + r*32 + lane;
                 c[r] = (slot < slotEnd) ? cands[slot] : 0u;
             }
             for (unsigned r = 0; r < 4; r++) m[r] = __ballot_sync(0xFFFFFFFFu, c[r] != 0);
             while (pib < win + 128) {
-                unsigned r = (pib - win) >> 5;
-                unsigned mask = m[r] & (0xFFFFFFFFu << (pib & 31u));
-                while (mask == 0 && ++r < 4) mask = m[r];
-                if (mask == 0) { pib = win + 128; break; }
-                unsigned const src = (unsigned)__ffs(mask) - 1u;
-                unsigned const cv = (r == 0) ? c[0] : (r == 1) ? c[1] : (r == 2) ? c[2] : c[3];
-                unsigned const cand = __shfl_sync(0xFFFFFFFFu, cv, src);
-                unsigned const off = cand & ((1u << ZSTD_GPU_CAND_OFFBITS) - 1u);
-                unsigned len = (cand >> ZSTD_GPU_CAND_OFFBITS) & ((1u << ZSTD_GPU_CAND_FWDBITS) - 1u);
-                unsigned back = cand >> (ZSTD_GPU_CAND_OFFBITS + ZSTD_GPU_CAND_FWDBITS);
-                pib = win + r*32 + src;
+                unsigned const row = (pib - win) >> 5;
+                unsigned const from = 0xFFFFFFFFu << (pib & 31u);
+                unsigned mask = m[row] & from;
+                unsigned rmask = 0;
+                unsigned pos, off, len, back = 0, extend;
+                int useRep = 0;
+                if (lastOff) {
+                    if (repOff != lastOff || repRow != row) {
+                        unsigned const slot = win + row*32 + lane;
+                        unsigned const o = absStart + slot - winBase;
+                        repLen = 0;
+                        if (slot < slotEnd && slot + 8 <= segEnd && o >= lastOff) {
+                            unsigned long long const d = gpuRead64(d_window + o) ^ gpuRead64(d_window + o - lastOff);
+                            repLen = d ? (unsigned)(__ffsll((long long)d) - 1) >> 3 : 8u;
+                        }
+                        repMask = __ballot_sync(0xFFFFFFFFu, repLen >= ZSTD_GPU_REP_MIN);
+                        repOff = lastOff;
+                        repRow = row;
+                    }
+                    rmask = repMask & from;
+                }
+                if (mask == 0 && rmask == 0) { pib = win + (row + 1) * 32; continue; }
+                if (rmask) {
+                    unsigned const rpos = (unsigned)__ffs(rmask) - 1u;
+                    unsigned const cpos = mask ? (unsigned)__ffs(mask) - 1u : 32u;
+                    if (rpos <= cpos) {
+                        unsigned const rl = __shfl_sync(0xFFFFFFFFu, repLen, rpos);
+                        useRep = (mask == 0) || (rpos + rl <= cpos);
+                        if (!useRep) {
+                            /* 8 : measured no further, probably longer */
+                            unsigned const cand = CAND_AT(win + row*32 + cpos);
+                            useRep = (int)(rl * 4u) + 2 + (rl == 8 ? 8 : 0) >= gpuGain(CAND_LEN(cand), CAND_OFF(cand));
+                        }
+                        if (useRep) {
+                            pos = win + row*32 + rpos;
+                            off = lastOff;
+                            len = rl;
+                            extend = (rl == 8);
+                        }
+                    }
+                }
+                if (!useRep) {
+                    unsigned cand;
+                    pos = win + row*32 + (unsigned)__ffs(mask) - 1u;
+                    cand = CAND_AT(pos);
+                    off = CAND_OFF(cand);
+                    len = CAND_LEN(cand);
+                    /* The margins are those of the CPU's lazy strategies. */
+                    for (unsigned d = 1; d <= ZSTD_GPU_LAZY && len < ZSTD_GPU_CAND_FWD && pos + d < win + 128; ) {
+                        unsigned const next = CAND_AT(pos + d);
+                        if (next && gpuGain(CAND_LEN(next), CAND_OFF(next)) > gpuGain(len, off) + (d == 1 ? 4 : 7)) {
+                            pos += d;
+                            cand = next;
+                            off = CAND_OFF(cand);
+                            len = CAND_LEN(cand);
+                            d = 1;
+                        } else {
+                            d++;
+                        }
+                    }
+                    back = cand >> (ZSTD_GPU_CAND_OFFBITS + ZSTD_GPU_CAND_FWDBITS);
+                    extend = (len == ZSTD_GPU_CAND_FWD);
+                }
+                pib = pos;
+                lastOff = off;
 
                 unsigned const maxLen = segEnd - pib;
                 unsigned const maxBack = pib - anchor;
@@ -874,7 +925,7 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
                     back = stopMask ? (unsigned)__ffs(stopMask) - 1u : 32u;
                 }
                 /* Forward : lane l checks the 8 bytes at len + 8*l. */
-                if (len >= ZSTD_GPU_CAND_FWD) while (len < maxLen) {
+                if (extend) while (len < maxLen) {
                     unsigned end = len + lane*8;
                     unsigned mismatch = 0;
                     if (end + 8 <= maxLen) {
@@ -901,15 +952,43 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
                     sq.offset = off;
                     sq.matchLength = len + back;
                     tmp[nb] = sq;
-                    if (nb == 0) s_first[w] = sq;
-                    s_last[w] = sq;
+                    if (nb == 0) d_seg[gw].first = sq;
+                    d_seg[gw].last = sq;
                 }
                 nb++;
                 pib += len;
                 anchor = pib;
             }
         }
-        if (lane == 0) s_count[w] = nb;
+        if (lane == 0) d_seg[gw].count = nb;
+    }
+}
+
+__global__ void gpuGreedyStitch(unsigned B,
+                          const ZSTD_GpuSequence* __restrict__ d_tmp,
+                          const GpuGreedySeg* __restrict__ d_seg,
+                          ZSTD_GpuSequence* __restrict__ d_seq,
+                          unsigned* __restrict__ d_nbSeq)
+{
+    unsigned const i = blockIdx.x;   /* frame block */
+    if (i >= B) return;
+    __shared__ unsigned s_count[ZSTD_GPU_GREEDY_WARPS];            /* sequences found per segment */
+    __shared__ ZSTD_GpuSequence s_first[ZSTD_GPU_GREEDY_WARPS];
+    __shared__ ZSTD_GpuSequence s_last[ZSTD_GPU_GREEDY_WARPS];
+    __shared__ unsigned s_skip[ZSTD_GPU_GREEDY_WARPS];             /* 1 : first sequence merged away */
+    __shared__ unsigned s_dst[ZSTD_GPU_GREEDY_WARPS];              /* output index of the first kept one */
+    __shared__ unsigned s_fixIdx[ZSTD_GPU_GREEDY_WARPS];           /* merged sequence to patch ... */
+    __shared__ unsigned s_fixLen[ZSTD_GPU_GREEDY_WARPS];           /* ... and its final length (0 : none) */
+    unsigned const w = threadIdx.x >> 5;
+    unsigned const lane = threadIdx.x & 31u;
+    const ZSTD_GpuSequence* const tmp = d_tmp + ((size_t)i * ZSTD_GPU_MAX_SEQS + w * ZSTD_GPU_GREEDY_SEGSEQS);
+    unsigned const nb = d_seg[i * ZSTD_GPU_GREEDY_WARPS + w].count;
+    if (lane == 0) {
+        s_count[w] = nb;
+        if (nb) {
+            s_first[w] = d_seg[i * ZSTD_GPU_GREEDY_WARPS + w].first;
+            s_last[w] = d_seg[i * ZSTD_GPU_GREEDY_WARPS + w].last;
+        }
     }
     __syncthreads();
 
@@ -1158,6 +1237,7 @@ size_t ZSTD_createGpuMatchFinder(
         }
         if (cudaMalloc(&mf->d_cand, (size_t)mf->B * ZSTD_GPU_BLOCKSIZE * 4) != cudaSuccess) goto fail;   /* G37 : one word (offset) per position */
         if (cudaMalloc(&mf->d_nbCand, (size_t)mf->B * 4) != cudaSuccess) goto fail;
+        if (cudaMalloc(&mf->d_seg, (size_t)mf->B * ZSTD_GPU_GREEDY_WARPS * sizeof(GpuGreedySeg)) != cudaSuccess) goto fail;
         for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
             if (cudaMalloc(&mf->d_seq[b], (size_t)mf->B * ZSTD_GPU_MAX_SEQS * 12) != cudaSuccess) goto fail;
             if (cudaMalloc(&mf->d_nbSeq[b], (size_t)mf->B * 4) != cudaSuccess) goto fail;
@@ -1311,6 +1391,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->d_digitStart) cudaFree(gpuMF->d_digitStart);
     if (gpuMF->d_cand) cudaFree(gpuMF->d_cand);
     if (gpuMF->d_nbCand) cudaFree(gpuMF->d_nbCand);
+    if (gpuMF->d_seg) cudaFree(gpuMF->d_seg);
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->d_seq[b]) cudaFree(gpuMF->d_seq[b]);
         if (gpuMF->d_nbSeq[b]) cudaFree(gpuMF->d_nbSeq[b]);
@@ -1774,19 +1855,21 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 gpuMF->nPasses,
                 (unsigned*)gpuMF->d_table,
                 count, gpuMF->windowSize, totalPos,
+                (gpuMF->params.strategy >= 3) ? 4u : 2u,   /* greedy (level 5) tries harder */
                 (unsigned*)gpuMF->d_cand, (unsigned*)gpuMF->d_nbCand);
             gpuProfRec(gpuMF, buf, 9, gpuMF->stream);   /* search end */
 
             gpuProfRec(gpuMF, buf, 12, gpuMF->stream);
-            gpuGreedy<<<count, ZSTD_GPU_GREEDY_THREADS, 0, gpuMF->stream>>>(
+            gpuGreedyWalk<<<count * ZSTD_GPU_GREEDY_WARPS, 32, 0, gpuMF->stream>>>(
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
                 (unsigned*)gpuMF->d_blockMeta[buf], count,
                 (unsigned*)gpuMF->d_cand,
                 (unsigned*)gpuMF->d_nbCand,
-                /* G49 : scratch for the per-segment lists. The radix is done
-                 * with keyA, and the next batch's runs later on this stream;
-                 * its 8 B per position exceed the 12 B per 4 positions used. */
                 (ZSTD_GpuSequence*)gpuMF->d_keyA,
+                (GpuGreedySeg*)gpuMF->d_seg);
+            gpuGreedyStitch<<<count, ZSTD_GPU_GREEDY_THREADS, 0, gpuMF->stream>>>(count,
+                (ZSTD_GpuSequence*)gpuMF->d_keyA,
+                (GpuGreedySeg*)gpuMF->d_seg,
                 (ZSTD_GpuSequence*)gpuMF->d_seq[buf],
                 (unsigned*)gpuMF->d_nbSeq[buf]);
             gpuProfRec(gpuMF, buf, 13, gpuMF->stream);

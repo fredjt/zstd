@@ -749,3 +749,54 @@ Verified : frames byte-identical to G52; G5 93/93 on the 3070, 3060 and 5070 Ti
 GPU; 30 runs with 2 to 64 threads, one frame per level; 126 injected GPU
 failures, all valid; address, undefined-behaviour and thread sanitizers clean;
 daemon == local.
+
+## G54 : better matches - the size gap to the CPU mostly closes (2026-12-30)
+
+G53 left the 3070's GPU waiting for the host, and the lengths of all candidates
+in the candidate words. Both go into choosing better matches :
+
+- Search : the 2 closest earlier positions with the same hash (4 at level 5) and
+  the table's are all measured, and the one that saves most (4 x length -
+  log2(offset), as in the CPU's lazy strategies) wins. It was the closest only.
+- Greedy : a match up to 2 positions later replaces the current one if it saves
+  clearly more (lazy matching, with the CPU's margins).
+- Greedy : at each step, the 32 positions around the current one are tested for a
+  match of 4 bytes or more at the previous offset, which encodes as a repcode.
+- The walk is its own kernel, one CUDA block per segment (it only occupied 16 of
+  the 3070's 46 SMs), and the segments are 4 KB instead of 8.
+
+Effect of each alone on lib -3, GPU only (`ZSTD_GPU_CPU_START=0`), from 117.02 MB :
+lazy -1.2%, repcodes -2.0%, 2 candidates + table -2.3%, all -5.2%.
+
+256 MB inputs, default settings, MB (vs the CPU) :
+
+| | lib -1 | lib -3 | lib -5 | share -1 | share -3 | share -5 |
+|---|---|---|---|---|---|---|
+| G53 | 129.57 (+1.7%) | 116.35 (+6.7%) | 114.30 (+7.5%) | 160.07 (+0.3%) | 155.71 (+0.7%) | 155.19 (+1.6%) |
+| **G54** | **125.36 (-1.6%)** | **111.24 (+2.0%)** | **109.22 (+2.8%)** | **159.20 (-0.3%)** | **154.11 (-0.3%)** | **152.91 (+0.1%)** |
+
+CLI wall, 4 threads, runs interleaved, median of 3 (3060 at 1 GB : mean of 2) :
+
+| | G53 | G54 | CPU |
+|---|---|---|---|
+| 3070, 1 GB -1 | 0.83 s | 0.88 s | 1.30 s |
+| 3070, 1 GB -3 | 0.99 s | 1.09 s | 2.14 s |
+| 3070, lib -1 | 0.37 s | 0.37 s | 0.34 s |
+| 3070, lib -3 | 0.38 s | 0.41 s | 0.59 s |
+| 3070, lib -5 | 0.46 s | 0.48 s | 0.91 s |
+| 3060, lib -1 | 0.44 s | 0.45 s | |
+| 3060, lib -3 | 0.53 s | 0.61 s | |
+| 3060, 1 GB -3 | 1.60 s | 2.06 s | |
+
+Tried and dropped :
+- 3 candidates at -3 : another -0.7%, but ~12% slower on the 3060. 4 : -1.2%.
+- repcodes of 5 bytes or more : +0.4% size, no faster.
+- 8 KB segments : -0.05% size, the walk takes 1.8x as long.
+- The walk on a stream of its own, next to the following batch's sort : overlaps
+  only with 4 or more hardware queues (G52), whose startup costs more.
+
+Verified : G5 93/93 on the 3070, 3060 and 5070 Ti (new : data made of short
+copies at repeated distances); 1050 edge cases per GPU, same frames on all three;
+CPU-only output unchanged; one frame per level over 10 runs with 2 to 64 threads;
+126 injected GPU failures, all valid; compute-sanitizer memcheck, address,
+undefined-behaviour and thread sanitizers clean; daemon == local.

@@ -1642,3 +1642,11 @@ time), sequence encoding on the host (~20% of the CPU time), and the ratio at -3
 unchanged. Numbers in `doc/perf_results.md` (G53). Next candidates : 4-byte keys
 in the second radix pass (3060), the driving thread's staging and output copies
 (3070), and spending the 3070's idle GPU time on a better ratio at -3.
+
+## G54 (2026-12-30) : better match selection - DONE, positive
+
+Several candidates, lazy matching and repcodes on the GPU. The output is now
+smaller than the CPU's at -1, and within -0.3% to +2% at -3 (was +0.7% to +6.7%),
+for ~0-10% more time on the 3070 and up to ~30% on the 3060 at -3. Numbers in
+`doc/perf_results.md` (G54). Next candidates : the 3060's scatter and search
+(4-byte keys in the second radix pass), and a long hash like dfast's at -3.
