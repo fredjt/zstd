@@ -568,28 +568,29 @@ static void zsrv_pipe_detach(zsrv_session_t* S)
     S->attached = 0;
 }
 
-/* Payload : u32 slot + the blocks' sizes. @return : 0, or an error : a malformed request. */
+/* Payload : u32 slot + u32 offset + the blocks' sizes. @return : 0, or an error : a malformed request. */
 static int zsrv_pipe_submit(zsrv_session_t* S, const unsigned char* payload, uint64_t length)
 {
-    uint32_t msg[1 + ZSTD_GPU_MAX_BATCH];
+    uint32_t msg[2 + ZSTD_GPU_MAX_BATCH];
     unsigned count, u;
     size_t err, off = 0;
-    if (!S->attached || length % sizeof(uint32_t) || length < 2 * sizeof(uint32_t) || length > sizeof(msg)) return ZSRV_EPROTOCOL;
+    if (!S->attached || length % sizeof(uint32_t) || length < 3 * sizeof(uint32_t) || length > sizeof(msg)) return ZSRV_EPROTOCOL;
     memcpy(msg, payload, (size_t)length);
-    count = (unsigned)(length / sizeof(uint32_t)) - 1;
+    count = (unsigned)(length / sizeof(uint32_t)) - 2;
     if (msg[0] != g_mf->batchBuf || count > g_mf->B) return ZSRV_EPROTOCOL;
-    for (u = 0; u < count; u++) if (msg[1 + u] > ZSRV_PIPE_BLOCK) return ZSRV_EPROTOCOL;
+    for (u = 0; u < count; u++) if (msg[2 + u] > ZSRV_PIPE_BLOCK) return ZSRV_EPROTOCOL;
+    if (msg[1] > g_mf->h_blockSize - (size_t)count * ZSRV_PIPE_BLOCK) return ZSRV_EPROTOCOL;
     pthread_mutex_lock(&S->pipeLock);
     while (S->nbSubmitted - S->nbFinished >= ZSTD_GPU_DEPTH) pthread_cond_wait(&S->pipeCond, &S->pipeLock);
     pthread_mutex_unlock(&S->pipeLock);
     for (u = 0; u < count; u++) {
-        g_mf->batchSize[u] = msg[1 + u];
+        g_mf->batchSize[u] = msg[2 + u];
         g_mf->batchStagingOffset[u] = (unsigned)off;
-        off += msg[1 + u];
+        off += msg[2 + u];
     }
     g_mf->batchStagingOffset[count] = (unsigned)off;
     g_mf->batchCount = count;
-    g_mf->batchDirect = NULL;
+    g_mf->batchDirect = (const unsigned char*)g_mf->h_block + msg[1];
     err = ZSTD_gpuBatch_submit(g_mf);
     if (err) fprintf(stderr, "zstd-gpu-server: [s%d] submit failed : %zdu\n", S->id, err);
     pthread_mutex_lock(&S->pipeLock);
@@ -619,6 +620,8 @@ static int zsrv_send_attach(int c)
     m.at.depth = ZSTD_GPU_DEPTH;
     m.at.nbSeqBufs = g_mf->nbSeqBufs;
     m.at.maxSeqs = ZSRV_PIPE_BLOCK / 4;
+    m.at.nbInputBufs = ZSTD_GPU_SHARED_INBUFS;
+    m.at.inputBufSize = (uint32_t)ZSTD_GPU_SHARED_INBUFSIZE;
     memset(&mh, 0, sizeof(mh));
     memset(cbuf, 0, sizeof(cbuf));
     iov.iov_base = &m;
@@ -692,6 +695,7 @@ static void* zsrv_idle_thread(void* arg)
             double const idle = (zsrv_now_ms() - g_lastActivityMs) / 1000.0;
             if (idle >= g_idleSec) {
                 ZSTD_freeGpuMatchFinder(g_mf);
+                ZSTD_gpuMf_freeKeptHostBlock();
                 g_mf = NULL;
                 fprintf(stderr, "zstd-gpu-server: idle %.0f s without activity : "
                         "match finder released, VRAM freed (next session pays one create)\n",

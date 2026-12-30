@@ -51,6 +51,9 @@ extern "C" {
 /* Maximum sliding window size (1 MB) */
 #define ZSTD_GPU_WINDOW_MAX (1u << 20)
 #define ZSTD_GPU_HOST_PAGE 4096u
+/* G63 : the daemon's input buffers, for its clients. The CLI's ring has 3 of 8 MB. */
+#define ZSTD_GPU_SHARED_INBUFS 3u
+#define ZSTD_GPU_SHARED_INBUFSIZE ((size_t)8 << 20)
 /* Host buffers for sequences : one per slot. The daemon, which fills them as soon as it
  * can, needs twice as many : see ZSTD_gpuBatch_finish(). */
 #define ZSTD_GPU_MAX_SEQBUFS (2 * ZSTD_GPU_DEPTH)
@@ -374,11 +377,16 @@ size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF);
  * finish : wait for the batch submitted last in @slot, and copy its sequences to h_seq[seqBuf].
  * May run next to ZSTD_gpuBatch_submit() on another thread. */
 void ZSTD_gpuMf_shareHostBlock(void);
+/* G63 : that memory is kept for the next match finder. This frees it, if there is none. */
+void ZSTD_gpuMf_freeKeptHostBlock(void);
 size_t ZSTD_gpuBatch_finish(ZSTD_GpuMatchFinder* gpuMF, unsigned slot, unsigned seqBuf);
 
+void* ZSTD_gpuMf_mapShared(int fd, size_t size);
+
 /* Size of the host buffers' block, and their places in it. */
-size_t ZSTD_gpuMf_hostBlockSize(unsigned batchBlocks, unsigned nbSeqBufs);
-void ZSTD_gpuMf_setHostBlock(ZSTD_GpuMatchFinder* gpuMF, void* block, unsigned nbSeqBufs);
+size_t ZSTD_gpuMf_hostBlockSize(unsigned batchBlocks, unsigned nbSeqBufs, unsigned nbInBufs);
+/* The input buffers, if any, come first, then the staging buffers. */
+void ZSTD_gpuMf_setHostBlock(ZSTD_GpuMatchFinder* gpuMF, void* block, unsigned nbSeqBufs, unsigned nbInBufs);
 
 /* G60 : is this chunk the one that the look-ahead has begun with (if it has) ? */
 int ZSTD_gpuChunk_isExpected(const ZSTD_GpuMatchFinder* gpuMF, const void* src, size_t srcSize);

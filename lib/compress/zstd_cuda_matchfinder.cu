@@ -1131,27 +1131,45 @@ size_t ZSTD_estimateGpuMatchFinderMemory(
 static int g_shareHostBlock = 0;
 void ZSTD_gpuMf_shareHostBlock(void) { g_shareHostBlock = 1; }
 
-size_t ZSTD_gpuMf_hostBlockSize(unsigned batchBlocks, unsigned nbSeqBufs)
+size_t ZSTD_gpuMf_hostBlockSize(unsigned batchBlocks, unsigned nbSeqBufs, unsigned nbInBufs)
 {
     size_t const huge = (size_t)2 << 20;
-    size_t const size = ZSTD_GPU_DEPTH * ((size_t)batchBlocks * ZSTD_GPU_BLOCKSIZE + ZSTD_GPU_HOST_PAGE)
+    size_t const size = nbInBufs * ZSTD_GPU_SHARED_INBUFSIZE
+                      + ZSTD_GPU_DEPTH * ((size_t)batchBlocks * ZSTD_GPU_BLOCKSIZE + ZSTD_GPU_HOST_PAGE)
                       + nbSeqBufs * ((size_t)batchBlocks * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence))
                       + ZSTD_GPU_HOST_PAGE;   /* zsrv_shared_t */
     return (size + huge - 1) & ~(huge - 1);
 }
 
-void ZSTD_gpuMf_setHostBlock(ZSTD_GpuMatchFinder* gpuMF, void* block, unsigned nbSeqBufs)
+void ZSTD_gpuMf_setHostBlock(ZSTD_GpuMatchFinder* gpuMF, void* block, unsigned nbSeqBufs, unsigned nbInBufs)
 {
     unsigned char* p = (unsigned char*)block;
     gpuMF->h_block = block;
-    gpuMF->h_blockSize = ZSTD_gpuMf_hostBlockSize(gpuMF->B, nbSeqBufs);
+    gpuMF->h_blockSize = ZSTD_gpuMf_hostBlockSize(gpuMF->B, nbSeqBufs, nbInBufs);
     gpuMF->nbSeqBufs = nbSeqBufs;
+    p += nbInBufs * ZSTD_GPU_SHARED_INBUFSIZE;
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { gpuMF->h_staging[b] = p; p += (size_t)gpuMF->B * ZSTD_GPU_BLOCKSIZE; }
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { gpuMF->h_nbSeq[b] = (unsigned*)p; p += ZSTD_GPU_HOST_PAGE; }
     for (unsigned b = 0; b < nbSeqBufs; b++) {
         gpuMF->h_seq[b] = (ZSTD_GpuSequence*)p;
         p += (size_t)gpuMF->B * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence);
     }
+}
+
+/* G63 : map shared memory at a multiple of 2 MB, for huge pages. NULL : failure */
+void* ZSTD_gpuMf_mapShared(int fd, size_t size)
+{
+    size_t const huge = (size_t)2 << 20;
+    char* const room = (char*)mmap(NULL, size + huge, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char* at;
+    void* p;
+    if (room == (char*)MAP_FAILED) return NULL;
+    at = (char*)(((size_t)room + huge - 1) & ~(huge - 1));
+    p = mmap(at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    if (p == MAP_FAILED) { munmap(room, size + huge); return NULL; }
+    if (at > room) munmap(room, (size_t)(at - room));
+    if (at < room + huge) munmap(at + size, (size_t)(room + huge - at));
+    return p;
 }
 
 static void gpuHostBlock_release(void* block, size_t size, int fd)
@@ -1162,12 +1180,26 @@ static void gpuHostBlock_release(void* block, size_t size, int fd)
     } else free(block);
 }
 
+/* G63 : the shared block of a match finder that is gone, still page-locked. It does not
+ * depend on the parameters, and takes much longer to make than the rest. The callers
+ * (the daemon) hold a lock. */
+static struct { void* block; size_t size; int fd; } g_keptBlock = { NULL, 0, -1 };
+
+void ZSTD_gpuMf_freeKeptHostBlock(void)
+{
+    if (g_keptBlock.block == NULL) return;
+    (void)cudaHostUnregister(g_keptBlock.block);
+    gpuHostBlock_release(g_keptBlock.block, g_keptBlock.size, g_keptBlock.fd);
+    g_keptBlock.block = NULL;
+}
+
 /* G62 : the host buffers' memory. Filling it takes ~8 ms, half of that with huge pages.
  * With threads, that happens while CUDA initializes. */
 typedef struct {
     size_t size;
     void* block;
     int fd;          /* shared memory (G62), or -1 */
+    int locked;      /* page-locked already (G63) */
     int running;
 #ifdef ZSTD_MULTITHREAD
     pthread_t thread;
@@ -1180,11 +1212,18 @@ static void* gpuHostBlock_fill(void* opaque)
     size_t const huge = (size_t)2 << 20;
     if (g_shareHostBlock) {
 #if defined(__linux__) && defined(SYS_memfd_create)
-        void* p = MAP_FAILED;
+        void* p = NULL;
         hb->fd = (int)syscall(SYS_memfd_create, "zstd-gpu-host", 1u /* MFD_CLOEXEC */);
         if (hb->fd >= 0 && ftruncate(hb->fd, (off_t)hb->size) == 0)
-            p = mmap(NULL, hb->size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, hb->fd, 0);
-        if (p != MAP_FAILED) { hb->block = p; return NULL; }
+            p = ZSTD_gpuMf_mapShared(hb->fd, hb->size);
+        if (p != NULL) {
+            memset(p, 0, hb->size);
+            /* G63 : make it huge pages, whatever the system's default for shared memory :
+             * ~1 ms per MB, once, and each client saves ~10 ms. */
+            (void)madvise(p, hb->size, 25 /* MADV_COLLAPSE, Linux 6.1 */);
+            hb->block = p;
+            return NULL;
+        }
         if (hb->fd >= 0) close(hb->fd);
         hb->fd = -1;
 #endif
@@ -1203,7 +1242,18 @@ static void gpuHostBlock_start(GpuHostBlock* hb, size_t size)
     hb->size = size;
     hb->block = NULL;
     hb->fd = -1;
+    hb->locked = 0;
     hb->running = 0;
+    if (g_keptBlock.block != NULL) {
+        if (g_shareHostBlock && g_keptBlock.size == size) {
+            hb->block = g_keptBlock.block;
+            hb->fd = g_keptBlock.fd;
+            hb->locked = 1;
+            g_keptBlock.block = NULL;
+            return;
+        }
+        ZSTD_gpuMf_freeKeptHostBlock();
+    }
 #ifdef ZSTD_MULTITHREAD
     hb->running = !pthread_create(&hb->thread, NULL, gpuHostBlock_fill, hb);
 #endif
@@ -1278,7 +1328,7 @@ size_t ZSTD_createGpuMatchFinder(
         if (mf->B > ZSTD_GPU_MAX_BATCH) mf->B = ZSTD_GPU_MAX_BATCH;
         mf->h_blockFd = -1;
         nbSeqBufs = g_shareHostBlock ? ZSTD_GPU_MAX_SEQBUFS : ZSTD_GPU_DEPTH;
-        gpuHostBlock_start(&hostBlock, ZSTD_gpuMf_hostBlockSize(mf->B, nbSeqBufs));
+        gpuHostBlock_start(&hostBlock, ZSTD_gpuMf_hostBlockSize(mf->B, nbSeqBufs, g_shareHostBlock ? ZSTD_GPU_SHARED_INBUFS : 0));
         /* G27/G30 : stable LSD radix over the hash bits (the position half of
          * the packed word is never touched). G30 : ceil(hashLog/9) passes of
          * <= 9 bits (widest first) instead of 8-bit digits - hashLog 17-18 fit
@@ -1345,11 +1395,11 @@ size_t ZSTD_createGpuMatchFinder(
              * before (gpuHostBlock_fill) : that is what takes the time. */
             void* const block = gpuHostBlock_get(&hostBlock);
             if (block == NULL) goto fail;
-            if (cudaHostRegister(block, hostBlock.size, cudaHostRegisterDefault) != cudaSuccess) {
+            if (!hostBlock.locked && cudaHostRegister(block, hostBlock.size, cudaHostRegisterDefault) != cudaSuccess) {
                 gpuHostBlock_release(block, hostBlock.size, hostBlock.fd);
                 goto fail;
             }
-            ZSTD_gpuMf_setHostBlock(mf, block, nbSeqBufs);
+            ZSTD_gpuMf_setHostBlock(mf, block, nbSeqBufs, g_shareHostBlock ? ZSTD_GPU_SHARED_INBUFS : 0);
             mf->h_blockFd = hostBlock.fd;
         }
 
@@ -1403,6 +1453,7 @@ size_t ZSTD_createGpuMatchFinder(
     }
 fail:
     {   void* const block = gpuHostBlock_get(&hostBlock);   /* not used yet */
+        if (block && hostBlock.locked) (void)cudaHostUnregister(block);
         if (block) gpuHostBlock_release(block, hostBlock.size, hostBlock.fd);
     }
     ZSTD_freeGpuMatchFinder(mf);
@@ -1472,8 +1523,14 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     }
 
     if (gpuMF->h_block) {
-        cudaHostUnregister(gpuMF->h_block);
-        gpuHostBlock_release(gpuMF->h_block, gpuMF->h_blockSize, gpuMF->h_blockFd);
+        if (gpuMF->h_blockFd >= 0 && g_keptBlock.block == NULL) {
+            g_keptBlock.block = gpuMF->h_block;
+            g_keptBlock.size = gpuMF->h_blockSize;
+            g_keptBlock.fd = gpuMF->h_blockFd;
+        } else {
+            cudaHostUnregister(gpuMF->h_block);
+            gpuHostBlock_release(gpuMF->h_block, gpuMF->h_blockSize, gpuMF->h_blockFd);
+        }
     }
     if (gpuMF->stream) cudaStreamDestroy(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamDestroy(gpuMF->copyStream);

@@ -298,7 +298,7 @@ cost) : every `zstd --gpu` process pays for starting CUDA and shutting it
 down (~0.2 s, part of it hidden). A small standalone daemon can host the
 match finder instead, and clients never initialize CUDA. This is the fastest
 way to use `--gpu` for many files : on real files (RTX 3070, 4 threads), 256 MB
-at `-3` take 0.18 s, against 0.33 s without it and 0.57 s on the CPU. The frames
+at `-3` take 0.15 s, against 0.33 s without it and 0.57 s on the CPU. The frames
 are those of a local run with `ZSTD_GPU_CPU_START=0`; without that, a local run
 compresses its first 24-112 MB on the CPU while CUDA starts.
 
@@ -341,7 +341,7 @@ on the CPU; one GPU context per process. Speed depends on the data and the
 machine. On real files (RTX 3070, 4 threads), `--gpu -3` takes about a third less
 time than the CPU at 256 MB and less than half as long at 1 GB, for output of the
 same size (-0.9% to +0.1%). `-1` gives 1-4% smaller output than the CPU, and is
-faster on larger files (about 40% at 1 GB). See G51 to G62 in
+faster on larger files (about 40% at 1 GB). See G51 to G63 in
 `doc/perf_results.md`.
 
 ## Testing

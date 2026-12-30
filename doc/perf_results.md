@@ -1224,3 +1224,43 @@ through it under the thread and address sanitizers, thread sanitizer on the daem
 runs with 11 to 261 MB of device memory, all valid. The 5070 Ti is no longer
 available for tests : G61 is the last version checked on it. The server's stress
 test was cut short once by a power cut, and passes on both cards.
+
+## G63 : clients read into the server's buffers (2026-12-30)
+
+Of 180 ms for 256 MB through the server, ~25 were fixed delays in the client : filling
+fresh shared memory with the first input, and releasing it at the end. And the input
+was copied into the shared buffers.
+
+- The daemon's shared memory has 3 input buffers of 8 MB, page-locked for good. The CLI
+  reads the file straight into them (ZSTD_CCtx_borrowGpuInputBuffers), and the GPU
+  fetches it from there : no copy. If the server is busy with another client for more
+  than 10 ms, the CLI uses its own buffers, as before.
+- The shared memory is made of huge pages (MADV_COLLAPSE, which works whatever the
+  system's setting for shared memory is), so a client maps, fills and releases it in no
+  time. That takes the daemon ~0.1 s, once : the memory is kept when a client asks for
+  other parameters, and freed with the match finder when idle.
+- The clients of G57 to G62 and this daemon work together, and the reverse, with the
+  protocol of G43.
+
+CLI wall, 4 threads, runs interleaved, output to memory, median of 5 to 15. Same frames.
+
+| | no server | G62 | **G63** |
+|---|---|---|---|
+| 3070, lib -1 | 317 ms | 183 ms | **155 ms** |
+| 3070, lib -3 | 332 ms | 182 ms | **154 ms** |
+| 3070, lib -5 | 355 ms | 188 ms | **157 ms** |
+| 3070, share -3 | 374 ms | 194 ms | **166 ms** |
+| 3070, lib -3 -T8 | 347 ms | 167 ms | **141 ms** |
+| 3070, first 64 MB of lib, -3 | 172 ms | 73 ms | **53 ms** |
+| 3070, first 16 MB, -3 | 72 ms | 39 ms | **25 ms** |
+| 3070, first 4 MB, -3 | 24 ms | 16 ms | 15 ms |
+| 3070, 1 GB -3 | 740 ms | 593 ms | **562 ms** |
+| 3060, lib -3 | 410 ms | 253 ms | **241 ms** |
+| 3060, first 16 MB, -3 | 71 ms | 40 ms | **30 ms** |
+| 3060, 1 GB -3 | 1058 ms | 904 ms | 893 ms |
+
+Verified on the 3070 and 3060 : the checks of G62, including the server's stress test (210
+cases, clients and daemons killed, old and new versions mixed, delays inside the daemon,
+sanitizers on both sides); context probe (new : borrowed buffers, with frames abandoned
+half-way, never started, or of another size than announced). After those, one harmless race
+found by the thread sanitizer was fixed, and that part repeated.

@@ -1711,3 +1711,10 @@ Fixes minutes-long runs at -T1 with little device memory. Numbers in
 `doc/perf_results.md` (G62). Tested on the 3070 and 3060 only, from now on. Next
 candidates : clients reading their input straight into the shared buffers (one copy
 less), and starting the daemon on demand.
+
+## G63 (2026-12-30) : clients read into the server's buffers - DONE, positive
+
+Through the server, ~15% less wall time at 256 MB on the 3070 and 5% on the 3060, a third
+less at 16 MB on the 3070. Same frames. Numbers in `doc/perf_results.md` (G63). Next
+candidates : starting the daemon on demand, and the encoder threads, which are the limit
+with 4 threads.

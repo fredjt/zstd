@@ -41,6 +41,10 @@
  *   than announced, or with too little room for the output, when the GPU and the
  *   encoder threads have started with it; contexts reset, or freed, at that point.
  *
+ * - Input buffers borrowed from a GPU server (ZSTD_CCtx_borrowGpuInputBuffers, G63),
+ *   only with ZSTD_GPU_SERVER set : frames completed, abandoned half-way, never
+ *   started, and of another size than announced; the context freed or used again.
+ *
  * Exit status : the number of bad frames. */
 
 #define ZSTD_STATIC_LINKING_ONLY
@@ -429,6 +433,61 @@ int main(void)
             }
         }
         ZSTD_freeCCtx(cctx);
+    }
+    /* how : 0, 1 : complete frame; 2 : abandoned half-way; 3 : never started;
+     * 4 : not the announced size; 5 : abandoned, and the context freed */
+    {   static const int hows[] = { 0, 2, 1, 3, 0, 4, 1, 5, 0, 2, 4, 0 };
+        ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        size_t const chunk = (size_t)4 << 20;
+        unsigned borrowed = 0;
+        const char* const server = getenv("ZSTD_GPU_SERVER");
+        for (i = 0; server && i < sizeof(hows) / sizeof(hows[0]); i++) {
+            void* bufs[2] = { NULL, NULL };
+            int const how = hows[i];
+            size_t const srcSize = how == 4 ? 9000001 : SRC_SIZE;
+            size_t pos = 0, out = 0, r = 0;
+            unsigned nb, k = 0;
+            if (!cctx) exit(100);
+            /* a match finder of an earlier frame would be used again : start without */
+            ZSTD_freeCCtx(cctx);
+            cctx = ZSTD_createCCtx();
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, 4);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, (i & 1) ? 1 : 3);
+            ZSTD_CCtx_announceGpuFrame(cctx, how == 4 ? 200000000 : srcSize, i & 1);
+            nb = ZSTD_CCtx_borrowGpuInputBuffers(cctx, bufs, 2, chunk);
+            borrowed += nb != 0;
+            if (!nb) { bufs[0] = malloc(chunk); bufs[1] = malloc(chunk); }
+            if (!bufs[0] || !bufs[1]) exit(100);
+            while (how != 3) {
+                size_t const size = srcSize - pos < chunk ? srcSize - pos : chunk;
+                ZSTD_inBuffer in;
+                ZSTD_outBuffer o;
+                memcpy(bufs[k], src + pos, size);
+                in.src = bufs[k]; in.size = size; in.pos = 0;
+                o.dst = dst + out; o.size = cap - out; o.pos = 0;
+                pos += size;
+                r = ZSTD_compressStream2(cctx, &o, &in, pos == srcSize ? ZSTD_e_end : ZSTD_e_continue);
+                out += o.pos;
+                memset(bufs[k], 0x11, chunk);
+                k = !k;
+                if (ZSTD_isError(r) || pos == srcSize || ((how == 2 || how == 5) && pos > srcSize / 2)) break;
+            }
+            if (how == 2 || how == 5) ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+            ZSTD_CCtx_returnGpuInputBuffers(cctx);
+            if (!nb) { free(bufs[0]); free(bufs[1]); }
+            if (how == 2) {   /* and on with the same context, from elsewhere */
+                out = ZSTD_compress2(cctx, dst, cap, src, SRC_SIZE);
+                r = ZSTD_isError(out) ? out : 0;
+            }
+            if (how == 5) { ZSTD_freeCCtx(cctx); cctx = ZSTD_createCCtx(); }
+            if (how == 3 || how == 5) continue;
+            if (ZSTD_isError(r) || !decodes(dst, out, src, srcSize, NULL, 0)) {
+                fprintf(stderr, "bad frame : borrowed input buffers, case %u\n", (unsigned)i);
+                bad++;
+            }
+        }
+        ZSTD_freeCCtx(cctx);
+        if (server && mt) fprintf(stderr, "input buffers borrowed %u times\n", borrowed);
     }
     free(src);
     free(dst);

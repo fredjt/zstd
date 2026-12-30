@@ -4965,6 +4965,7 @@ typedef struct ZSTD_GpuEncoder_s {
     /* G51 : match finder creation in the background */
     ZSTD_pthread_t initThread;
     int initPending;             /* initThread is to be joined */
+    int initDone;                /* it has nothing left to do; protected by mutex */
     int shutPending;             /* G58 : initThread is shutting CUDA down, idem */
     ZSTD_GpuMatchFinder* shutMF;
     int initFailed;              /* no GPU for this context : everything runs on the CPU */
@@ -6095,6 +6096,9 @@ static void* ZSTD_gpuEnc_initThread(void* opaque)
             ZSTD_pthread_mutex_unlock(&enc->mutex);
         }
     }
+    ZSTD_pthread_mutex_lock(&enc->mutex);
+    enc->initDone = 1;
+    ZSTD_pthread_mutex_unlock(&enc->mutex);
     return NULL;
 }
 
@@ -6125,6 +6129,7 @@ static void ZSTD_gpuEnc_startInit(ZSTD_CCtx* cctx, ZSTD_GpuEncoder* enc, const Z
     ZSTD_gpuMf_getParams(&enc->initParams, cParams);
     enc->initMF = NULL;
     enc->initLocked = NULL;
+    enc->initDone = 0;
     ZSTD_gpuEnc_setInputBuffers(enc, cctx->gpuInBufs, cctx->gpuNbInBufs, cctx->gpuInBufSize);
     enc->initPending = !ZSTD_pthread_create(&enc->initThread, NULL, ZSTD_gpuEnc_initThread, enc);
 }
@@ -6525,6 +6530,44 @@ size_t ZSTD_CCtx_setGpuInputBuffers(ZSTD_CCtx* cctx, const void* const* buffers,
     ZSTD_gpuMf_setInputBuffers((ZSTD_GpuMatchFinder*)cctx->gpuMF, NULL, 0, 0);
 #endif
     return 0;
+}
+
+/* See zstd.h */
+unsigned ZSTD_CCtx_borrowGpuInputBuffers(ZSTD_CCtx* cctx, void** buffers, unsigned nbBuffers, size_t size)
+{
+    if (cctx == NULL || buffers == NULL || nbBuffers == 0) return 0;
+#if defined(ZSTD_CUDA) && defined(ZSTD_MULTITHREAD) && !defined(_WIN32)
+    {   ZSTD_GpuEncoder* const enc = (ZSTD_GpuEncoder*)cctx->gpuEnc;
+        int tries;
+        if (!ZSTD_gpuMfRemote_wanted() || enc == NULL || !enc->initPending) return 0;
+        /* Connecting takes ~1 ms, unless the server has another client. */
+        for (tries = 0; tries < 200; tries++) {
+            struct timespec const ts = { 0, 50 * 1000 };
+            int done;
+            ZSTD_pthread_mutex_lock(&enc->mutex);
+            done = enc->initDone;
+            ZSTD_pthread_mutex_unlock(&enc->mutex);
+            if (done) return ZSTD_isError(enc->initResult) ? 0
+                           : ZSTD_gpuMfRemote_lendInput(enc->initMF, buffers, nbBuffers, size);
+            nanosleep(&ts, NULL);
+        }
+    }
+#else
+    (void)size;
+#endif
+    return 0;
+}
+
+void ZSTD_CCtx_returnGpuInputBuffers(ZSTD_CCtx* cctx)
+{
+    if (cctx == NULL) return;
+#ifdef ZSTD_CUDA
+#  ifdef ZSTD_MULTITHREAD
+    ZSTD_gpuEnc_waitEarly((ZSTD_GpuEncoder*)cctx->gpuEnc);
+#  endif
+    if (cctx->gpuMF) ZSTD_gpuMfRemote_forgetInput((ZSTD_GpuMatchFinder*)cctx->gpuMF);
+    ZSTD_gpuMfRemote_returnInput();
+#endif
 }
 
 static size_t ZSTD_writeFrameHeader(void* dst, size_t dstCapacity,

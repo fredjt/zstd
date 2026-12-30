@@ -76,11 +76,13 @@ static int g_wanted = -1;
 
 int ZSTD_gpuMfRemote_wanted(void)
 {
-    if (g_wanted < 0) {
+    int wanted = __atomic_load_n(&g_wanted, __ATOMIC_RELAXED);   /* several threads ask */
+    if (wanted < 0) {
         const char* const e = getenv("ZSTD_GPU_SERVER");
-        g_wanted = (e != NULL && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        wanted = (e != NULL && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        __atomic_store_n(&g_wanted, wanted, __ATOMIC_RELAXED);
     }
-    return g_wanted;
+    return wanted;
 }
 
 /* ---- G43 phase 3b : shm gates (parsed once, at create) ----
@@ -382,7 +384,11 @@ typedef struct ZSTD_GpuRemotePipe_s {
     zsrv_shared_t* shared;
     uint32_t submitted;                    /* batches of this session */
     uint32_t slotBatch[ZSTD_GPU_DEPTH];    /* number (from 1) of each slot's last one, 0 : none */
+    unsigned nbInputBufs;
+    int orphan;                            /* the match finder is gone, but the input buffers are lent */
 } ZSTD_GpuRemotePipe;
+
+static ZSTD_GpuRemotePipe* g_lent = NULL;   /* whose input buffers are lent; one match finder per process (G8) */
 
 #if defined(ZSRV_HAVE_MEMFD) && defined(SYS_futex)
 /* The reply to ZSRV_TAG_MF_ATTACH : @return the fd that comes with it, or -1. */
@@ -431,15 +437,16 @@ static int remote_attach(ZSTD_GpuMatchFinder* gpuMF, int fd)
     if (mfd < 0) return -1;
     if (at.depth != ZSTD_GPU_DEPTH || at.nbSeqBufs != ZSTD_GPU_MAX_SEQBUFS || at.maxSeqs != ZSTD_BLOCKSIZE_MAX / 4
      || at.batchBlocks == 0 || at.batchBlocks > ZSTD_GPU_MAX_BATCH
-     || at.size != ZSTD_gpuMf_hostBlockSize(at.batchBlocks, at.nbSeqBufs)) {
+     || at.nbInputBufs > ZSTD_GPU_MAX_INBUFS || at.inputBufSize != ZSTD_GPU_SHARED_INBUFSIZE
+     || at.size != ZSTD_gpuMf_hostBlockSize(at.batchBlocks, at.nbSeqBufs, at.nbInputBufs)) {
         close(mfd);
         return 0;   /* another version : the older way still works */
     }
-    map = mmap(NULL, (size_t)at.size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    map = ZSTD_gpuMf_mapShared(mfd, (size_t)at.size);
     close(mfd);
     pipe = (ZSTD_GpuRemotePipe*)calloc(1, sizeof(*pipe));
-    if (map == MAP_FAILED || pipe == NULL) {
-        if (map != MAP_FAILED) munmap(map, (size_t)at.size);
+    if (map == NULL || pipe == NULL) {
+        if (map != NULL) munmap(map, (size_t)at.size);
         free(pipe);
         return 0;
     }
@@ -448,7 +455,8 @@ static int remote_attach(ZSTD_GpuMatchFinder* gpuMF, int fd)
     pipe->mapSize = (size_t)at.size;
     pipe->shared = (zsrv_shared_t*)(void*)((char*)map + at.size - ZSTD_GPU_HOST_PAGE);
     gpuMF->B = at.batchBlocks;
-    ZSTD_gpuMf_setHostBlock(gpuMF, map, at.nbSeqBufs);
+    ZSTD_gpuMf_setHostBlock(gpuMF, map, at.nbSeqBufs, at.nbInputBufs);
+    pipe->nbInputBufs = at.nbInputBufs;
     gpuMF->h_blockFd = -1;
     gpuMF->remotePipe = pipe;
     gpuMF->remoteFd = -1;
@@ -458,12 +466,14 @@ static int remote_attach(ZSTD_GpuMatchFinder* gpuMF, int fd)
 size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf)
 {
     ZSTD_GpuRemotePipe* const pipe = gpuMF->remotePipe;
-    uint32_t msg[1 + ZSTD_GPU_MAX_BATCH];
+    uint32_t msg[2 + ZSTD_GPU_MAX_BATCH];
     unsigned const slot = gpuMF->batchBuf;
+    const unsigned char* const bytes = gpuMF->batchDirect ? gpuMF->batchDirect : (const unsigned char*)gpuMF->h_staging[slot];
     unsigned u;
     msg[0] = slot;
-    for (u = 0; u < gpuMF->batchCount; u++) msg[1 + u] = gpuMF->batchSize[u];
-    if (remote_send(pipe->fd, ZSRV_TAG_MF_SUBMIT, msg, (1 + (uint64_t)gpuMF->batchCount) * sizeof(msg[0])))
+    msg[1] = (uint32_t)(bytes - (const unsigned char*)pipe->map);
+    for (u = 0; u < gpuMF->batchCount; u++) msg[2 + u] = gpuMF->batchSize[u];
+    if (remote_send(pipe->fd, ZSRV_TAG_MF_SUBMIT, msg, (2 + (uint64_t)gpuMF->batchCount) * sizeof(msg[0])))
         return ERROR(GPU_serverUnreachable);
     *seqBuf = pipe->submitted % gpuMF->nbSeqBufs;
     pipe->slotBatch[slot] = ++pipe->submitted;
@@ -498,18 +508,48 @@ size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF)
 
 static void remote_detach(ZSTD_GpuRemotePipe* pipe)
 {
+    if (pipe == g_lent) { pipe->orphan = 1; return; }
     munmap(pipe->map, pipe->mapSize);
     (void)remote_send(pipe->fd, ZSRV_TAG_MF_FREE, NULL, 0);   /* after that, it is another session's */
     close(pipe->fd);
     free(pipe);
 }
+unsigned ZSTD_gpuMfRemote_lendInput(ZSTD_GpuMatchFinder* gpuMF, void** bufs, unsigned maxNb, size_t size)
+{
+    ZSTD_GpuRemotePipe* const pipe = gpuMF ? gpuMF->remotePipe : NULL;
+    unsigned u;
+    if (pipe == NULL || g_lent != NULL || size > ZSTD_GPU_SHARED_INBUFSIZE || maxNb > pipe->nbInputBufs) return 0;
+    for (u = 0; u < maxNb; u++) {
+        bufs[u] = (char*)pipe->map + u * ZSTD_GPU_SHARED_INBUFSIZE;
+        gpuMF->inBuf[u] = bufs[u];   /* page-locked, by the daemon */
+        gpuMF->inBufLocked[u] = 1;
+    }
+    gpuMF->nbInBufs = maxNb;
+    gpuMF->inBufSize = ZSTD_GPU_SHARED_INBUFSIZE;
+    g_lent = pipe;
+    return maxNb;
+}
+
+void ZSTD_gpuMfRemote_returnInput(void)
+{
+    ZSTD_GpuRemotePipe* const pipe = g_lent;
+    g_lent = NULL;
+    if (pipe && pipe->orphan) remote_detach(pipe);
+}
 #else
+unsigned ZSTD_gpuMfRemote_lendInput(ZSTD_GpuMatchFinder* gpuMF, void** bufs, unsigned maxNb, size_t size) { (void)gpuMF; (void)bufs; (void)maxNb; (void)size; return 0; }
+void ZSTD_gpuMfRemote_returnInput(void) { }
 static int remote_attach(ZSTD_GpuMatchFinder* gpuMF, int fd) { (void)gpuMF; (void)fd; return 0; }
 size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf) { (void)gpuMF; (void)seqBuf; return ERROR(GPU_serverUnreachable); }
 size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot) { (void)gpuMF; (void)slot; return ERROR(GPU_serverUnreachable); }
 size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF) { (void)gpuMF; return ERROR(GPU_serverUnreachable); }
 static void remote_detach(ZSTD_GpuRemotePipe* pipe) { free(pipe); }
 #endif
+
+void ZSTD_gpuMfRemote_forgetInput(ZSTD_GpuMatchFinder* gpuMF)
+{
+    if (gpuMF->remotePipe) gpuMF->nbInBufs = 0;
+}
 
 /* ---- the operations (see zstd_gpu_mf_remote.h) ---- */
 
@@ -519,6 +559,7 @@ size_t ZSTD_gpuMfRemote_create(ZSTD_GpuMatchFinder** outMF,
 {
     if (!outMF || !cParams) return ERROR(GPU_invalidParameter);
     *outMF = NULL;
+    if (g_lent) return ERROR(GPU_cudaNotAvailable);   /* our own session would keep us waiting */
     {
         int const fd = remote_connect();
         size_t err;

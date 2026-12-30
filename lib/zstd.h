@@ -1524,6 +1524,23 @@ ZSTDLIB_API size_t ZSTD_CCtx_setGpuInputBuffers(ZSTD_CCtx* cctx, const void* con
 }
 #endif
 
+/* ZSTD_CCtx_borrowGpuInputBuffers (GPU POC, G63)
+ * With a GPU server, after ZSTD_CCtx_announceGpuFrame() : buffers of the server's to read
+ * the input into. The GPU gets it from there without a copy. @buffers receives the
+ * addresses of @nbBuffers buffers of at least @size bytes. @return : @nbBuffers, or 0 :
+ * there are none (use your own).
+ * They are for this frame. After it, or after abandoning it (ZSTD_CCtx_reset()), and before
+ * freeing the context, give them back with ZSTD_CCtx_returnGpuInputBuffers(), whether or
+ * not the GPU has been used in the end; nothing may read or write them after that. */
+#if defined(__cplusplus)
+extern "C" {
+#endif
+ZSTDLIB_API unsigned ZSTD_CCtx_borrowGpuInputBuffers(ZSTD_CCtx* cctx, void** buffers, unsigned nbBuffers, size_t size);
+ZSTDLIB_API void ZSTD_CCtx_returnGpuInputBuffers(ZSTD_CCtx* cctx);
+#if defined(__cplusplus)
+}
+#endif
+
 /* ZSTD_CCtx_announceGpuFrame (GPU POC, G58)
  * Optional, for callers that want the last bit of speed : announce the next frame,
  * of @srcSize bytes, right after setting the parameters (ZSTD_c_gpuMatchFinder > 1).

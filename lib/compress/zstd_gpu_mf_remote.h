@@ -122,6 +122,17 @@ size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot);
 size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF);
 
 /**
+ * G63 : lend the daemon's input buffers to the caller. @return : their number, 0 : none.
+ * They are the first bytes of the shared memory. It stays, and the daemon ours, until
+ * they are returned, even if gpuMF is freed before (e.g. after a failure, when the rest of
+ * the input is compressed on the CPU from there). No other match finder can be created
+ * in between.
+ */
+unsigned ZSTD_gpuMfRemote_lendInput(ZSTD_GpuMatchFinder* gpuMF, void** bufs, unsigned maxNb, size_t size);
+void ZSTD_gpuMfRemote_forgetInput(ZSTD_GpuMatchFinder* gpuMF);   /* before that, if gpuMF still exists */
+void ZSTD_gpuMfRemote_returnInput(void);
+
+/**
  * ZSTD_gpuMfRemote_release:
  * MF_FREE (best effort) + close + free the remote match finder. The
  * daemon also releases the match finder on disconnect, so a daemon that

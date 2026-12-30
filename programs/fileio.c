@@ -472,6 +472,7 @@ typedef struct {
     int      ready[FIO_PF_MAXBUF];  /* G35b : 1 once loaded[i] is final and the bytes are stable (atomic) */
     int      eof;             /* reader saw a short read / EOF */
     int      readErr;         /* reader saw ferror() */
+    ZSTD_CCtx* lender;        /* G63 : buf[] are the GPU server's */
     int      shmSlots;        /* G43 3d : slots allocated memfd-backed (registered
                                * for the daemon transport's zero-copy borrow) */
 } FIO_FeedPrefetcher;
@@ -518,13 +519,29 @@ static void* FIO_FeedPrefetcher_thread(void* arg)
     return NULL;
 }
 
+static void FIO_FeedPrefetcher_freeBuffers(FIO_FeedPrefetcher* pf)
+{
+    int j;
+    if (pf->lender) ZSTD_CCtx_returnGpuInputBuffers(pf->lender);
+    for (j = 0; j < pf->depth; j++) {
+        /* G43 3d : memfd-backed slots go through the registry's release ;
+         * malloc'd ones (and NULLs) through free(). The daemon may still
+         * hold a mapping of a released slot - its SCM_RIGHTS reference and
+         * mapping keep the memfd alive ; it never reads consumed bytes. */
+        if (!pf->lender && !ZSTD_gpuRing_release((void*)pf->buf[j]))
+            free(pf->buf[j]);
+        pf->buf[j] = NULL;
+    }
+    pf->lender = NULL;
+}
+
 /* Start prefetching `cap`-byte chunks from `src` into a ring of freshly
  * allocated buffers, and authorize the reader on the first `depth` chunks
  * immediately (the first _next() then waits on chunk 0 exactly like a
  * synchronous fread would have). ZSTD_GPU_PF_DEPTH selects the ring depth
  * (2..4, default 3). @return : 1 on success (the caller must call _stop()
  * once done), 0 on any failure (caller keeps the synchronous feed path). */
-static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t cap)
+static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t cap, ZSTD_CCtx* cctx)
 {
     int d = 3;
     int j;
@@ -543,7 +560,12 @@ static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t ca
     pf->fillNext = 0;
     pf->kickTo = (long long)d - 1;
     pf->doneSeq = -1;
-    for (j = 0; j < d; j++) {
+    {   void* bufs[FIO_PF_MAXBUF];
+        if (ZSTD_CCtx_borrowGpuInputBuffers(cctx, bufs, (unsigned)d, cap)) {
+            pf->lender = cctx;
+            for (j = 0; j < d; j++) pf->buf[j] = (U8*)bufs[j];
+    }   }
+    for (j = 0; j < d && pf->lender == NULL; j++) {
         /* G43 phase 3d : a memfd-backed slot when the library can give us
          * one (ZSTD_gpuRing_alloc registers it, so the remote transport can
          * hand the daemon the ring's own pages - no per-chunk copy) ; plain
@@ -579,12 +601,7 @@ _end_cond1:
 _end_mutex:
     pthread_mutex_destroy(&(pf->mx));
 _end:
-    for (j = 0; j < pf->depth; j++) {
-        /* registered memfd slots release themselves (unregister+munmap+close) */
-        if (!ZSTD_gpuRing_release((void*)pf->buf[j]))
-            free(pf->buf[j]);
-        pf->buf[j] = NULL;
-    }
+    FIO_FeedPrefetcher_freeBuffers(pf);
     return 0;
 }
 
@@ -639,7 +656,6 @@ static void FIO_FeedPrefetcher_next(FIO_FeedPrefetcher* pf,
  * in-flight read first (same blocking semantics as the synchronous path). */
 static void FIO_FeedPrefetcher_stop(FIO_FeedPrefetcher* pf)
 {
-    int j;
     if (!pf->thStarted)
         return;
     pthread_mutex_lock(&(pf->mx));
@@ -650,15 +666,7 @@ static void FIO_FeedPrefetcher_stop(FIO_FeedPrefetcher* pf)
     pthread_cond_destroy(&(pf->cvKick));
     pthread_cond_destroy(&(pf->cvReady));
     pthread_mutex_destroy(&(pf->mx));
-    for (j = 0; j < pf->depth; j++) {
-        /* G43 3d : memfd-backed slots go through the registry's release ;
-         * malloc'd ones (and NULLs) through free(). The daemon may still
-         * hold a mapping of a released slot - its SCM_RIGHTS reference and
-         * mapping keep the memfd alive ; it never reads consumed bytes. */
-        if (!ZSTD_gpuRing_release((void*)pf->buf[j]))
-            free(pf->buf[j]);
-        pf->buf[j] = NULL;
-    }
+    FIO_FeedPrefetcher_freeBuffers(pf);
     pf->thStarted = 0;
 }
 
@@ -2415,7 +2423,7 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
         int const singleChunk =
             (fileSize != UTIL_FILESIZE_UNKNOWN) && (fileSize <= (U64)syncIO->inCapacity);
         if (!pfEnvOff && !singleChunk)
-            pfOn = FIO_FeedPrefetcher_start(&pf, syncIO->srcFile, syncIO->inCapacity);
+            pfOn = FIO_FeedPrefetcher_start(&pf, syncIO->srcFile, syncIO->inCapacity, ress->cctx);
         if (pfOn) {
             const char* const primeEnv = getenv("ZSTD_GPU_PRIME");
             primeOn = (primeEnv == NULL) || (strcmp(primeEnv, "0") != 0);
