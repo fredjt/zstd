@@ -289,43 +289,17 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
         U32* const nextRep = zc->blockState.nextCBlock->rep;
         for (i = 0; i < nbSeq; i++)
         {
-            SeqDef* const seq = zc->seqStore.sequences + i;
             size_t const pos = seqs[i].position;
             size_t const litLength = pos - prevEnd;
-
-            /* Long-length tracking, exactly like the CPU ZSTD_storeSeqOnly() :
-             * a match longer than 65535 + MINMATCH (or a literal run longer
-             * than 65535) does not fit in the U16 field. The encoder recovers
-             * the full length from longLengthPos/longLengthType. A block is at
-             * most 128 KB and matches are non-overlapping, so at most one long
-             * length exists. */
-            if (litLength > 0xFFFF)
-            {
-                assert(zc->seqStore.longLengthType == ZSTD_llt_none);
-                zc->seqStore.longLengthType = ZSTD_llt_literalLength;
-                zc->seqStore.longLengthPos = (U32) i;
-            }
-            seq->litLength = (U16) litLength;
-            {
-                size_t const mlBase = seqs[i].matchLength - MINMATCH;
-                if (mlBase > 0xFFFF)
-                {
-                    assert(zc->seqStore.longLengthType == ZSTD_llt_none);
-                    zc->seqStore.longLengthType = ZSTD_llt_matchLength;
-                    zc->seqStore.longLengthPos = (U32) i;
-                }
-                seq->mlBase = (U16) mlBase;
-            }
+            U32 const ll0 = (litLength == 0);
             /* The GPU stores the raw offset (distance). */
-            {
-                U32 const ll0 = (litLength == 0);
-                seq->offBase = ZSTD_finalizeOffBase_gpu(seqs[i].offset, nextRep, ll0);
-                ZSTD_updateRep(nextRep, seq->offBase, ll0);
-            }
-
-            /* Copy the literal run before this match. */
-            ZSTD_memcpy(zc->seqStore.lit, srcB + prevEnd, litLength);
-            zc->seqStore.lit += litLength;
+            U32 const offBase = ZSTD_finalizeOffBase_gpu(seqs[i].offset, nextRep, ll0);
+            ZSTD_updateRep(nextRep, offBase, ll0);
+            /* G49 : the CPU match finders' own store : copies the (mostly
+             * short) literal runs 16 bytes at a time, and handles the lengths
+             * that do not fit in 16 bits. */
+            ZSTD_storeSeq(&zc->seqStore, litLength, srcB + prevEnd, srcB + srcSize,
+                          offBase, seqs[i].matchLength);
             prevEnd = pos + seqs[i].matchLength;
         }
         /* Trailing literals. */
@@ -335,9 +309,6 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
         }
     }
 
-    /* zc->seqStore.lit now points just past the last copied literal, and
-     * sequences points just past the last sequence. */
-    zc->seqStore.sequences = zc->seqStore.sequencesStart + nbSeq;
     gpuHostProfEnd(ht0, ht1);
 
     free(seqs);

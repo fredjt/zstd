@@ -41,9 +41,9 @@
  *    a ZSTD_GPU_MIN_MATCH-byte prefilter and a window-age check before the
  *    per-position count
  *    (G12). Greedy sequence resolution (non-overlapping, in position order)
- *    runs on the device (G13) : a sequential walk per block that jumps past
- *    each emitted match, with the match extension unrolled for memory-level
- *    parallelism (G18.1).
+ *    runs on the device (G13) : each block is split into segments that are
+ *    walked in parallel, one warp each, jumping past each emitted match;
+ *    matches that continue across a segment boundary are merged (G49).
  *
  * See doc/gpu_matchfinding_design.md for the full design rationale and the
  * tradeoffs vs. the CPU match finder.
@@ -83,16 +83,13 @@
  * grid (they are not histogram-bound). */
 #define ZSTD_GPU_RADIX_E        8u
 #define ZSTD_GPU_RADIX_POS      (ZSTD_GPU_THREADS * ZSTD_GPU_RADIX_E)  /* 1024 */
-/* The greedy extends each match with the whole CUDA block (one block per
- * frame block) : ZSTD_GPU_GREEDY_THREADS x 8 B per round, so a whole-block
- * match is ~64 rounds instead of the old single-warp ~512. The rounds are
- * pipelined (the next round's loads are issued while the current round's
- * ballots are aggregated), breaking the dependent load-latency chain. */
+/* G49 : the greedy splits each frame block into one segment per warp and
+ * parses the segments in parallel, so the walk's dependent-load chain is
+ * ZSTD_GPU_GREEDY_WARPS times shorter. */
 #define ZSTD_GPU_GREEDY_THREADS 256u
 #define ZSTD_GPU_GREEDY_WARPS   (ZSTD_GPU_GREEDY_THREADS / 32u)
-#define ZSTD_GPU_GREEDY_ROUND   (ZSTD_GPU_GREEDY_THREADS * 8u)
-/* G47 : bytes past the prefilter that warp 0 checks alone (32 lanes x 8 B). */
-#define ZSTD_GPU_GREEDY_WARP_SPAN (32u * 8u)
+#define ZSTD_GPU_GREEDY_SEG     (ZSTD_GPU_BLOCKSIZE / ZSTD_GPU_GREEDY_WARPS)   /* bytes per segment */
+#define ZSTD_GPU_GREEDY_SEGSEQS (ZSTD_GPU_MAX_SEQS / ZSTD_GPU_GREEDY_WARPS)    /* sequences per segment, max */
 #define ZSTD_GPU_MAX_POSBITS    23u                      /* bits for B*BLOCKSIZE (B=64) */
 /* G30 : radix digit width cap. Passes are ceil(hashLog/9) wide at most, so
  * bins <= 512 and the static shared arrays below (s_wcnt, s_digit, s_hist)
@@ -745,91 +742,81 @@ __global__ void gpuInsert(unsigned totalPos,
 }
 
 /* ======================================================================== */
-/* Device greedy (G18.1, cheapened for long matches) : one CUDA block of
- * ZSTD_GPU_GREEDY_THREADS (256) threads per frame block walks the positions in
- * order and emits non-overlapping matches, jumping past each emitted match
- * (pib += len) instead of stepping through the covered positions. Warp 0
- * drives the sequential walk (G47) : it tests 32 candidate slots per step and
- * resolves every match that ends within ZSTD_GPU_GREEDY_WARP_SPAN bytes of
- * the prefilter on its own (G48 : including its backward extension), with
- * warp-level primitives only (no block barrier per sequence). The other warps wait at the barrier. Only a longer
- * match is handed to the whole block, which cooperatively extends it : 256 threads x 8 bytes = 2 KB per round,
- * so a whole-block match is ~64 rounds of coalesced 64-bit loads (the old
- * single-warp walk was 32 lanes x 8 B = 256 B/round, ~512 rounds, and each
- * round waited on the previous round's loads - a dependent latency chain that
- * dominated the periodic-data cost). The rounds are now pipelined : the next
- * round's loads are issued before the current round's ballots are aggregated,
- * so two rounds are in flight and the chain is broken.
+/* Device greedy (G18.1; G47 warp-level walk; G49 segmented) : one CUDA block
+ * per frame block, one warp per ZSTD_GPU_GREEDY_SEG-byte segment of it.
  *
- * The first mismatch is a block-wide concept (the smallest byte position that
- * differs) but __ballot_sync is per-warp : each warp records its ballot in
- * shared memory (s_warpBallot) and the block scans the 8 ballots for the first
- * non-zero warp, then the first lane within it. That thread byte-scans its
- * 8-byte chunk to the exact position.
+ * Walk : each warp parses its own segment greedily, in position order. It
+ * tests 32 candidate slots per step, extends the first candidate backward over
+ * the pending literals and forward 256 bytes per step, emits the match and
+ * jumps past it. Only warp-level primitives are used. Matches are clipped at
+ * the segment's end, so the segments never overlap; a match's source may lie
+ * anywhere before it, as always.
  *
- * A first-mismatch scan (not a binary search) is required because the
- * per-chunk equality is not monotonic : the data may match, mismatch, then
- * match again. The match is capped at the block end, exactly like the CPU's
- * ZSTD_count (the source always has the bytes : qc + maxLen < the block end
- * < the window end).
+ * Stitch : when a segment starts with a match that continues the previous
+ * one (adjacent, same offset - a match clipped at the boundary), the two are
+ * merged, across any number of segments. The per-segment lists (d_tmp) are
+ * then copied into one contiguous list per frame block (d_seq), which is what
+ * the host reads. A match that is clipped and not continued costs at most one
+ * extra sequence per boundary.
  * ======================================================================== */
 __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned winBase,
                           const unsigned* __restrict__ d_blockMeta, unsigned B,
                           const unsigned* __restrict__ d_cand,
                           const unsigned* __restrict__ d_nbCand,
+                          ZSTD_GpuSequence* __restrict__ d_tmp,
                           ZSTD_GpuSequence* __restrict__ d_seq,
                           unsigned* __restrict__ d_nbSeq)
 {
     unsigned const i = blockIdx.x;   /* frame block */
     if (i >= B) return;
-    __shared__ unsigned s_pib, s_off, s_state;   /* state : 0 = walk, 1 = done */
-    __shared__ unsigned s_warpBallot[ZSTD_GPU_GREEDY_WARPS];
-    __shared__ unsigned s_exactPos;
+    __shared__ unsigned s_count[ZSTD_GPU_GREEDY_WARPS];            /* sequences found per segment */
+    __shared__ ZSTD_GpuSequence s_first[ZSTD_GPU_GREEDY_WARPS];
+    __shared__ ZSTD_GpuSequence s_last[ZSTD_GPU_GREEDY_WARPS];
+    __shared__ unsigned s_skip[ZSTD_GPU_GREEDY_WARPS];             /* 1 : first sequence merged away */
+    __shared__ unsigned s_dst[ZSTD_GPU_GREEDY_WARPS];              /* output index of the first kept one */
+    __shared__ unsigned s_fixIdx[ZSTD_GPU_GREEDY_WARPS];           /* merged sequence to patch ... */
+    __shared__ unsigned s_fixLen[ZSTD_GPU_GREEDY_WARPS];           /* ... and its final length (0 : none) */
+    if (d_nbCand[i] == 0) { if (threadIdx.x == 0) d_nbSeq[i] = 0; return; }
+
     unsigned const size = d_blockMeta[i*2+1];
     unsigned const absStart = d_blockMeta[i*2];
-    if (threadIdx.x == 0) {
-        s_pib = 0; s_off = 0;
-        s_state = (d_nbCand[i] == 0) ? 1 : 0;
-    }
-    __syncthreads();
-    if (s_state == 1) { if (threadIdx.x == 0) d_nbSeq[i] = 0; return; }
+    unsigned const w = threadIdx.x >> 5;
+    unsigned const lane = threadIdx.x & 31u;
+    unsigned const segStart = w * ZSTD_GPU_GREEDY_SEG;
+    unsigned const segEnd = (segStart + ZSTD_GPU_GREEDY_SEG < size) ? segStart + ZSTD_GPU_GREEDY_SEG : size;
+    ZSTD_GpuSequence* const tmp = d_tmp + ((size_t)i * ZSTD_GPU_MAX_SEQS + w * ZSTD_GPU_GREEDY_SEGSEQS);
+    const unsigned* const cands = d_cand + (size_t)i * ZSTD_GPU_BLOCKSIZE;
+    unsigned nb = 0;
 
-    unsigned const t = threadIdx.x;
-    unsigned const warpId = t >> 5;
-    unsigned const lane = t & 31u;
-    unsigned nbSeq = 0;
-    for (;;) {
-        /* Phase A (G47) : warp 0 walks the candidates and emits the short
-         * matches, until it meets a match longer than the warp span (left in
-         * s_pib / s_off for the block) or the end of the frame block. Every
-         * branch below depends on ballot / shuffle results or on values equal
-         * across the warp, so the 32 lanes stay converged. */
-        if (warpId == 0) {
-            unsigned pib = s_pib;
-            unsigned anchor = pib;   /* end of the previous match */
-            for (;;) {
-                /* G23.3 : the walk is bounded by pib + MATCH_CAP <= size, the
-                 * last slot the search is guaranteed to write (a candidate
-                 * needs 8 bytes to fit). Slots past it may hold stale data. */
-                if (pib + ZSTD_GPU_MATCH_CAP > size) {
-                    if (lane == 0) s_state = 1;
-                    break;
-                }
-                unsigned const slot = pib + lane;
-                unsigned const cand = (slot + ZSTD_GPU_MATCH_CAP <= size)
-                                    ? d_cand[i * ZSTD_GPU_BLOCKSIZE + slot] : 0u;   /* G37 : one word per slot */
-                unsigned const candMask = __ballot_sync(0xFFFFFFFFu, cand != 0);
-                if (candMask == 0) { pib += 32; continue; }
-                int const firstCand = __ffs(candMask) - 1;
-                unsigned const off = __shfl_sync(0xFFFFFFFFu, cand, firstCand);
-                pib += (unsigned)firstCand;
+    /* Walk. Every branch depends on ballot / shuffle results or on values
+     * equal across the warp, so the 32 lanes stay converged. */
+    {
+        unsigned pib = segStart;
+        unsigned anchor = segStart;   /* end of the previous match */
+        /* G23.3 : slots are only read up to pib + MATCH_CAP <= size, the last
+         * one the search is guaranteed to write. */
+        while (pib + ZSTD_GPU_MIN_MATCH <= segEnd && pib + ZSTD_GPU_MATCH_CAP <= size) {
+            unsigned const slot = pib + lane;
+            unsigned const cand = (slot + ZSTD_GPU_MIN_MATCH <= segEnd && slot + ZSTD_GPU_MATCH_CAP <= size)
+                                ? cands[slot] : 0u;   /* G37 : one word per slot */
+            unsigned const candMask = __ballot_sync(0xFFFFFFFFu, cand != 0);
+            if (candMask == 0) { pib += 32; continue; }
+            int const firstCand = __ffs(candMask) - 1;
+            unsigned const off = __shfl_sync(0xFFFFFFFFu, cand, firstCand);
+            pib += (unsigned)firstCand;
 
-                /* Extend forward : lane l checks the 8 bytes at MIN_MATCH + 8*l
-                 * (the prefilter already matched the first MIN_MATCH). */
-                unsigned const maxLen = size - pib;
-                const unsigned char* const base = d_window + (absStart + pib - winBase);
-                const unsigned char* const srcp = base - off;
-                unsigned end = ZSTD_GPU_MIN_MATCH + lane*8;
+            const unsigned char* const base = d_window + (absStart + pib - winBase);
+            const unsigned char* const srcp = base - off;
+            unsigned const maxLen = segEnd - pib;
+            /* G48 : backward, up to 32 bytes : lane l checks the byte l+1
+             * before the match. The source must stay in the device window. */
+            unsigned const canStep = (lane < pib - anchor) && (lane < (unsigned)(srcp - d_window));
+            unsigned const stop = !canStep || base[-1 - (int)lane] != srcp[-1 - (int)lane];
+            /* Forward : lane l checks the 8 bytes at len + 8*l (the prefilter
+             * already matched the first MIN_MATCH bytes). */
+            unsigned len = ZSTD_GPU_MIN_MATCH;
+            while (len < maxLen) {
+                unsigned end = len + lane*8;
                 unsigned mismatch = 0;
                 if (end + 8 <= maxLen) {
                     unsigned long long const diff = gpuRead64(base + end) ^ gpuRead64(srcp + end);
@@ -841,142 +828,66 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
                     while (end < maxLen && base[end] == srcp[end]) end++;
                     mismatch = (end < maxLen);
                 }
-                /* G48 : extend backward over the pending literals, up to 32
-                 * bytes : lane l checks the byte l+1 before the match. The
-                 * source must stay inside the device window. */
-                unsigned const canStep = (lane < pib - anchor) && (lane < (unsigned)(srcp - d_window));
-                unsigned const stop = !canStep || base[-1 - (int)lane] != srcp[-1 - (int)lane];
                 unsigned const misMask = __ballot_sync(0xFFFFFFFFu, mismatch);
-                unsigned const stopMask = __ballot_sync(0xFFFFFFFFu, stop);
-                unsigned const back = stopMask ? (unsigned)__ffs(stopMask) - 1u : 32u;
-                unsigned len;
-                pib -= back;
                 if (misMask) {
-                    len = back + __shfl_sync(0xFFFFFFFFu, end, __ffs(misMask) - 1);
-                } else if (ZSTD_GPU_MIN_MATCH + ZSTD_GPU_GREEDY_WARP_SPAN >= maxLen) {
-                    len = back + maxLen;   /* equal up to the end of the frame block */
-                } else {
-                    if (lane == 0) { s_pib = pib; s_off = off; }
-                    break;          /* long match : the whole block extends it */
+                    len = __shfl_sync(0xFFFFFFFFu, end, __ffs(misMask) - 1);
+                    break;
                 }
-                if (lane == 0) {
-                    ZSTD_GpuSequence* const sq = d_seq + (i * ZSTD_GPU_MAX_SEQS + nbSeq);
-                    sq->position = pib;
-                    sq->offset = off;
-                    sq->matchLength = len;
-                    nbSeq++;
-                }
-                pib += len;
-                anchor = pib;
+                len += 32u * 8u;
             }
+            if (len > maxLen) len = maxLen;
+            unsigned const stopMask = __ballot_sync(0xFFFFFFFFu, stop);
+            unsigned const back = stopMask ? (unsigned)__ffs(stopMask) - 1u : 32u;
+            if (lane == 0) {
+                ZSTD_GpuSequence sq;
+                sq.position = pib - back;
+                sq.offset = off;
+                sq.matchLength = len + back;
+                tmp[nb] = sq;
+                if (nb == 0) s_first[w] = sq;
+                s_last[w] = sq;
+            }
+            nb++;
+            pib += len;
+            anchor = pib;
         }
-        __syncthreads();
-        if (s_state == 1) break;
-        unsigned const pib = s_pib;
-        unsigned const off = s_off;
-        /* Phase B : the block cooperatively extends the long match at pib.
-         * The first M = ZSTD_GPU_MIN_MATCH bytes are known equal (the search's
-         * prefilter), so the extension covers [M, maxLen). Round r covers
-         * [M+GR*r, M+GR*(r+1)); thread t checks the 8 bytes at
-         * [M+GR*r+8t, +8). */
-        unsigned const a = absStart + pib;
-        unsigned const maxLen = size - pib;
-        const unsigned char* const base = d_window + (a - winBase);
-        const unsigned char* const srcp = d_window + (a - off - winBase);
-        unsigned len = ZSTD_GPU_MIN_MATCH;   /* already matched by the prefilter */
-        /* Full rounds : [len, len+GR) fully in range. Pipelined : the next
-         * round's loads (bn, sn) are issued before the current round's ballots
-         * are aggregated, so the current round's loads were issued last
-         * iteration and are in flight while this round is checked. */
-        unsigned done = 0;
-        unsigned long long b = 0, s = 0;
-        if (len + ZSTD_GPU_GREEDY_ROUND <= maxLen) {
-            unsigned const off0 = len + t*8;
-            b = gpuRead64(base + off0);
-            s = gpuRead64(srcp + off0);
-        }
-        while (!done && len + ZSTD_GPU_GREEDY_ROUND <= maxLen) {
-            unsigned long long bn = 0, sn = 0;
-            if (len + 2*ZSTD_GPU_GREEDY_ROUND <= maxLen) {
-                unsigned const offN = len + ZSTD_GPU_GREEDY_ROUND + t*8;
-                bn = gpuRead64(base + offN);
-                sn = gpuRead64(srcp + offN);
-            }
-            unsigned const bal = __ballot_sync(0xFFFFFFFFu, b != s);
-            if (lane == 0) s_warpBallot[warpId] = bal;
-            __syncthreads();
-            unsigned firstWarp = ZSTD_GPU_GREEDY_WARPS;
-            #pragma unroll
-            for (unsigned w = 0; w < ZSTD_GPU_GREEDY_WARPS; w++) {
-                if (firstWarp == ZSTD_GPU_GREEDY_WARPS && s_warpBallot[w] != 0) firstWarp = w;
-            }
-            if (firstWarp == ZSTD_GPU_GREEDY_WARPS) {
-                len += ZSTD_GPU_GREEDY_ROUND;   /* all 2 KB equal : advance */
-                b = bn; s = sn;                 /* the prefetch becomes current */
-            } else {
-                unsigned const fl = (unsigned)__ffs(s_warpBallot[firstWarp]) - 1;
-                unsigned const ft = firstWarp * 32 + fl;
-                if (t == ft) {
-                    unsigned local = len + ft*8;
-                    while (local < maxLen && base[local] == srcp[local]) local++;
-                    s_exactPos = local;
-                }
-                __syncthreads();
-                len = s_exactPos;
-                done = 1;
-            }
-        }
-        /* Tail : [len, maxLen) is < GR bytes (only if no mismatch in the full
-         * rounds). 256 threads x 8 B covers it in one round ; the last thread
-         * may be partially or fully out of range (its bytes are "equal"). */
-        if (!done) {
-            unsigned const offT = len + t*8;
-            unsigned mismatch = 0;
-            if (offT < maxLen) {
-                if (offT + 8 <= maxLen) {
-                    unsigned long long const bb = gpuRead64(base + offT);
-                    unsigned long long const ss = gpuRead64(srcp + offT);
-                    mismatch = (bb != ss);
-                } else {
-                    unsigned local = offT;
-                    while (local < maxLen && base[local] == srcp[local]) local++;
-                    mismatch = (local < maxLen);
-                }
-            }
-            unsigned const bal = __ballot_sync(0xFFFFFFFFu, mismatch);
-            if (lane == 0) s_warpBallot[warpId] = bal;
-            __syncthreads();
-            unsigned firstWarp = ZSTD_GPU_GREEDY_WARPS;
-            #pragma unroll
-            for (unsigned w = 0; w < ZSTD_GPU_GREEDY_WARPS; w++) {
-                if (firstWarp == ZSTD_GPU_GREEDY_WARPS && s_warpBallot[w] != 0) firstWarp = w;
-            }
-            if (firstWarp == ZSTD_GPU_GREEDY_WARPS) {
-                if (t == 0) s_exactPos = maxLen;   /* the whole tail is equal */
-            } else {
-                unsigned const fl = (unsigned)__ffs(s_warpBallot[firstWarp]) - 1;
-                unsigned const ft = firstWarp * 32 + fl;
-                if (t == ft) {
-                    unsigned local = len + ft*8;
-                    while (local < maxLen && base[local] == srcp[local]) local++;
-                    s_exactPos = local;
-                }
-            }
-            __syncthreads();
-            len = s_exactPos;
-        }
-        /* Phase C : thread 0 emits the sequence and advances the walk. */
-        if (t == 0) {
-            ZSTD_GpuSequence* const sq = d_seq + (i * ZSTD_GPU_MAX_SEQS + nbSeq);
-            sq->position = pib;
-            sq->offset = off;
-            sq->matchLength = len;
-            nbSeq++;
-            s_pib = pib + len;   /* jump past the emitted match */
-        }
-        __syncthreads();
+        if (lane == 0) s_count[w] = nb;
     }
-    if (t == 0) d_nbSeq[i] = nbSeq;
+    __syncthreads();
+
+    /* Stitch : thread 0 lays the segments out and merges across boundaries. */
+    if (threadIdx.x == 0) {
+        unsigned out = 0, lastEnd = 0, lastOff = 0, lastLen = 0;   /* lastOff == 0 : no sequence yet */
+        for (unsigned k = 0; k < ZSTD_GPU_GREEDY_WARPS; k++) {
+            unsigned const n = s_count[k];
+            s_skip[k] = 0; s_fixLen[k] = 0; s_dst[k] = out;
+            if (n == 0) continue;
+            if (lastOff == s_first[k].offset && lastEnd == s_first[k].position) {
+                lastLen += s_first[k].matchLength;
+                s_skip[k] = 1; s_fixIdx[k] = out - 1; s_fixLen[k] = lastLen;
+                lastEnd += s_first[k].matchLength;
+            }
+            out += n - s_skip[k];
+            if (n > s_skip[k]) {
+                lastOff = s_last[k].offset;
+                lastLen = s_last[k].matchLength;
+                lastEnd = s_last[k].position + lastLen;
+            }
+        }
+        d_nbSeq[i] = out;
+    }
+    __syncthreads();
+    {
+        ZSTD_GpuSequence* const seq = d_seq + (size_t)i * ZSTD_GPU_MAX_SEQS;
+        unsigned const skip = s_skip[w];
+        for (unsigned k = skip + lane; k < nb; k += 32) seq[s_dst[w] + k - skip] = tmp[k];
+        __syncthreads();
+        /* In order : a match merged over several segments is patched once per
+         * boundary, the last (longest) length wins. */
+        if (threadIdx.x == 0)
+            for (unsigned k = 0; k < ZSTD_GPU_GREEDY_WARPS; k++)
+                if (s_fixLen[k]) seq[s_fixIdx[k]].matchLength = s_fixLen[k];
+    }
 }
 
 
@@ -1798,6 +1709,10 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 (unsigned*)gpuMF->d_blockMeta[buf], count,
                 (unsigned*)gpuMF->d_cand,
                 (unsigned*)gpuMF->d_nbCand,
+                /* G49 : scratch for the per-segment lists. The radix is done
+                 * with keyA, and the next batch's runs later on this stream;
+                 * its 8 B per position exceed the 12 B per 4 positions used. */
+                (ZSTD_GpuSequence*)gpuMF->d_keyA,
                 (ZSTD_GpuSequence*)gpuMF->d_seq[buf],
                 (unsigned*)gpuMF->d_nbSeq[buf]);
             gpuProfRec(gpuMF, buf, 13, gpuMF->stream);

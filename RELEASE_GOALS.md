@@ -1604,3 +1604,10 @@ Shorter matches, backward extension and repcodes : the size gap to the CPU at
 -3 goes from +16.7% to +6.5% (`/usr/lib`) and +4.0% to +0.8% (`/usr/share`),
 for 25-31% more time. Numbers in `doc/perf_results.md` (G48). Still open : the
 GPU loses to the CPU's default multithreaded mode on wall time.
+
+## G49 (2026-12-29) : segmented greedy walk - DONE, positive, -3 1.7x faster
+
+Each block is walked as 8 parallel segments. The GPU no longer limits real
+files; startup and the single-threaded host encoder do. Numbers in
+`doc/perf_results.md` (G49). Next candidates : encoding on several host
+threads, and the daemon's transport on real files.

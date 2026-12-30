@@ -528,3 +528,37 @@ relative to the CPU with one thread) :
 G5 50/50 on the 3070, 3060 and 5070 Ti; 94 edge-case inputs/levels x chunk and
 sync paths round-trip through two decoders, with identical frames on all three
 GPUs; daemon == local.
+
+## G49 : segmented greedy + zstd's own sequence store - -3 1.7x faster (2026-12-29)
+
+After G48 the GPU was busy for 976 of the 1074 ms kernel span at -3 (nsys),
+853 ms of it in `gpuGreedy` : one warp still walked each 128 KB block from
+start to end. G49 gives each of the block's 8 warps a 16 KB segment, walks
+them in parallel, and merges a match that continues across a boundary. The
+long-match path (whole block, G18) is gone; a warp extends 256 B per step.
+The host then became the limit, so the seqstore conversion now uses
+`ZSTD_storeSeq` (16-byte literal copies) instead of one memcpy per run.
+
+CLI wall on the 3070, 256 MB inputs (see G48), median of 5 (G48 row :
+median of 3) :
+
+| arm | lib -1 | lib -3 | share -1 | share -3 |
+|---|---|---|---|---|
+| G48 | 1.10 s | 1.27 s | 0.95 s | 1.11 s |
+| G49 | 0.74 s | 0.76 s | 0.64 s | 0.70 s |
+| G49, daemon | 1.08 s | 1.28 s | 0.98 s | 1.11 s |
+| CPU, default threads | 0.34 s | 0.60 s | 0.34 s | 0.61 s |
+
+- greedy 6.6 -> 1.2 ms/batch, seqstore conversion 0.080 -> 0.051 ms/block.
+- Size : +0.01 to +0.03% vs G48 (clipped matches at segment boundaries).
+- 16 segments (8 KB) : no faster end to end, slightly larger. B = 32 blocks
+  per batch : slower with G49. Repeated text : ~0.31 s, unchanged.
+- The host waits only ~0.024 ms/block on the GPU now. What is left is startup
+  (~0.17 s for a 1 KB file) and the single-threaded host encoder.
+- The daemon is slower than the local GPU on large real files, although it
+  saves the startup : its transport has not been profiled on this content.
+
+G5 50/50 on the 3070, 3060 and 5070 Ti; 141 edge-case inputs/levels (including
+sizes and runs around the segment boundaries) x chunk and sync paths
+round-trip through two decoders, frames identical on all three GPUs;
+daemon == local.
