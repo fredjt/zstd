@@ -309,6 +309,10 @@ fi
 #     without one --gpu stays inert through the streaming API (frame == CPU).
 #     Engine : tests/gpu_sb_probe.c linked against the libzstd ZSTD_BIN was
 #     built with; the pin skips with a note when that link is not possible.
+#     A make build has no libzstd_gpu_shared.so : its CUDA objects sit in
+#     libzstd.a itself, so that link needs cudart and libstdc++ directly.
+#     (`make zstd` alone builds no libzstd.a : run `make -C lib libzstd.a`
+#     with the same ZSTD_CUDA flags to enable the pin.)
 if [ ! -f "$WORKDIR/g44_in.bin" ]; then
     gen g44_full 1048576 repeated
     head -c 65536 "$WORKDIR/g44_full" > "$WORKDIR/g44_dict.bin"
@@ -329,6 +333,7 @@ if [ ! -x "$SB" ]; then
         fi
         "${CC:-cc}" -O1 -I"$ROOT/lib" -I"$ROOT/lib/common" "$ROOT/tests/gpu_sb_probe.c" \
             -Wl,-rpath,"$libdir" -Wl,--start-group "$libdir/libzstd.a" -Wl,--end-group \
+            ${cudart:+"$cudart" "-Wl,-rpath,$(dirname -- "$cudart")" -lstdc++ -ldl} \
             -lm -lpthread -o "$SB" 2>>"$WORKDIR/sb_build.log" && break
     done
 fi

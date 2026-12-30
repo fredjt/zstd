@@ -464,3 +464,33 @@ CLI wall, L3, dev0 (shared machine), median (min) ms across two runs :
 Daemon + IPC is against the upstream-friendly-API non-goal - this is
 the POC extension, by design. Details, matrices and the harness story :
 `doc/gpu_poc_notes.md` (G43 + phase 4).
+
+## G47 : warp-level greedy walk - real files 1.9x faster (2026-12-29)
+
+The G32-G42 tuning was measured on repeated text, where each match jumps far
+ahead. On real files (256 MB head of a `/usr/lib` tar) `gpuGreedy` was
+11.3 ms of the ~12.6 ms of GPU work per batch : thread 0 tested candidate
+slots one at a time, and every sequence cost several block-wide barriers.
+(The profile's D2H line is mostly the wait on the next batch's greedy.)
+
+G47 lets warp 0 test 32 slots per step and resolve matches up to 264 B on its
+own; only longer ones go to the whole block. CLI wall on the 3070, idle
+machine, median of 6 :
+
+| input | level | before | after |
+|---|---|---|---|
+| real files | -1 | 1.81 s | 0.94 s |
+| real files | -3 | 1.82 s | 0.95 s |
+
+- greedy 11.3 -> 4.2 ms/batch; still the largest kernel (~40% of the profile).
+- Repeated text is unchanged within noise (~0.33 s, measured on the prototype
+  of the same kernel).
+- For scale, the CPU at -3 on the same file : ~2.06 s with one thread, ~0.60 s
+  with the default threads. The GPU still loses to the multithreaded default.
+- Ratio is unchanged and still behind the CPU (128.2 MB vs 109.9 MB
+  single-threaded at -3).
+
+Frames bit-identical to the previous kernel : 288 file/level cases over the
+3070, 3060 and 5070 Ti, including match lengths around the 264 B handover.
+G5 48/48 on all three, with the daemon and small-buffer cells running. The
+small-buffer pin now also links against a make-built `libzstd.a`.

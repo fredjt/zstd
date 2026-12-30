@@ -85,6 +85,8 @@
 #define ZSTD_GPU_GREEDY_THREADS 256u
 #define ZSTD_GPU_GREEDY_WARPS   (ZSTD_GPU_GREEDY_THREADS / 32u)
 #define ZSTD_GPU_GREEDY_ROUND   (ZSTD_GPU_GREEDY_THREADS * 8u)
+/* G47 : bytes past the prefilter that warp 0 checks alone (32 lanes x 8 B). */
+#define ZSTD_GPU_GREEDY_WARP_SPAN (32u * 8u)
 #define ZSTD_GPU_MAX_POSBITS    23u                      /* bits for B*BLOCKSIZE (B=64) */
 /* G30 : radix digit width cap. Passes are ceil(hashLog/9) wide at most, so
  * bins <= 512 and the static shared arrays below (s_wcnt, s_digit, s_hist)
@@ -741,9 +743,12 @@ __global__ void gpuInsert(unsigned totalPos,
 /* Device greedy (G18.1, cheapened for long matches) : one CUDA block of
  * ZSTD_GPU_GREEDY_THREADS (256) threads per frame block walks the positions in
  * order and emits non-overlapping matches, jumping past each emitted match
- * (pib += len) instead of stepping through the covered positions. Thread 0
- * drives the sequential walk (finding the match-starts); the whole block
- * cooperatively extends each match : 256 threads x 8 bytes = 2 KB per round,
+ * (pib += len) instead of stepping through the covered positions. Warp 0
+ * drives the sequential walk (G47) : it tests 32 candidate slots per step and
+ * resolves every match that ends within ZSTD_GPU_GREEDY_WARP_SPAN bytes of
+ * the prefilter on its own, with warp-level primitives only (no block
+ * barrier per sequence). The other warps wait at the barrier. Only a longer
+ * match is handed to the whole block, which cooperatively extends it : 256 threads x 8 bytes = 2 KB per round,
  * so a whole-block match is ~64 rounds of coalesced 64-bit loads (the old
  * single-warp walk was 32 lanes x 8 B = 256 B/round, ~512 rounds, and each
  * round waited on the previous round's loads - a dependent latency chain that
@@ -789,28 +794,72 @@ __global__ void gpuGreedy(const unsigned char* __restrict__ d_window, unsigned w
     unsigned const lane = t & 31u;
     unsigned nbSeq = 0;
     for (;;) {
-        /* Phase A : thread 0 finds the next match-start (or marks done). */
-        if (t == 0) {
-            /* G23.3 : the walk is bounded by pib + MATCH_CAP <= size, the
-             * last slot the search is guaranteed to write (a candidate needs
-             * 8 bytes to fit). Slots past it belonged to no position and
-             * used to be zeroed by the pre-search d_cand memset, which the
-             * fused clear removed; reading them could pick up stale data. */
+        /* Phase A (G47) : warp 0 walks the candidates and emits the short
+         * matches, until it meets a match longer than the warp span (left in
+         * s_pib / s_off for the block) or the end of the frame block. Every
+         * branch below depends on ballot / shuffle results or on values equal
+         * across the warp, so the 32 lanes stay converged. */
+        if (warpId == 0) {
             unsigned pib = s_pib;
-            unsigned off = 0;
-            while (pib + ZSTD_GPU_MATCH_CAP <= size) {
-                off = d_cand[i * ZSTD_GPU_BLOCKSIZE + pib];   /* G37 : one word per slot */
-                if (off != 0) break;
-                pib++;
+            for (;;) {
+                /* G23.3 : the walk is bounded by pib + MATCH_CAP <= size, the
+                 * last slot the search is guaranteed to write (a candidate
+                 * needs 8 bytes to fit). Slots past it may hold stale data. */
+                if (pib + ZSTD_GPU_MATCH_CAP > size) {
+                    if (lane == 0) s_state = 1;
+                    break;
+                }
+                unsigned const slot = pib + lane;
+                unsigned const cand = (slot + ZSTD_GPU_MATCH_CAP <= size)
+                                    ? d_cand[i * ZSTD_GPU_BLOCKSIZE + slot] : 0u;   /* G37 : one word per slot */
+                unsigned const candMask = __ballot_sync(0xFFFFFFFFu, cand != 0);
+                if (candMask == 0) { pib += 32; continue; }
+                int const firstCand = __ffs(candMask) - 1;
+                unsigned const off = __shfl_sync(0xFFFFFFFFu, cand, firstCand);
+                pib += (unsigned)firstCand;
+
+                /* Extend : lane l checks the 8 bytes at MATCH_CAP + 8*l (the
+                 * prefilter already matched the first MATCH_CAP bytes). */
+                unsigned const maxLen = size - pib;
+                const unsigned char* const base = d_window + (absStart + pib - winBase);
+                const unsigned char* const srcp = base - off;
+                unsigned end = ZSTD_GPU_MATCH_CAP + lane*8;
+                unsigned mismatch = 0;
+                if (end + 8 <= maxLen) {
+                    unsigned long long const diff = gpuRead64(base + end) ^ gpuRead64(srcp + end);
+                    if (diff) {
+                        mismatch = 1;
+                        end += (unsigned)(__ffsll((long long)diff) - 1) >> 3;
+                    }
+                } else if (end < maxLen) {
+                    while (end < maxLen && base[end] == srcp[end]) end++;
+                    mismatch = (end < maxLen);
+                }
+                unsigned const misMask = __ballot_sync(0xFFFFFFFFu, mismatch);
+                unsigned len;
+                if (misMask) {
+                    len = __shfl_sync(0xFFFFFFFFu, end, __ffs(misMask) - 1);
+                } else if (ZSTD_GPU_MATCH_CAP + ZSTD_GPU_GREEDY_WARP_SPAN >= maxLen) {
+                    len = maxLen;   /* equal up to the end of the frame block */
+                } else {
+                    if (lane == 0) { s_pib = pib; s_off = off; }
+                    break;          /* long match : the whole block extends it */
+                }
+                if (lane == 0) {
+                    ZSTD_GpuSequence* const sq = d_seq + (i * ZSTD_GPU_MAX_SEQS + nbSeq);
+                    sq->position = pib;
+                    sq->offset = off;
+                    sq->matchLength = len;
+                    nbSeq++;
+                }
+                pib += len;
             }
-            if (pib + ZSTD_GPU_MATCH_CAP > size) { s_state = 1; }
-            else { s_pib = pib; s_off = off; }
         }
         __syncthreads();
         if (s_state == 1) break;
         unsigned const pib = s_pib;
         unsigned const off = s_off;
-        /* Phase B : the block cooperatively extends the match at pib.
+        /* Phase B : the block cooperatively extends the long match at pib.
          * The first 8 bytes are known equal (the search's prefilter), so the
          * extension covers [8, maxLen). Round r covers [8+GR*r, 8+GR*(r+1));
          * thread t checks the 8 bytes at [8+GR*r+8t, +8). */
