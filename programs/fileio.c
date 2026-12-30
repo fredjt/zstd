@@ -40,6 +40,8 @@
 #  define FIO_GPU_FEED_PREFETCH 1
 #  include <pthread.h>   /* G35 : --gpu input feed prefetch reader thread */
 #  include <sys/mman.h>  /* madvise */
+#  include <sys/wait.h>
+#  include <unistd.h>
 #endif
 
 #if defined (_MSC_VER)
@@ -3110,13 +3112,89 @@ void FIO_displayCompressionParameters(const FIO_prefs_t* prefs)
 
 #undef INDEX
 
+#ifdef FIO_GPU_FEED_PREFETCH
+/* G64 : the GPU server's program : $ZSTD_GPU_SERVER_BIN, or next to ours (also in the
+ * source tree), or in the PATH. @return : 0 if there is none to be seen. */
+static int FIO_findGpuServer(char* path, size_t size)
+{
+    const char* const env = getenv("ZSTD_GPU_SERVER_BIN");
+    if (env != NULL && *env) return (size_t)snprintf(path, size, "%s", env) < size && access(path, X_OK) == 0;
+#ifdef __linux__
+    {   static const char* const places[] = { "zstd_gpu_server", "../gpu_server/zstd_gpu_server" };
+        char self[4096];
+        ssize_t const len = readlink("/proc/self/exe", self, sizeof(self) - 1);
+        if (len > 0) {
+            char* slash;
+            size_t u;
+            self[len] = '\0';
+            slash = strrchr(self, '/');
+            if (slash != NULL) *slash = '\0';
+            for (u = 0; slash != NULL && u < sizeof(places) / sizeof(places[0]); u++)
+                if ((size_t)snprintf(path, size, "%s/%s", self, places[u]) < size && access(path, X_OK) == 0) return 1;
+    }   }
+#endif
+    {   const char* dirs = getenv("PATH");
+        while (dirs != NULL && *dirs) {
+            size_t const len = strcspn(dirs, ":");
+            if (dirs[0] == '/' && (size_t)snprintf(path, size, "%.*s/zstd_gpu_server", (int)len, dirs) < size
+             && access(path, X_OK) == 0) return 1;
+            dirs += len + (dirs[len] == ':');
+    }   }
+    return 0;
+}
+
+/* G64 : with ZSTD_GPU_SERVER=auto, start the GPU server if it is not up. It is on its own
+ * from then on, and leaves when nobody has used it for a while. No other thread runs yet.
+ * Without it the GPU is used as usual. */
+static void FIO_startGpuServer(const FIO_prefs_t* prefs, U64 inputSize)
+{
+    char bin[4096], sock[256];
+    pid_t child;
+    if (!prefs->gpuEnabled) return;
+    if (inputSize != UTIL_FILESIZE_UNKNOWN && inputSize <= (1 MB)) return;   /* it would not be used */
+    if (!ZSTD_gpuMfRemote_autoMissing()) return;
+    if (!FIO_findGpuServer(bin, sizeof(bin))) {
+        DISPLAYLEVEL(3, "Note : ZSTD_GPU_SERVER=auto, but there is no zstd_gpu_server to start\n");
+        return;
+    }
+    if (!ZSTD_gpuMfRemote_sockPath(sock, sizeof(sock))) return;
+    child = fork();
+    if (child < 0) return;
+    if (child == 0) {
+        pid_t server;
+        setsid();
+        server = fork();   /* so that it is nobody's child */
+        if (server != 0) _exit(server < 0);
+        {   /* Nothing of ours : an inherited pipe would never end for its reader. */
+            int const null = open("/dev/null", O_RDWR);
+            long fd, max = sysconf(_SC_OPEN_MAX);
+            if (max < 0 || max > 65536) max = 65536;
+            if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0) _exit(1);
+            for (fd = 3; fd < max; fd++) close((int)fd);
+            signal(SIGINT, SIG_DFL);
+            if (chdir("/") != 0) _exit(1);
+            if (setenv("ZSTD_GPU_SERVER_SOCK", sock, 1) != 0) _exit(1);
+            execl(bin, "zstd_gpu_server", "--auto", (char*)NULL);
+            _exit(1);
+    }   }
+    {   int status = 1;
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        if (status == 0) ZSTD_gpuMfRemote_expect();
+    }
+}
+#endif
+
 int FIO_compressFilename(FIO_ctx_t* const fCtx, FIO_prefs_t* const prefs, const char* dstFileName,
                          const char* srcFileName, const char* dictFileName,
                          int compressionLevel, ZSTD_compressionParameters comprParams)
 {
     U64 const srcFileSize = UTIL_getFileSize(srcFileName);
-    cRess_t ress = FIO_createCResources(prefs, dictFileName, srcFileSize, compressionLevel, comprParams);
+    cRess_t ress;
     int result;
+#ifdef FIO_GPU_FEED_PREFETCH
+    FIO_startGpuServer(prefs, srcFileSize);
+#endif
+    ress = FIO_createCResources(prefs, dictFileName, srcFileSize, compressionLevel, comprParams);
 #ifdef ZSTD_CUDA
     /* G58 : one file, so the GPU can start now, and shut down while it is finished. */
     if (prefs->gpuEnabled && srcFileSize != UTIL_FILESIZE_UNKNOWN && ress.dict.dictBufferSize == 0)
@@ -3224,7 +3302,11 @@ int FIO_compressMultipleFilenames(FIO_ctx_t* const fCtx,
 {
     int status;
     int error = 0;
-    cRess_t ress = FIO_createCResources(prefs, dictFileName,
+    cRess_t ress;
+#ifdef FIO_GPU_FEED_PREFETCH
+    FIO_startGpuServer(prefs, UTIL_getTotalFileSize(inFileNamesTable, (unsigned)fCtx->nbFilesTotal));
+#endif
+    ress = FIO_createCResources(prefs, dictFileName,
         FIO_getLargestFileSize(inFileNamesTable, (unsigned)fCtx->nbFilesTotal),
         compressionLevel, comprParams);
 

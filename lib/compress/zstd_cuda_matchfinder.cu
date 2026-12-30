@@ -56,9 +56,7 @@
 #ifdef __linux__
 #  include <sys/syscall.h>   /* memfd_create */
 #endif
-#ifdef ZSTD_MULTITHREAD
-#  include <pthread.h>
-#endif
+#include <pthread.h>       /* the CUDA runtime needs it too, whatever ZSTD_MULTITHREAD says */
 
 #include "zstd_cuda_matchfinder.h"
 #include "zstd_gpu_mf_remote.h"   /* G43 phase 2b : remote (daemon-hosted) match finder dispatch */
@@ -87,6 +85,7 @@
 #define ZSTD_GPU_LAZY           3u                       /* positions after a match that may beat it */
 #define ZSTD_GPU_REP_MIN        4u                       /* shortest match at the previous offset */
 #define ZSTD_GPU_WINDOW_PAD     64u                      /* readable bytes after the device window */
+#define ZSTD_GPU_BATCH_BLOCKS   16u
 #define ZSTD_GPU_THREADS        256u                     /* threads per CUDA block */
 /* G36 : "fat" radix CUDA blocks. The radix pipeline's position kernels
  * (gpuFillHist, gpuRadixHist, gpuRadixScatter) each cover ZSTD_GPU_RADIX_E
@@ -1201,9 +1200,7 @@ typedef struct {
     int fd;          /* shared memory (G62), or -1 */
     int locked;      /* page-locked already (G63) */
     int running;
-#ifdef ZSTD_MULTITHREAD
     pthread_t thread;
-#endif
 } GpuHostBlock;
 
 static void* gpuHostBlock_fill(void* opaque)
@@ -1237,6 +1234,9 @@ static void* gpuHostBlock_fill(void* opaque)
     return NULL;
 }
 
+static GpuHostBlock g_earlyBlock;
+static void* gpuHostBlock_get(GpuHostBlock* hb);
+
 static void gpuHostBlock_start(GpuHostBlock* hb, size_t size)
 {
     hb->size = size;
@@ -1254,9 +1254,17 @@ static void gpuHostBlock_start(GpuHostBlock* hb, size_t size)
         }
         ZSTD_gpuMf_freeKeptHostBlock();
     }
-#ifdef ZSTD_MULTITHREAD
+    if (g_earlyBlock.running) {
+        *hb = g_earlyBlock;
+        g_earlyBlock.running = 0;
+        if (hb->size == size) return;
+        {   void* const block = gpuHostBlock_get(hb);
+            if (block) gpuHostBlock_release(block, hb->size, hb->fd);
+        }
+        hb->size = size;
+        hb->fd = -1;
+    }
     hb->running = !pthread_create(&hb->thread, NULL, gpuHostBlock_fill, hb);
-#endif
     if (!hb->running) (void)gpuHostBlock_fill(hb);
 }
 
@@ -1264,13 +1272,17 @@ static void gpuHostBlock_start(GpuHostBlock* hb, size_t size)
 static void* gpuHostBlock_get(GpuHostBlock* hb)
 {
     void* block;
-#ifdef ZSTD_MULTITHREAD
     if (hb->running) pthread_join(hb->thread, NULL);
-#endif
     hb->running = 0;
     block = hb->block;
     hb->block = NULL;
     return block;
+}
+
+void ZSTD_gpuMf_prepareHostBlock(void)
+{
+    if (g_shareHostBlock && !g_earlyBlock.running && g_keptBlock.block == NULL)
+        gpuHostBlock_start(&g_earlyBlock, ZSTD_gpuMf_hostBlockSize(ZSTD_GPU_BATCH_BLOCKS, ZSTD_GPU_MAX_SEQBUFS, ZSTD_GPU_SHARED_INBUFS));
 }
 
 size_t ZSTD_createGpuMatchFinder(
@@ -1285,8 +1297,10 @@ size_t ZSTD_createGpuMatchFinder(
      * local CUDA context - no device is touched, so no context-init floor
      * (G39) is paid and no G8 device claim is taken (the daemon enforces
      * its own one-session cap, refusing a second MF_CREATE with EBUSY). */
-    if (ZSTD_gpuMfRemote_wanted())
-        return ZSTD_gpuMfRemote_create(gpuMF, cParams, srcSize);
+    if (ZSTD_gpuMfRemote_wanted()) {
+        size_t const err = ZSTD_gpuMfRemote_create(gpuMF, cParams, srcSize);
+        if (!ZSTD_isError(err) || !ZSTD_gpuMfRemote_giveUp()) return err;
+    }
     if (!ZSTD_cudaAvailable()) return ERROR(GPU_cudaNotAvailable);
     /* POC: at most one GPU match finder per process. The claim must be atomic:
      * in multithreaded compression several worker contexts are initialized
@@ -1324,7 +1338,7 @@ size_t ZSTD_createGpuMatchFinder(
             if (w > ZSTD_GPU_WINDOW_MAX) w = ZSTD_GPU_WINDOW_MAX;
             mf->windowSize = (unsigned)w;
         }
-        mf->B = 16;   /* default batch size (G11.2 makes this adaptive) */
+        mf->B = ZSTD_GPU_BATCH_BLOCKS;   /* default batch size (G11.2 makes this adaptive) */
         if (mf->B > ZSTD_GPU_MAX_BATCH) mf->B = ZSTD_GPU_MAX_BATCH;
         mf->h_blockFd = -1;
         nbSeqBufs = g_shareHostBlock ? ZSTD_GPU_MAX_SEQBUFS : ZSTD_GPU_DEPTH;

@@ -6179,7 +6179,7 @@ static void ZSTD_gpuEnc_finishChunk(ZSTD_GpuEncoder* enc, const void* srcEnd, in
 static int ZSTD_gpuEnc_plan(ZSTD_strategy strategy, U64 total, U64* cpuStart)
 {
     const char* const startEnv = getenv("ZSTD_GPU_CPU_START");
-    if (startEnv == NULL && ZSTD_gpuMfRemote_wanted()) {
+    if (startEnv == NULL && ZSTD_gpuMfRemote_isUp()) {
         /* G62 : the GPU server is up already. Only connecting to it takes time. */
         *cpuStart = (total && total <= ZSTD_GPU_REMOTE_MIN) ? ZSTD_GPU_REMOTE_MIN : 0;
         return *cpuStart == 0;

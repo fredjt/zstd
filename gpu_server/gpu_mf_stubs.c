@@ -66,6 +66,11 @@ int ZSTD_gpuMfRemote_wanted(void)
     return 0;   /* these builds never act as a remote client */
 }
 
+int ZSTD_gpuMfRemote_giveUp(void)
+{
+    return 0;
+}
+
 size_t ZSTD_gpuMfRemote_create(ZSTD_GpuMatchFinder** outMF,
                                ZSTD_GpuCompressionParameters const* cParams,
                                size_t srcSizeHint)

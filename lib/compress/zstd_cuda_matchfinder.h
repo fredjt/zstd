@@ -379,6 +379,8 @@ size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF);
 void ZSTD_gpuMf_shareHostBlock(void);
 /* G63 : that memory is kept for the next match finder. This frees it, if there is none. */
 void ZSTD_gpuMf_freeKeptHostBlock(void);
+/* G64 : make that memory now, on another thread, for the first match finder. */
+void ZSTD_gpuMf_prepareHostBlock(void);
 size_t ZSTD_gpuBatch_finish(ZSTD_GpuMatchFinder* gpuMF, unsigned slot, unsigned seqBuf);
 
 void* ZSTD_gpuMf_mapShared(int fd, size_t size);

@@ -49,6 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <stdio.h>    /* G45 : the once-only ZSRV_CAP_DICT warning */
 #include <sys/socket.h>
@@ -73,16 +74,108 @@
 /* ---- process-wide env gate (cached, like the wrapper's host-prof gate) ---- */
 
 static int g_wanted = -1;
+static int g_noStart = -1;   /* G64 : the server was up when we asked first */
+static int g_expected = 0;   /* G64 : one has just been started, by the caller or another process */
 
+/* ZSTD_GPU_SERVER : 0 : off, 1 : use the server, 2 : "auto" (G64) */
+static int remote_mode(void)
+{
+    const char* const e = getenv("ZSTD_GPU_SERVER");
+    if (e == NULL || e[0] == '\0' || e[0] == '0') return 0;
+    return strcmp(e, "auto") == 0 ? 2 : 1;
+}
+
+/* Where the server listens. In auto mode, by default, a place of the user's own; with
+ * CUDA_VISIBLE_DEVICES set, one server per value. */
+int ZSTD_gpuMfRemote_sockPath(char* path, size_t size)
+{
+    const char* const sock = getenv("ZSTD_GPU_SERVER_SOCK");
+    int n;
+    if (sock != NULL && *sock != '\0') {
+        n = snprintf(path, size, "%s", sock);
+    } else if (remote_mode() != 2) {
+        n = snprintf(path, size, "%s", ZSRV_SOCK_DEFAULT);
+    } else {
+        const char* const dir = getenv("XDG_RUNTIME_DIR");
+        const char* const gpus = getenv("CUDA_VISIBLE_DEVICES");
+        char suffix[40] = "";
+        if (gpus != NULL) {
+            size_t u, len = 1;
+            suffix[0] = '-';
+            for (u = 0; gpus[u] && len < sizeof(suffix) - 1; u++)
+                suffix[len++] = ((gpus[u] >= '0' && gpus[u] <= '9') || (gpus[u] >= 'a' && gpus[u] <= 'z')
+                              || (gpus[u] >= 'A' && gpus[u] <= 'Z')) ? gpus[u] : '_';
+            suffix[len] = '\0';
+        }
+        n = (dir != NULL && dir[0] == '/') ?
+            snprintf(path, size, "%s/zstd_gpu_server%s.sock", dir, suffix) :
+            snprintf(path, size, "/tmp/zstd_gpu_server-%lu%s.sock", (unsigned long)geteuid(), suffix);
+    }
+    return n > 0 && (size_t)n < size && (size_t)n < sizeof(((struct sockaddr_un*)0)->sun_path);
+}
+
+static int remote_connect(void);
+
+/* The server says so in its lock file (<socket>.lock). */
+static int remote_isReady(void)
+{
+    char path[sizeof(((struct sockaddr_un*)0)->sun_path) + 8];
+    char c = 0;
+    int fd;
+    if (!ZSTD_gpuMfRemote_sockPath(path, sizeof(path) - 8)) return 0;
+    strcat(path, ".lock");
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    if (read(fd, &c, 1) != 1) c = 0;
+    close(fd);
+    return c == ZSRV_READY;
+}
+
+/* The answers must not change while a frame is compressed. Several threads may ask. */
 int ZSTD_gpuMfRemote_wanted(void)
 {
-    int wanted = __atomic_load_n(&g_wanted, __ATOMIC_RELAXED);   /* several threads ask */
+    int wanted = __atomic_load_n(&g_wanted, __ATOMIC_RELAXED);
     if (wanted < 0) {
-        const char* const e = getenv("ZSTD_GPU_SERVER");
-        wanted = (e != NULL && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        int const mode = remote_mode();
+        int up = (mode == 1);
+        if (mode == 2 && !g_expected) {
+            int const fd = remote_connect();
+            if (fd >= 0) {
+                close(fd);
+                /* It listens before it is ready : not `up` then, but it soon will be. */
+                up = remote_isReady();
+                if (!up) g_expected = 1;
+            }
+        }
+        wanted = up || (mode == 2 && g_expected);
+        __atomic_store_n(&g_noStart, up, __ATOMIC_RELAXED);
         __atomic_store_n(&g_wanted, wanted, __ATOMIC_RELAXED);
     }
     return wanted;
+}
+
+int ZSTD_gpuMfRemote_isUp(void)
+{
+    (void)ZSTD_gpuMfRemote_wanted();
+    return __atomic_load_n(&g_noStart, __ATOMIC_RELAXED) > 0;
+}
+
+int ZSTD_gpuMfRemote_autoMissing(void)
+{
+    return remote_mode() == 2 && !ZSTD_gpuMfRemote_wanted();
+}
+
+void ZSTD_gpuMfRemote_expect(void)
+{
+    g_expected = 1;
+    __atomic_store_n(&g_wanted, -1, __ATOMIC_RELAXED);
+}
+
+int ZSTD_gpuMfRemote_giveUp(void)
+{
+    if (remote_mode() != 2) return 0;
+    __atomic_store_n(&g_wanted, 0, __ATOMIC_RELAXED);   /* but isUp() stays : see there */
+    return 1;
 }
 
 /* ---- G43 phase 3b : shm gates (parsed once, at create) ----
@@ -274,20 +367,33 @@ static int remote_read_full(int fd, void* buf, size_t n)
 
 static int remote_connect(void)
 {
-    const char* sockPath = getenv("ZSTD_GPU_SERVER_SOCK");
     struct sockaddr_un addr;
-    int fd;
-    if (sockPath == NULL || *sockPath == '\0') sockPath = ZSRV_SOCK_DEFAULT;
-    fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    /* G64 : a server that has just been started listens after a few ms (long before it is
+     * ready, but it answers when it is). */
+    int tries = g_expected ? 250 : 1;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sockPath, sizeof(addr.sun_path) - 1);
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+    if (!ZSTD_gpuMfRemote_sockPath(addr.sun_path, sizeof(addr.sun_path))) return -1;
+    while (tries--) {
+        int const fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+#ifdef SO_PEERCRED
+            /* In auto mode nobody has said whose server this is : only ours will do. */
+            struct ucred peer;
+            socklen_t len = sizeof(peer);
+            if (remote_mode() == 2
+             && (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || peer.uid != geteuid())) {
+                close(fd);
+                return -1;
+            }
+#endif
+            return fd;
+        }
         close(fd);
-        return -1;
+        if (tries) usleep(2000);
     }
-    return fd;
+    return -1;
 }
 
 /* Send one tagged message. Payload may be NULL when length == 0. */

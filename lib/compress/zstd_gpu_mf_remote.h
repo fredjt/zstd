@@ -52,6 +52,22 @@ extern "C" {
 int ZSTD_gpuMfRemote_wanted(void);
 
 /**
+ * G64 : ZSTD_GPU_SERVER=auto. A server of the user's own is used if it is up; if not, the
+ * caller may start one (the library does not start processes) :
+ * autoMissing : 1 : it is not up. Otherwise nothing is to be done.
+ * expect : one has been started. Call it before anything else asks for the server.
+ * giveUp : it does not work. @return : 1 : use a local GPU, from now on.
+ * isUp : 1 if a server was there from the beginning, so that the GPU can be used at once.
+ *        This never changes, unlike `wanted` : the layout of a frame depends on it.
+ * sockPath : @return : 0 if it does not fit.
+ */
+int ZSTD_gpuMfRemote_autoMissing(void);
+void ZSTD_gpuMfRemote_expect(void);
+int ZSTD_gpuMfRemote_giveUp(void);
+int ZSTD_gpuMfRemote_isUp(void);
+int ZSTD_gpuMfRemote_sockPath(char* path, size_t size);
+
+/**
  * ZSTD_gpuMfRemote_create:
  * Connect to the daemon, MF_CREATE with the given parameters, and return
  * a ZSTD_GpuMatchFinder with remoteFd >= 0 in *outMF. On failure *outMF

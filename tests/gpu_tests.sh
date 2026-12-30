@@ -666,6 +666,46 @@ else
     note "G62 server cells SKIPPED (no daemon listening on $G62_SOCK)"
 fi
 
+# --- G64 : ZSTD_GPU_SERVER=auto starts a server, shares it, and lets it go. Needs the
+# server's program : $ZSTD_GPU_SERVER_BIN, or the one built in the source tree.
+G64_BIN="${ZSTD_GPU_SERVER_BIN:-$(dirname "$ZSTD_BIN")/../gpu_server/zstd_gpu_server}"
+if [ -x "$G64_BIN" ]; then
+    G64_SOCK="$WORKDIR/auto.sock"
+    g64() {   # name, output, input, options ...
+        g64_name=$1; g64_out=$2; g64_in=$3; shift 3
+        if env "$@" ZSTD_GPU_SERVER=auto ZSTD_GPU_SERVER_SOCK="$G64_SOCK" ZSRV_IDLE_SEC=2 \
+               "$ZSTD_BIN" -q -3 -T4 --gpu -f "$g64_in" -o "$WORKDIR/$g64_out" 2>"$WORKDIR/auto.err" \
+           && [ ! -s "$WORKDIR/auto.err" ] \
+           && "$ZSTD_BIN" -q -d -c "$WORKDIR/$g64_out" 2>/dev/null | cmp -s - "$g64_in"; then
+            pass=$((pass + 1)); note "G64 auto : $g64_name OK"
+        else
+            failcase "G64 auto : $g64_name"; showerr "$WORKDIR/auto.err"
+        fi
+    }
+    env -u ZSTD_GPU_SERVER ZSTD_GPU_CPU_START=0 "$ZSTD_BIN" -q -3 -T4 --gpu -f "$WORKDIR/nomf_in" -o "$WORKDIR/auto_ref.zst"
+    g64 "first run, starts the server" auto1.zst "$WORKDIR/nomf_in" ZSTD_GPU_SERVER_BIN="$G64_BIN"
+    if [ -S "$G64_SOCK" ]; then
+        pass=$((pass + 1)); note "G64 auto : the server is up OK"
+    else
+        failcase "G64 auto : no server"
+    fi
+    g64 "second run, uses it" auto2.zst "$WORKDIR/nomf_in" ZSTD_GPU_SERVER_BIN=/nonexistent
+    if cmp -s "$WORKDIR/auto2.zst" "$WORKDIR/auto_ref.zst"; then
+        pass=$((pass + 1)); note "G64 auto : the server's frame OK"
+    else
+        failcase "G64 auto : not the server's frame"
+    fi
+    g64_i=0; while [ -S "$G64_SOCK" ] && [ $g64_i -lt 80 ]; do sleep 0.1; g64_i=$((g64_i + 1)); done
+    if [ ! -e "$G64_SOCK" ]; then
+        pass=$((pass + 1)); note "G64 auto : the server has left OK"
+    else
+        failcase "G64 auto : the server is still there"
+    fi
+    g64 "no server to start" auto3.zst "$WORKDIR/nomf_in" ZSTD_GPU_SERVER_BIN=/nonexistent PATH=/usr/bin:/bin
+else
+    note "G64 auto cells SKIPPED (no server at $G64_BIN)"
+fi
+
 # --- baseline : the same binary without --gpu stays valid -----------------------
 gen base_rep 1048576 repeated
 gen base_rnd 1048576 random

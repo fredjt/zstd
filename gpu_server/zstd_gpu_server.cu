@@ -71,6 +71,7 @@
 #include <sys/un.h>
 #include <sys/mman.h>   /* G43 phase 3b : mmap the client's memfd chunk */
 #include <sys/stat.h>   /* G43 phase 3b : fstat the received fd */
+#include <sys/file.h>   /* flock */
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <cuda_runtime.h>
@@ -174,6 +175,11 @@ static unsigned char g_emptyByte = 0;   /* valid non-NULL src for srcSize == 0 *
 
 static volatile int g_shutdown = 0;   /* set under g_mfLock by the SHUTDOWN handler */
 static int g_srvFd = -1;              /* listener, swept on SHUTDOWN to wake accept */
+/* G64 : started by a client (--auto). It leaves when it has been idle for g_idleSec. */
+static int g_auto = 0;
+static int g_autoLeft = 0;            /* the socket may be another server's already */
+static int g_lockFd = -1;
+static char const* g_sockPath = NULL;
 static int g_timeLog = 0;             /* ZSRV_TIME=1 : per-message marks */
 
 /* ====================================================================== */
@@ -690,6 +696,27 @@ static void* zsrv_idle_thread(void* arg)
         ts.tv_sec = 0; ts.tv_nsec = 500 * 1000 * 1000L;
         nanosleep(&ts, NULL);
         if (g_idleSec <= 0) continue;
+        if (g_auto) {
+            int j, active = 0;
+            pthread_mutex_lock(&g_sessLock);
+            for (j = 0; j < ZSRV_MAX_SESSIONS; j++) active += g_sess[j].inUse;
+            pthread_mutex_unlock(&g_sessLock);
+            pthread_mutex_lock(&g_mfLock);
+            if (!active && !g_mfOwned && zsrv_now_ms() - g_lastActivityMs >= g_idleSec * 1000.0) {
+                /* From here on a client finds no server, and may start another one. One
+                 * that has just connected gets no answer, and does without. */
+                unlink(g_sockPath);
+                g_autoLeft = 1;
+                if (g_lockFd >= 0) { close(g_lockFd); g_lockFd = -1; }
+                g_shutdown = 1;
+                pthread_cond_broadcast(&g_mfCond);
+                pthread_mutex_unlock(&g_mfLock);
+                fprintf(stderr, "zstd-gpu-server: idle, leaving\n");
+                shutdown(g_srvFd, SHUT_RDWR);
+                return NULL;
+            }
+            pthread_mutex_unlock(&g_mfLock);
+        }
         pthread_mutex_lock(&g_mfLock);
         if (g_mf != NULL && !g_mfOwned && g_lastActivityMs > 0) {
             double const idle = (zsrv_now_ms() - g_lastActivityMs) / 1000.0;
@@ -1393,7 +1420,49 @@ static void gpu_server_on_fatal(int sig)
     _exit(128 + sig);
 }
 
-int main(void)
+/* G64 : only one server per socket. A second one would take the socket away from it.
+ * @return : 0 : it is ours */
+static int zsrv_lock(const char* sockPath)
+{
+    char path[sizeof(((struct sockaddr_un*)0)->sun_path) + 8];
+    if ((size_t)snprintf(path, sizeof(path), "%s.lock", sockPath) >= sizeof(path)) return -1;
+    g_lockFd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (g_lockFd < 0) return -1;
+    if (flock(g_lockFd, LOCK_EX | LOCK_NB) != 0) { close(g_lockFd); g_lockFd = -1; return -1; }
+    return ftruncate(g_lockFd, 0);   /* not ready */
+}
+
+static int zsrv_listen(const char* sock_path)
+{
+    struct sockaddr_un addr;
+    int srv;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) { fprintf(stderr, "zstd-gpu-server: socket path too long\n"); return -1; }
+    if (zsrv_lock(sock_path)) {
+        fprintf(stderr, "zstd-gpu-server: another server is running on %s (or %s.lock cannot be opened)\n", sock_path, sock_path);
+        return -1;
+    }
+    unlink(sock_path);
+    srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (srv < 0) { perror("zstd-gpu-server: socket"); return -1; }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strcpy(addr.sun_path, sock_path);
+    if (g_auto) umask(0077);   /* for this user only */
+    if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("zstd-gpu-server: bind");
+        close(srv);
+        return -1;
+    }
+    if (listen(srv, ZSRV_MAX_SESSIONS) < 0) {
+        perror("zstd-gpu-server: listen");
+        close(srv);
+        unlink(sock_path);
+        return -1;
+    }
+    return srv;
+}
+
+int main(int argc, char** argv)
 {
     /* Classic daemon hygiene (what daemon(3) does) : fds 0, 1 and 2 must
      * all be open. A launcher that leaves stdin closed makes fd 0 the
@@ -1471,14 +1540,31 @@ int main(void)
         pthread_condattr_destroy(&attr);
     }
 
+    if (argc > 1) {
+        if (argc == 2 && strcmp(argv[1], "--auto") == 0) g_auto = 1;
+        else {
+            fprintf(stderr, "usage : %s [--auto]\n  --auto : exit when idle (zstd starts it like this with ZSTD_GPU_SERVER=auto)\n", argv[0]);
+            return 1;
+        }
+    }
+    if (g_auto && g_idleSec <= 0) g_idleSec = 300.0;
+
+    /* G64 : listen first. Clients can connect at once, and are served when CUDA is up. */
+    g_sockPath = sock_path;
+    int const srv = zsrv_listen(sock_path);
+    if (srv < 0) return 1;
+
+    ZSTD_gpuMf_prepareEnv();       /* as in zstd : CUDA starts faster with fewer queues */
     ZSTD_gpuMf_shareHostBlock();   /* G62 */
+    ZSTD_gpuMf_prepareHostBlock();
 
     /* Bring the context up once. This is the cost every client avoids. */
     cudaError_t err = cudaFree(0);
     if (err != cudaSuccess) {
         fprintf(stderr, "zstd-gpu-server: cudaFree(0) failed: %s\n",
                 cudaGetErrorString(err));
-        return 1;
+        unlink(sock_path);
+        _exit(1);   /* the clients that are waiting go on without us */
     }
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1493,25 +1579,10 @@ int main(void)
             "result %lld), listening on %s\n", prop.name, dev, warm, sock_path);
     fflush(stderr);
 
-    unlink(sock_path);
-    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (srv < 0) { perror("zstd-gpu-server: socket"); return 1; }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
-    if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("zstd-gpu-server: bind");
-        close(srv);
-        return 1;
-    }
-    if (listen(srv, ZSRV_MAX_SESSIONS) < 0) {
-        perror("zstd-gpu-server: listen");
-        close(srv);
-        unlink(sock_path);
-        return 1;
-    }
     g_srvFd = srv;
+    {   char const ready = ZSRV_READY;
+        if (write(g_lockFd, &ready, 1) != 1) { /* clients think it is still starting : slower, no harm */ }
+    }
 
     /* G43 phase 3e : the idle clock starts at daemon start ; the watcher
      * thread runs for the daemon's whole life (two wakeups a second, and
@@ -1633,7 +1704,7 @@ int main(void)
                     "session threads still active\n");
             fflush(stderr);
             close(srv);
-            unlink(sock_path);
+            if (!g_autoLeft) unlink(sock_path);
             _exit(0);
         }
     }
@@ -1649,7 +1720,7 @@ int main(void)
         g_mf = NULL;
     }
     close(srv);
-    unlink(sock_path);
+    if (!g_autoLeft) unlink(sock_path);
     fprintf(stderr, "zstd-gpu-server: shut down\n");
     return 0;
 }

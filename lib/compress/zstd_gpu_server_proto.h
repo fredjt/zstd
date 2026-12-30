@@ -51,6 +51,7 @@
 #include <stdint.h>
 
 #define ZSRV_SOCK_DEFAULT   "/tmp/zstd_gpu_server.sock"
+#define ZSRV_READY          'R'           /* G64 : first byte of <socket>.lock, once the server is ready */
 #define ZSRV_MAGIC          0x55525653u   /* "SVRU" */
 #define ZSRV_PROTO_VERSION  2u
 

@@ -1264,3 +1264,38 @@ cases, clients and daemons killed, old and new versions mixed, delays inside the
 sanitizers on both sides); context probe (new : borrowed buffers, with frames abandoned
 half-way, never started, or of another size than announced). After those, one harmless race
 found by the thread sanitizer was fixed, and that part repeated.
+
+## G64 : the server starts by itself - ZSTD_GPU_SERVER=auto (2026-12-30)
+
+Until now somebody had to start the daemon. With ZSTD_GPU_SERVER=auto (off by default),
+zstd --gpu does it when there is none, and the daemon leaves after 5 idle minutes.
+
+- The run that starts it does not wait for it : its CPU start goes on until the daemon is
+  ready, as for a GPU of its own. It has no CUDA to shut down at the end, which pays for
+  starting the process.
+- The daemon listens before it initializes CUDA, and says in its lock file when it is
+  ready. A client that comes in between compresses its start on the CPU too.
+- One daemon per user (and per CUDA_VISIBLE_DEVICES) : private socket, checked owner,
+  and a lock, so that several clients at once do not start several. The lock also keeps
+  a second daemon started by hand from taking the first one's socket away.
+- If there is no program to start, or it does not work : the GPU is used as usual.
+- The daemon uses 2 hardware queues, as zstd does (G52), instead of CUDA's 8 : ready ~80
+  ms sooner. No difference afterwards.
+
+CLI wall, -3, 4 threads, output to memory, median of 5 :
+
+| | off | first run | later runs |
+|---|---|---|---|
+| 3070, lib (256 MB) | 328 ms | 324 ms | **162 ms** |
+| 3070, first 64 MB | 168 ms | 192 ms | **57 ms** |
+| 3070, first 16 MB, once the daemon is ready | 72 ms | 91 ms | **24 ms** |
+| 3060, lib (256 MB) | 392 ms | 377 ms | **240 ms** |
+| 3060, first 64 MB | 177 ms | 192 ms | **76 ms** |
+
+Also : the host buffers are now really filled while CUDA initializes. In G62 that was
+only so in a build with ZSTD_MULTITHREAD defined for nvcc, which the Makefile's is not.
+
+Verified on the 3070 and 3060 : the checks of G63; 6 new cells in the suite; starting,
+sharing and leaving, 6 clients at once without a daemon, clients interrupted while they
+start one, daemons killed, a wrong or missing program, no GPU, clients that arrive just as
+the daemon leaves.

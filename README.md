@@ -311,6 +311,21 @@ sh gpu_server/build.sh
 ZSTD_GPU_SERVER=1 zstd --gpu -1 input
 ```
 
+With `ZSTD_GPU_SERVER=auto`, `zstd --gpu` starts the daemon itself when it is
+not running yet (that run compresses on the CPU until it is ready) :
+
+```sh
+export ZSTD_GPU_SERVER=auto
+zstd --gpu -3 input
+```
+
+Such a daemon belongs to the user (its socket is in `$XDG_RUNTIME_DIR`, or
+`/tmp`), and exits after `ZSRV_IDLE_SEC` seconds without work (default 300);
+until then it holds ~200 MB of GPU memory. There is one per value of
+`CUDA_VISIBLE_DEVICES`. The program is searched next to `zstd`, in
+`../gpu_server` from there, and in the `PATH`, or it is `ZSTD_GPU_SERVER_BIN`.
+Without it, or if it does not work, the GPU is used as usual.
+
 The daemon and its three tools can also be built through CMake instead
 (opt-in `ZSTD_BUILD_GPU_SERVER`, needs nvcc ; `build.sh` above stays the
 zero-CMake path) :
@@ -324,7 +339,8 @@ cmake --build build -j
 
 The socket path defaults to `/tmp/zstd_gpu_server.sock` ; daemon and
 clients both read `ZSTD_GPU_SERVER_SOCK` to point elsewhere.
-`ZSTD_GPU_SERVER` takes any non-empty value other than `0`. The daemon
+`ZSTD_GPU_SERVER` takes `auto`, or any other non-empty value than `0`.
+Only one daemon runs per socket. The daemon
 serves up to 64 concurrent clients (one thread per connection), keeps the
 warmed match finder alive between runs (`ZSRV_KEEPALIVE=0` disables), and
 frees its VRAM after `ZSRV_IDLE_SEC` seconds without a client (default
@@ -341,7 +357,7 @@ on the CPU; one GPU context per process. Speed depends on the data and the
 machine. On real files (RTX 3070, 4 threads), `--gpu -3` takes about a third less
 time than the CPU at 256 MB and less than half as long at 1 GB, for output of the
 same size (-0.9% to +0.1%). `-1` gives 1-4% smaller output than the CPU, and is
-faster on larger files (about 40% at 1 GB). See G51 to G63 in
+faster on larger files (about 40% at 1 GB). See G51 to G64 in
 `doc/perf_results.md`.
 
 ## Testing

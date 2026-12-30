@@ -1718,3 +1718,10 @@ Through the server, ~15% less wall time at 256 MB on the 3070 and 5% on the 3060
 less at 16 MB on the 3070. Same frames. Numbers in `doc/perf_results.md` (G63). Next
 candidates : starting the daemon on demand, and the encoder threads, which are the limit
 with 4 threads.
+
+## G64 (2026-12-30) : ZSTD_GPU_SERVER=auto - DONE, positive
+
+zstd --gpu starts the GPU server when it is needed, and the server leaves when it is idle :
+half the time for 256 MB, a third for 64 MB, from the second run on. Off by default.
+Numbers in `doc/perf_results.md` (G64). Next candidate : the encoder threads, which are the
+limit with 4 threads.
