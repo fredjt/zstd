@@ -552,6 +552,7 @@ struct ZSTD_CCtx_s {
     /* GPU-accelerated match finder */
     void* gpuMF;  /* ZSTD_GpuMatchFinder* - opaque handle */
     int gpuNoHistory;  /* the CPU match finder must not look at the data before the next block */
+    int gpuNoMF;  /* G62 : creating gpuMF has failed; not again within this frame */
     int gpuHold;  /* G51 : this chunk's blocks belong to the CPU, even with a live gpuMF */
     int gpuLast;  /* G58 : the next (1) or current (2) frame is the last one for the GPU */
     int gpuCpuJobs;  /* G51 : this frame may have CPU jobs (no dictionary, no LDM) */

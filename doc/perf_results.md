@@ -1162,3 +1162,50 @@ Tried and dropped :
   mostly take turns.
 
 Verified : as G60. The sort unit test has the layout of the largest real batch now.
+
+## G62 : the GPU server on the library's pipeline - twice as fast (2026-12-30)
+
+CUDA's startup (~150 ms) and shutdown (~45 ms) are fixed costs of a process : exiting
+without a shutdown takes as long, CPU load next to them does not matter, and loading the
+driver's libraries in parallel gains nothing. The daemon avoids both, but had none of the
+work since G43 : one round trip per 128 KB block, sequences copied through a socket, no
+view of the next chunk, and still a CPU start.
+
+- The client now runs the batch pipeline itself, with the same code as for a local GPU,
+  in the daemon's page-locked buffers (ZSRV_TAG_MF_ATTACH, a memfd). Only "submit this
+  batch" (socket, no reply) and the number of finished batches (shared memory, futex)
+  go back and forth. Dictionaries, --long, -T1 and early jobs (G60) come for free.
+- No CPU start with a server. Frames up to 1 MB stay on the CPU.
+- Old clients and old daemons still work with the new ones, the old way.
+
+CLI wall, 4 threads, 3070, runs interleaved, output to memory, median of 9 (1 GB : 4) :
+
+| | server, before | **server, G62** | no server | CPU |
+|---|---|---|---|---|
+| lib -1 | 368 ms | **184 ms** | 310 ms | 338 ms |
+| share -1 | 330 ms | **196 ms** | 307 ms | 331 ms |
+| lib -3 | 468 ms | **180 ms** | 331 ms | 572 ms |
+| share -3 | 418 ms | **191 ms** | 354 ms | 563 ms |
+| lib -5 | 496 ms | **185 ms** | 350 ms | 883 ms |
+| share -5 | 441 ms | **192 ms** | 354 ms | 890 ms |
+| 128 MB -3 | 253 ms | **110 ms** | 261 ms | 292 ms |
+| 1 GB -3 | 1408 ms | **590 ms** | 748 ms | 2071 ms |
+
+("Before" from a separate run.) Not timed on the 3060.
+
+Without a server : the host buffers are filled while CUDA initializes, and use huge pages;
+the input buffers are page-locked by the startup thread; no pauses between the CPU
+start's chunks either (as G60); the GPU takes over at 24 MB instead of 32 at -5, for
+~3% less there. Otherwise within the noise.
+
+Also fixed, older than this : when the match finder could not be created, -T1 tried again
+for every chunk. With 60 MB of device memory left, 128 MB took 104 s; now 1.1 s.
+
+Verified : as G60 on the 3070 and 3060, with 9 new cells for the server in the suite. The
+server (tests/gpu_tests.sh does not cover the last ones) : 210 cases per GPU identical to
+local runs; 8 clients at a time; 60 clients and 25 daemons killed at random moments; old
+client with new daemon and the reverse; random delays inside the daemon; context probe
+through it under the thread and address sanitizers, thread sanitizer on the daemon. 96
+runs with 11 to 261 MB of device memory, all valid. Not done : the 5070 Ti (in use, its
+memory was full), and repeating the server's stress test after the last fix (-T1, above) :
+the test machine went down as it started, for a reason its logs do not show.

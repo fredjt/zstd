@@ -125,3 +125,25 @@ void ZSTD_gpuMfRemote_release(ZSTD_GpuMatchFinder* gpuMF)
     remote_stub_unreachable("ZSTD_gpuMfRemote_release");
     free(gpuMF);   /* match the real release's ownership : the caller's MF is gone */
 }
+
+/* G62 : the shared pipeline, idem */
+size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf)
+{
+    (void)gpuMF; (void)seqBuf;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_pipeSubmit");
+    return (size_t)-1;
+}
+
+size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot)
+{
+    (void)gpuMF; (void)slot;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_pipeWait");
+    return (size_t)-1;
+}
+
+size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF)
+{
+    (void)gpuMF;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_pipeReset");
+    return (size_t)-1;
+}

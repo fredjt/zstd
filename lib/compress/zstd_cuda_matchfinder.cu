@@ -51,6 +51,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/mman.h>   /* madvise, mmap */
+#include <unistd.h>
+#ifdef __linux__
+#  include <sys/syscall.h>   /* memfd_create */
+#endif
+#ifdef ZSTD_MULTITHREAD
+#  include <pthread.h>
+#endif
 
 #include "zstd_cuda_matchfinder.h"
 #include "zstd_gpu_mf_remote.h"   /* G43 phase 2b : remote (daemon-hosted) match finder dispatch */
@@ -1120,6 +1128,101 @@ size_t ZSTD_estimateGpuMatchFinderMemory(
     }
 }
 
+static int g_shareHostBlock = 0;
+void ZSTD_gpuMf_shareHostBlock(void) { g_shareHostBlock = 1; }
+
+size_t ZSTD_gpuMf_hostBlockSize(unsigned batchBlocks, unsigned nbSeqBufs)
+{
+    size_t const huge = (size_t)2 << 20;
+    size_t const size = ZSTD_GPU_DEPTH * ((size_t)batchBlocks * ZSTD_GPU_BLOCKSIZE + ZSTD_GPU_HOST_PAGE)
+                      + nbSeqBufs * ((size_t)batchBlocks * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence))
+                      + ZSTD_GPU_HOST_PAGE;   /* zsrv_shared_t */
+    return (size + huge - 1) & ~(huge - 1);
+}
+
+void ZSTD_gpuMf_setHostBlock(ZSTD_GpuMatchFinder* gpuMF, void* block, unsigned nbSeqBufs)
+{
+    unsigned char* p = (unsigned char*)block;
+    gpuMF->h_block = block;
+    gpuMF->h_blockSize = ZSTD_gpuMf_hostBlockSize(gpuMF->B, nbSeqBufs);
+    gpuMF->nbSeqBufs = nbSeqBufs;
+    for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { gpuMF->h_staging[b] = p; p += (size_t)gpuMF->B * ZSTD_GPU_BLOCKSIZE; }
+    for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { gpuMF->h_nbSeq[b] = (unsigned*)p; p += ZSTD_GPU_HOST_PAGE; }
+    for (unsigned b = 0; b < nbSeqBufs; b++) {
+        gpuMF->h_seq[b] = (ZSTD_GpuSequence*)p;
+        p += (size_t)gpuMF->B * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence);
+    }
+}
+
+static void gpuHostBlock_release(void* block, size_t size, int fd)
+{
+    if (fd >= 0) {
+        if (block) munmap(block, size);
+        close(fd);
+    } else free(block);
+}
+
+/* G62 : the host buffers' memory. Filling it takes ~8 ms, half of that with huge pages.
+ * With threads, that happens while CUDA initializes. */
+typedef struct {
+    size_t size;
+    void* block;
+    int fd;          /* shared memory (G62), or -1 */
+    int running;
+#ifdef ZSTD_MULTITHREAD
+    pthread_t thread;
+#endif
+} GpuHostBlock;
+
+static void* gpuHostBlock_fill(void* opaque)
+{
+    GpuHostBlock* const hb = (GpuHostBlock*)opaque;
+    size_t const huge = (size_t)2 << 20;
+    if (g_shareHostBlock) {
+#if defined(__linux__) && defined(SYS_memfd_create)
+        void* p = MAP_FAILED;
+        hb->fd = (int)syscall(SYS_memfd_create, "zstd-gpu-host", 1u /* MFD_CLOEXEC */);
+        if (hb->fd >= 0 && ftruncate(hb->fd, (off_t)hb->size) == 0)
+            p = mmap(NULL, hb->size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, hb->fd, 0);
+        if (p != MAP_FAILED) { hb->block = p; return NULL; }
+        if (hb->fd >= 0) close(hb->fd);
+        hb->fd = -1;
+#endif
+        return NULL;
+    }
+    if (posix_memalign(&hb->block, huge, hb->size) != 0) { hb->block = NULL; return NULL; }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(hb->block, hb->size, MADV_HUGEPAGE);
+#endif
+    memset(hb->block, 0, hb->size);
+    return NULL;
+}
+
+static void gpuHostBlock_start(GpuHostBlock* hb, size_t size)
+{
+    hb->size = size;
+    hb->block = NULL;
+    hb->fd = -1;
+    hb->running = 0;
+#ifdef ZSTD_MULTITHREAD
+    hb->running = !pthread_create(&hb->thread, NULL, gpuHostBlock_fill, hb);
+#endif
+    if (!hb->running) (void)gpuHostBlock_fill(hb);
+}
+
+/* @return : the block, now the caller's, or NULL */
+static void* gpuHostBlock_get(GpuHostBlock* hb)
+{
+    void* block;
+#ifdef ZSTD_MULTITHREAD
+    if (hb->running) pthread_join(hb->thread, NULL);
+#endif
+    hb->running = 0;
+    block = hb->block;
+    hb->block = NULL;
+    return block;
+}
+
 size_t ZSTD_createGpuMatchFinder(
     ZSTD_GpuMatchFinder** gpuMF,
     ZSTD_GpuCompressionParameters const* cParams,
@@ -1148,6 +1251,9 @@ size_t ZSTD_createGpuMatchFinder(
     }
 
     ZSTD_GpuMatchFinder* mf = NULL;
+    GpuHostBlock hostBlock = { 0 };
+    unsigned nbSeqBufs = 0;
+    hostBlock.fd = -1;
     {
         mf = (ZSTD_GpuMatchFinder*)calloc(1, sizeof(*mf));
         if (!mf) {
@@ -1170,6 +1276,9 @@ size_t ZSTD_createGpuMatchFinder(
         }
         mf->B = 16;   /* default batch size (G11.2 makes this adaptive) */
         if (mf->B > ZSTD_GPU_MAX_BATCH) mf->B = ZSTD_GPU_MAX_BATCH;
+        mf->h_blockFd = -1;
+        nbSeqBufs = g_shareHostBlock ? ZSTD_GPU_MAX_SEQBUFS : ZSTD_GPU_DEPTH;
+        gpuHostBlock_start(&hostBlock, ZSTD_gpuMf_hostBlockSize(mf->B, nbSeqBufs));
         /* G27/G30 : stable LSD radix over the hash bits (the position half of
          * the packed word is never touched). G30 : ceil(hashLog/9) passes of
          * <= 9 bits (widest first) instead of 8-bit digits - hashLog 17-18 fit
@@ -1231,27 +1340,17 @@ size_t ZSTD_createGpuMatchFinder(
 
         /* ---- Host pinned buffers (one slot per pipeline depth, G26) ---- */
         {
-            size_t const sbytes = (size_t)mf->B * ZSTD_GPU_BLOCKSIZE;
-            size_t const qbytes = (size_t)mf->B * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence);
-            size_t const huge = (size_t)2 << 20;
-            size_t const total = (ZSTD_GPU_DEPTH * (sbytes + qbytes + 4096) + huge - 1) & ~(huge - 1);
             /* G58 : one block, registered. Less than half the time of 9 calls of
-             * cudaMallocHost(), here and when it is released. It is touched first :
-             * that is what takes the time, and huge pages (if enabled) help. */
-            void* block = NULL;
-            if (posix_memalign(&block, huge, total) != 0) goto fail;
-            memset(block, 0, total);
-            if (cudaHostRegister(block, total, cudaHostRegisterDefault) != cudaSuccess) {
-                free(block);
+             * cudaMallocHost(), here and when it is released. It has been touched
+             * before (gpuHostBlock_fill) : that is what takes the time. */
+            void* const block = gpuHostBlock_get(&hostBlock);
+            if (block == NULL) goto fail;
+            if (cudaHostRegister(block, hostBlock.size, cudaHostRegisterDefault) != cudaSuccess) {
+                gpuHostBlock_release(block, hostBlock.size, hostBlock.fd);
                 goto fail;
             }
-            mf->h_block = block;
-            {
-                unsigned char* p = (unsigned char*)block;
-                for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { mf->h_staging[b] = p; p += sbytes; }
-                for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { mf->h_nbSeq[b] = (unsigned*)p; p += 4096; }
-                for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { mf->h_seq[b] = (ZSTD_GpuSequence*)p; p += qbytes; }
-            }
+            ZSTD_gpuMf_setHostBlock(mf, block, nbSeqBufs);
+            mf->h_blockFd = hostBlock.fd;
         }
 
         /* ---- Streams and events ---- */
@@ -1303,6 +1402,9 @@ size_t ZSTD_createGpuMatchFinder(
         return 0;
     }
 fail:
+    {   void* const block = gpuHostBlock_get(&hostBlock);   /* not used yet */
+        if (block) gpuHostBlock_release(block, hostBlock.size, hostBlock.fd);
+    }
     ZSTD_freeGpuMatchFinder(mf);
     return ERROR(GPU_allocationFailed);
 }
@@ -1333,7 +1435,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (!gpuMF) return 0;
     /* G43 phase 2b : a remote context owns no local CUDA resource and took
      * no G8 claim ; release the daemon session and the struct. */
-    if (gpuMF->remoteFd >= 0) {
+    if (gpuMF->remoteFd >= 0 || gpuMF->remotePipe) {
         ZSTD_gpuMfRemote_release(gpuMF);
         return 0;
     }
@@ -1371,7 +1473,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
 
     if (gpuMF->h_block) {
         cudaHostUnregister(gpuMF->h_block);
-        free(gpuMF->h_block);
+        gpuHostBlock_release(gpuMF->h_block, gpuMF->h_blockSize, gpuMF->h_blockFd);
     }
     if (gpuMF->stream) cudaStreamDestroy(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamDestroy(gpuMF->copyStream);
@@ -1395,7 +1497,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
 void ZSTD_gpuMf_shutdownDevice(ZSTD_GpuMatchFinder* gpuMF)
 {
     if (gpuMF == NULL) return;
-    if (gpuMF->remoteFd >= 0) return;
+    if (gpuMF->remoteFd >= 0 || gpuMF->remotePipe) return;
     gpuProfReport(gpuMF);
     ZSTD_gpuHostProfReport();
     (void)cudaDeviceSynchronize();
@@ -1407,15 +1509,15 @@ void ZSTD_gpuMf_shutdownDevice(ZSTD_GpuMatchFinder* gpuMF)
 void ZSTD_gpuMf_freeAfterShutdown(ZSTD_GpuMatchFinder* gpuMF)
 {
     if (gpuMF == NULL) return;
-    if (gpuMF->remoteFd >= 0) { (void)ZSTD_freeGpuMatchFinder(gpuMF); return; }
-    free(gpuMF->h_block);
+    if (gpuMF->remoteFd >= 0 || gpuMF->remotePipe) { (void)ZSTD_freeGpuMatchFinder(gpuMF); return; }
+    gpuHostBlock_release(gpuMF->h_block, gpuMF->h_blockSize, gpuMF->h_blockFd);
     free(gpuMF);
     if (g_gpuRefCount > 0) __atomic_fetch_sub(&g_gpuRefCount, 1, __ATOMIC_SEQ_CST);
 }
 
 void ZSTD_gpuMf_setInputBuffers(ZSTD_GpuMatchFinder* gpuMF, const void* const* buffers, unsigned nbBuffers, size_t size)
 {
-    if (gpuMF == NULL || gpuMF->remoteFd >= 0) return;
+    if (gpuMF == NULL || gpuMF->remoteFd >= 0 || gpuMF->remotePipe) return;
     if (nbBuffers > ZSTD_GPU_MAX_INBUFS) nbBuffers = ZSTD_GPU_MAX_INBUFS;
     if (nbBuffers == gpuMF->nbInBufs && (nbBuffers == 0 || (size == gpuMF->inBufSize
         && memcmp(gpuMF->inBuf, buffers, nbBuffers * sizeof(*buffers)) == 0))) return;
@@ -1465,6 +1567,10 @@ size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
      * The daemon's MF_RESET handler calls this same function, so the two
      * sides' state evolves identically across frames. */
     if (gpuMF->remoteFd >= 0) return ZSTD_gpuMfRemote_reset(gpuMF);
+    if (gpuMF->remotePipe) {   /* the daemon's part, and ours below */
+        size_t const err = ZSTD_gpuMfRemote_pipeReset(gpuMF);
+        if (ZSTD_isError(err)) return err;
+    } else
     /* On the compute stream, hence after the previous frame's inserts. */
     if (cudaMemsetAsync(gpuMF->d_table, 0, (size_t)(1u << gpuMF->hashLog) * 4, gpuMF->stream) != cudaSuccess)
         return ERROR(GPU_cudaMemcpyFailed);
@@ -1576,6 +1682,9 @@ int ZSTD_gpuBatch_addBlock(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
          * filled again. With full batches the look-ahead never gets that far, but
          * after a short one (end of a chunk, dictionary) it can be a batch ahead of
          * what the host has waited for. */
+        if (inBatch == 0 && gpuMF->remotePipe) {
+            if (ZSTD_isError(ZSTD_gpuMfRemote_pipeWait(gpuMF, gpuMF->batchBuf))) return -1;
+        } else
         if (inBatch == 0 && cudaEventSynchronize(gpuMF->evH2d[gpuMF->batchBuf]) != cudaSuccess) return -1;
         /* G59 : no copy if the batch is in one piece in a page-locked buffer. The bytes
          * stay there at least until its results have been waited for. */
@@ -1648,6 +1757,12 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
         if (getenv("ZSTD_GPU_DEBUG_SEQS")) fprintf(stderr, "  submit: count=%u buf=%u batchIdx=%u\n", count, buf, gpuMF->batchIdx);
         if (count == 0) return 0;
         size_t const totalBytes = gpuMF->batchStagingOffset[count];
+        unsigned seqBuf = buf;
+
+        if (gpuMF->remotePipe) {   /* G62 : the rest is the daemon's */
+            size_t const err = ZSTD_gpuMfRemote_pipeSubmit(gpuMF, &seqBuf);
+            if (ZSTD_isError(err)) return err;
+        } else {
 
         /* Build the per-block metadata (absolute start, size) on the host and
          * copy it to the device. */
@@ -1888,9 +2003,12 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
             return ERROR(GPU_cudaMemcpyFailed);
         gpuProfRec(gpuMF, buf, 15, gpuMF->d2hStream);
 
+        }
+
         /* Record the batch info for waitBlock. */
         gpuMF->batchInfo[buf].buf = buf;
         gpuMF->batchInfo[buf].count = count;
+        gpuMF->batchInfo[buf].seqBuf = seqBuf;
         gpuMF->batchInfo[buf].seqsCopied = 0;
         gpuMF->batchInfo[buf].synced = 0;
 
@@ -1902,6 +2020,32 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
         gpuMF->batchIdx++;
         return 0;
     }
+}
+
+/* G62 : see the header. For a local match finder, h_seq[slot] is only written when the
+ * host asks for the batch : the encoder threads may read the slot's previous sequences
+ * until then (ZSTD_gpuChunk_mustBeDone). The daemon does not know when that is, so it
+ * uses the buffer of 2 * DEPTH batches ago, which is always done with. */
+size_t ZSTD_gpuBatch_finish(ZSTD_GpuMatchFinder* gpuMF, unsigned slot, unsigned seqBuf)
+{
+    unsigned const count = gpuMF->batchInfo[slot].count;
+    if (cudaEventSynchronize(gpuMF->evNbSeq[slot]) != cudaSuccess)
+        return ERROR(GPU_cudaMemcpyFailed);
+    for (unsigned i = 0; i < count; i++) {
+        unsigned const nb = gpuMF->h_nbSeq[slot][i];
+        if (nb > ZSTD_GPU_MAX_SEQS) return ERROR(GPU_allocationFailed);
+        if (nb == 0) continue;
+        if (cudaMemcpyAsync(gpuMF->h_seq[seqBuf] + (size_t)i * ZSTD_GPU_MAX_SEQS,
+                            (ZSTD_GpuSequence*)gpuMF->d_seq[slot] + (size_t)i * ZSTD_GPU_MAX_SEQS,
+                            (size_t)nb * sizeof(ZSTD_GpuSequence),
+                            cudaMemcpyDeviceToHost, gpuMF->d2hStream) != cudaSuccess)
+            return ERROR(GPU_cudaMemcpyFailed);
+    }
+    if (cudaEventRecord(gpuMF->evD2H[slot], gpuMF->d2hStream) != cudaSuccess)
+        return ERROR(GPU_cudaMemcpyFailed);
+    if (cudaEventSynchronize(gpuMF->evD2H[slot]) != cudaSuccess)
+        return ERROR(GPU_cudaMemcpyFailed);
+    return 0;
 }
 
 /* Wait for the result of block `blockInBatch` (within batch `batchIdx`) and
@@ -1929,29 +2073,13 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
          * same batch skip the EventSynchronize calls instead of spinning on
          * events that are already complete. */
         if (!info->synced) {
-            if (cudaEventSynchronize(gpuMF->evNbSeq[slot]) != cudaSuccess)
-                return ERROR(GPU_cudaMemcpyFailed);
-
-            /* Issue the sequence D2H for every block in the batch (the host
-             * then reads them from the pinned mirror). */
+            size_t const err = gpuMF->remotePipe ? ZSTD_gpuMfRemote_pipeWait(gpuMF, slot)
+                                                 : ZSTD_gpuBatch_finish(gpuMF, slot, info->seqBuf);
+            if (ZSTD_isError(err)) return err;
             if (!info->seqsCopied) {
-                for (unsigned i = 0; i < info->count; i++) {
-                    unsigned const nb = gpuMF->h_nbSeq[slot][i];
-                    if (nb > ZSTD_GPU_MAX_SEQS) return ERROR(GPU_allocationFailed);
-                    if (nb == 0) continue;
-                    if (cudaMemcpyAsync(gpuMF->h_seq[slot] + (size_t)i * ZSTD_GPU_MAX_SEQS,
-                                        (ZSTD_GpuSequence*)gpuMF->d_seq[slot] + (size_t)i * ZSTD_GPU_MAX_SEQS,
-                                        (size_t)nb * sizeof(ZSTD_GpuSequence),
-                                        cudaMemcpyDeviceToHost, gpuMF->d2hStream) != cudaSuccess)
-                        return ERROR(GPU_cudaMemcpyFailed);
-                }
-                if (cudaEventRecord(gpuMF->evD2H[slot], gpuMF->d2hStream) != cudaSuccess)
-                    return ERROR(GPU_cudaMemcpyFailed);
                 info->seqsCopied = 1;
                 gpuMF->seqEnd[slot] = gpuMF->nextWait + info->count - blockInBatch;
             }
-            if (cudaEventSynchronize(gpuMF->evD2H[slot]) != cudaSuccess)
-                return ERROR(GPU_cudaMemcpyFailed);
             info->synced = 1;
         }
 
@@ -1965,7 +2093,8 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
 
         {
             unsigned const nb = gpuMF->h_nbSeq[slot][blockInBatch];
-            ZSTD_GpuSequence const* const s = gpuMF->h_seq[slot] + (size_t)blockInBatch * ZSTD_GPU_MAX_SEQS;
+            if (nb > ZSTD_GPU_MAX_SEQS) return ERROR(GPU_allocationFailed);
+            ZSTD_GpuSequence const* const s = gpuMF->h_seq[info->seqBuf] + (size_t)blockInBatch * ZSTD_GPU_MAX_SEQS;
             gpuMF->blockSeqs = s;
             if (dst != NULL) {
                 if (nb > dstCapacity) return ERROR(GPU_allocationFailed);

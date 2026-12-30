@@ -644,6 +644,28 @@ for l in 1 3 5; do
     done
 done
 
+# --- G62 : the GPU server's shared pipeline (opt-in, like the G45 remote cell). It has
+# no CPU start, so its frames are those of a local run without one.
+G62_SOCK="${ZSTD_GPU_SERVER_SOCK:-/tmp/zstd_gpu_server.sock}"
+if [ -S "$G62_SOCK" ]; then
+    for l in 1 3 5; do
+        for o in "-T1" "-T4" "-T4 --long"; do
+            if ZSTD_GPU_SERVER=1 ZSTD_GPU_SERVER_SOCK="$G62_SOCK" \
+                   "$ZSTD_BIN" -q -$l $o --gpu -f "$WORKDIR/nomf_in" -o "$WORKDIR/srv.zst" 2>"$WORKDIR/srv.err" \
+               && [ ! -s "$WORKDIR/srv.err" ] \
+               && env -u ZSTD_GPU_SERVER ZSTD_GPU_CPU_START=0 "$ZSTD_BIN" -q -$l $o --gpu -f "$WORKDIR/nomf_in" -o "$WORKDIR/loc.zst" 2>/dev/null \
+               && cmp -s "$WORKDIR/srv.zst" "$WORKDIR/loc.zst" \
+               && "$ZSTD_BIN" -q -d -c "$WORKDIR/srv.zst" 2>/dev/null | cmp -s - "$WORKDIR/nomf_in"; then
+                pass=$((pass + 1)); note "G62 server : -$l $o identical to local OK"
+            else
+                failcase "G62 server : -$l $o"; showerr "$WORKDIR/srv.err"
+            fi
+        done
+    done
+else
+    note "G62 server cells SKIPPED (no daemon listening on $G62_SOCK)"
+fi
+
 # --- baseline : the same binary without --gpu stays valid -----------------------
 gen base_rep 1048576 repeated
 gen base_rnd 1048576 random

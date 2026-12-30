@@ -161,6 +161,31 @@ typedef struct {
                                     * transfer ; ZSRV_ENODICT on any mismatch
                                     * (expected flow - the client then falls
                                     * back to a full MF_DICT send) */
+/* ---- shared pipeline (G62) ----
+ * The client runs the batch pipeline itself, with the library's code for a local GPU,
+ * in the match finder's own page-locked buffers, which the daemon shares with it. Only
+ * two things cross : "submit this batch" on the socket, without a reply, and the number
+ * of finished batches in shared memory (a futex). */
+#define ZSRV_TAG_MF_ATTACH     25u /* c->d : len 0 -> OK (zsrv_attach_t + SCM_RIGHTS memfd) | ERR */
+#define ZSRV_TAG_MF_SUBMIT     26u /* c->d : u32 slot + n * u32 block size ; the bytes are in the slot's
+                                    * staging buffer. No reply : see zsrv_shared_t */
+#define ZSRV_TAG_MF_RESET_PIPE 27u /* c->d : len 0. MF_RESET without a reply */
+#define ZSRV_CAP_PIPE (1ull << 3)
+
+typedef struct {
+    uint64_t size;           /* of the memory */
+    uint32_t batchBlocks;    /* the geometry : must be the client's own */
+    uint32_t depth;
+    uint32_t nbSeqBufs;
+    uint32_t maxSeqs;
+} zsrv_attach_t;
+
+/* The last page of the shared memory. */
+typedef struct {
+    uint32_t finished;       /* number of batches of this session whose results are there; futex */
+    uint32_t failed;         /* and one of them has failed */
+} zsrv_shared_t;
+
 #define ZSRV_TAG_OK           20u /* d->c : len 0                          */
 #define ZSRV_TAG_ERR          21u /* d->c : i64 code (zstd error bit pattern, or a ZSRV_E* below) */
 #define ZSRV_TAG_SEQS         22u /* d->c : u64 nbSeq + nbSeq * 12 B records */

@@ -50,6 +50,10 @@ extern "C" {
 
 /* Maximum sliding window size (1 MB) */
 #define ZSTD_GPU_WINDOW_MAX (1u << 20)
+#define ZSTD_GPU_HOST_PAGE 4096u
+/* Host buffers for sequences : one per slot. The daemon, which fills them as soon as it
+ * can, needs twice as many : see ZSTD_gpuBatch_finish(). */
+#define ZSTD_GPU_MAX_SEQBUFS (2 * ZSTD_GPU_DEPTH)
 #define ZSTD_GPU_MAX_INBUFS 4   /* ZSTD_CCtx_setGpuInputBuffers */
 
 /* ======================================================================== */
@@ -90,6 +94,7 @@ typedef struct {
     unsigned buf;        /**< staging/result buffer index (0/1) */
     unsigned count;      /**< number of blocks in the batch */
     unsigned seqsCopied; /**< the batch's sequence D2H has been issued */
+    unsigned seqBuf;     /**< G62 : its sequences are in h_seq[seqBuf] */
     unsigned synced;     /**< this batch's evNbSeq/evD2H have been synchronized
                           *  once; the slot cannot be re-recorded until the
                           *  whole batch is consumed (inFlight < 2), so the
@@ -111,6 +116,9 @@ struct ZSTD_GpuMatchFinder_s {
      * ZSTD_createGpuMatchFinder ; a remote context is only ever built by
      * ZSTD_gpuMfRemote_create. */
     int remoteFd;
+    /* G62 : or the daemon only runs the batches (ZSRV_TAG_MF_ATTACH), and everything else
+     * here works as for a local GPU; remoteFd is -1 then. */
+    struct ZSTD_GpuRemotePipe_s* remotePipe;
     unsigned windowSize;   /**< sliding window in bytes (capped at 1 MB) */
     unsigned hashLog;
     unsigned minMatch;
@@ -217,7 +225,10 @@ struct ZSTD_GpuMatchFinder_s {
     void* h_block;                      /**< G58 : page-locked memory behind the h_ buffers */
     unsigned char* h_staging[ZSTD_GPU_DEPTH];      /**< pinned H2D staging (one slot per pipeline depth) */
     unsigned*      h_nbSeq[ZSTD_GPU_DEPTH];        /**< pinned mirror of d_nbSeq */
-    ZSTD_GpuSequence* h_seq[ZSTD_GPU_DEPTH];       /**< pinned mirror of d_seq (per slot) */
+    ZSTD_GpuSequence* h_seq[ZSTD_GPU_MAX_SEQBUFS];  /**< pinned mirror of d_seq (per slot, or see nbSeqBufs) */
+    unsigned nbSeqBufs;
+    int h_blockFd;                      /**< G62 : h_block is this shared memory, -1 : it is not */
+    size_t h_blockSize;
 
     cudaStream_t stream;              /**< compute stream */
     cudaStream_t copyStream;          /**< window slide + H2D stream */
@@ -267,7 +278,10 @@ struct ZSTD_GpuMatchFinder_s {
     void* h_block;
     void* h_staging[ZSTD_GPU_DEPTH];
     void* h_nbSeq[ZSTD_GPU_DEPTH];
-    void* h_seq[ZSTD_GPU_DEPTH];
+    void* h_seq[ZSTD_GPU_MAX_SEQBUFS];
+    unsigned nbSeqBufs;
+    int h_blockFd;
+    size_t h_blockSize;
     void* stream;
     void* copyStream;
     void* d2hStream;
@@ -353,6 +367,18 @@ void ZSTD_gpuMf_freeAfterShutdown(ZSTD_GpuMatchFinder* gpuMF);
  * freshly created one and frames stay bit-identical to the local path's.
  */
 size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF);
+
+/* G62, for the daemon.
+ * shareHostBlock : match finders created from now on have their host buffers in shared
+ * memory (h_blockFd), with twice the sequence buffers.
+ * finish : wait for the batch submitted last in @slot, and copy its sequences to h_seq[seqBuf].
+ * May run next to ZSTD_gpuBatch_submit() on another thread. */
+void ZSTD_gpuMf_shareHostBlock(void);
+size_t ZSTD_gpuBatch_finish(ZSTD_GpuMatchFinder* gpuMF, unsigned slot, unsigned seqBuf);
+
+/* Size of the host buffers' block, and their places in it. */
+size_t ZSTD_gpuMf_hostBlockSize(unsigned batchBlocks, unsigned nbSeqBufs);
+void ZSTD_gpuMf_setHostBlock(ZSTD_GpuMatchFinder* gpuMF, void* block, unsigned nbSeqBufs);
 
 /* G60 : is this chunk the one that the look-ahead has begun with (if it has) ? */
 int ZSTD_gpuChunk_isExpected(const ZSTD_GpuMatchFinder* gpuMF, const void* src, size_t srcSize);

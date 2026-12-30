@@ -39,6 +39,7 @@
 #if defined(ZSTD_CUDA) && !defined(_WIN32) && (defined(__linux__) || defined(__APPLE__) || defined(__unix__))
 #  define FIO_GPU_FEED_PREFETCH 1
 #  include <pthread.h>   /* G35 : --gpu input feed prefetch reader thread */
+#  include <sys/mman.h>  /* madvise */
 #endif
 
 #if defined (_MSC_VER)
@@ -183,6 +184,22 @@ static void FIO_SyncCompressIO_commitOut(FIO_SyncCompressIO* io, const void* buf
 static void FIO_SyncCompressIO_finish(FIO_SyncCompressIO* io);
 
 
+/* G62 : --gpu's buffers of ~8 MB. Huge pages take a fraction of the time to fill the
+ * first time, and to page-lock. Released with free(). */
+static void* FIO_allocLarge(size_t size)
+{
+#if defined(ZSTD_CUDA) && defined(MADV_HUGEPAGE)
+    size_t const huge = (size_t)2 << 20;
+    void* p = NULL;
+    if (size >= 2 * huge) {
+        if (posix_memalign(&p, huge, size) != 0) return NULL;
+        (void)madvise(p, size & ~(huge - 1), MADV_HUGEPAGE);
+        return p;
+    }
+#endif
+    return malloc(size);
+}
+
 static unsigned FIO_sparseWrite(FILE* file,
                                 const void* buffer, size_t bufferSize,
                                 const FIO_prefs_t* const prefs,
@@ -289,10 +306,10 @@ static void FIO_SyncCompressIO_init(FIO_SyncCompressIO* io,
     io->prefs = prefs;
     io->inCapacity = inCapacity;
     io->outCapacity = outCapacity;
-    io->inBuffer = (U8*)malloc(inCapacity);
+    io->inBuffer = (U8*)FIO_allocLarge(inCapacity);
     if (!io->inBuffer)
         EXM_THROW(101, "Allocation error : not enough memory");
-    io->outBuffer = (U8*)malloc(outCapacity);
+    io->outBuffer = (U8*)FIO_allocLarge(outCapacity);
     if (!io->outBuffer) {
         free(io->inBuffer);
         io->inBuffer = NULL;
@@ -538,7 +555,7 @@ static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, size_t ca
             pf->shmSlots++;
             continue;
         }
-        pf->buf[j] = (U8*)malloc(cap);
+        pf->buf[j] = (U8*)FIO_allocLarge(cap);
         if (pf->buf[j] == NULL)
             goto _end;
     }
@@ -691,7 +708,7 @@ static int FIO_GpuWriter_start(FIO_GpuWriter* w, FIO_SyncCompressIO* io)
     w->io = io;
     w->buf[0] = io->outBuffer;
     for (j = 1; j < FIO_GW_NBBUF; j++) {
-        w->buf[j] = (U8*)malloc(io->outCapacity);
+        w->buf[j] = (U8*)FIO_allocLarge(io->outCapacity);
         if (w->buf[j] == NULL) goto _fail;
     }
     if (pthread_mutex_init(&w->mx, NULL) != 0) goto _fail;

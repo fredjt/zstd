@@ -71,6 +71,8 @@
 #include <sys/un.h>
 #include <sys/mman.h>   /* G43 phase 3b : mmap the client's memfd chunk */
 #include <sys/stat.h>   /* G43 phase 3b : fstat the received fd */
+#include <sys/syscall.h>
+#include <linux/futex.h>
 #include <cuda_runtime.h>
 
 #include "gpu_server_proto.h"
@@ -193,6 +195,9 @@ static zsrv_slot_t      g_sess[ZSRV_MAX_SESSIONS];
 static pthread_mutex_t  g_sessLock = PTHREAD_MUTEX_INITIALIZER;
 static int              g_nextSessId = 0;
 
+#define ZSRV_PIPE_BLOCK 131072u
+#define ZSRV_PIPE_QUEUE 16   /* the client has 3 batches at most in flight */
+
 /* Per-session state. Everything the old single-threaded daemon kept in
  * globals lived here instead : the message scratch buffers (inBuf/outBuf),
  * the match-finder result staging (seqBuf), the chunk staging the MF reads
@@ -224,6 +229,17 @@ typedef struct zsrv_session_s {
     void*  shmMap;
     size_t shmLen;
     int    shmFd;
+    /* G62 : the shared pipeline. This thread submits the batches, `finisher` waits for
+     * them in the same order, and tells the client. */
+    int       attached;
+    pthread_t finisher;
+    pthread_mutex_t pipeLock;
+    pthread_cond_t  pipeCond;
+    struct { unsigned slot, seqBuf; int failed; } queue[ZSRV_PIPE_QUEUE];
+    uint32_t  nbSubmitted;     /* protected by pipeLock, like the next two */
+    uint32_t  nbFinished;
+    int       stopFinisher;
+    zsrv_shared_t* shared;
     /* ZSRV_TIME accumulators (phase 3 prep) */
     double   tSess, tPrev;
     unsigned nbNext;
@@ -483,6 +499,140 @@ static int zsrv_mf_mine(zsrv_session_t* S)
     ok = (g_mf != NULL && g_mfOwned && g_mfOwner == S->id);
     pthread_mutex_unlock(&g_mfLock);
     return ok;
+}
+
+/* ---- G62 : the shared pipeline ---- */
+
+static void* zsrv_finisher(void* arg)
+{
+    zsrv_session_t* const S = (zsrv_session_t*)arg;
+    for (;;) {
+        unsigned slot, seqBuf;
+        int failed;
+        pthread_mutex_lock(&S->pipeLock);
+        while (S->nbFinished == S->nbSubmitted && !S->stopFinisher) pthread_cond_wait(&S->pipeCond, &S->pipeLock);
+        if (S->nbFinished == S->nbSubmitted) { pthread_mutex_unlock(&S->pipeLock); return NULL; }
+        slot = S->queue[S->nbFinished % ZSRV_PIPE_QUEUE].slot;
+        seqBuf = S->queue[S->nbFinished % ZSRV_PIPE_QUEUE].seqBuf;
+        failed = S->queue[S->nbFinished % ZSRV_PIPE_QUEUE].failed;
+        pthread_mutex_unlock(&S->pipeLock);
+        if (!failed) {
+            size_t const err = ZSTD_gpuBatch_finish(g_mf, slot, seqBuf);
+            if (err) {
+                fprintf(stderr, "zstd-gpu-server: [s%d] batch failed : %zdu\n", S->id, err);
+                failed = 1;
+            }
+        }
+        if (failed) __atomic_store_n(&S->shared->failed, 1u, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&S->pipeLock);
+        S->nbFinished++;
+        __atomic_store_n(&S->shared->finished, S->nbFinished, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&S->pipeCond);
+        pthread_mutex_unlock(&S->pipeLock);
+        syscall(SYS_futex, &S->shared->finished, FUTEX_WAKE, 1, NULL, NULL, 0);
+    }
+}
+
+/* The session owns g_mf. @return : 0, or an error to send. */
+static int zsrv_pipe_attach(zsrv_session_t* S)
+{
+    if (S->attached) return ZSRV_EPROTOCOL;
+    if (g_mf->h_blockFd < 0) return ZSRV_EINTERNAL;   /* no shared memory */
+    S->shared = (zsrv_shared_t*)(void*)((char*)g_mf->h_block + g_mf->h_blockSize - ZSTD_GPU_HOST_PAGE);
+    S->shared->finished = 0;
+    S->shared->failed = 0;
+    S->nbSubmitted = S->nbFinished = 0;
+    S->stopFinisher = 0;
+    pthread_mutex_init(&S->pipeLock, NULL);
+    pthread_cond_init(&S->pipeCond, NULL);
+    if (pthread_create(&S->finisher, NULL, zsrv_finisher, S) != 0) {
+        pthread_mutex_destroy(&S->pipeLock);
+        pthread_cond_destroy(&S->pipeCond);
+        return ZSRV_EINTERNAL;
+    }
+    S->attached = 1;
+    return 0;
+}
+
+/* Finish what has been submitted. Before the match finder is given up, in any way. */
+static void zsrv_pipe_detach(zsrv_session_t* S)
+{
+    if (!S->attached) return;
+    pthread_mutex_lock(&S->pipeLock);
+    S->stopFinisher = 1;
+    pthread_cond_broadcast(&S->pipeCond);
+    pthread_mutex_unlock(&S->pipeLock);
+    pthread_join(S->finisher, NULL);
+    pthread_mutex_destroy(&S->pipeLock);
+    pthread_cond_destroy(&S->pipeCond);
+    S->attached = 0;
+}
+
+/* Payload : u32 slot + the blocks' sizes. @return : 0, or an error : a malformed request. */
+static int zsrv_pipe_submit(zsrv_session_t* S, const unsigned char* payload, uint64_t length)
+{
+    uint32_t msg[1 + ZSTD_GPU_MAX_BATCH];
+    unsigned count, u;
+    size_t err, off = 0;
+    if (!S->attached || length % sizeof(uint32_t) || length < 2 * sizeof(uint32_t) || length > sizeof(msg)) return ZSRV_EPROTOCOL;
+    memcpy(msg, payload, (size_t)length);
+    count = (unsigned)(length / sizeof(uint32_t)) - 1;
+    if (msg[0] != g_mf->batchBuf || count > g_mf->B) return ZSRV_EPROTOCOL;
+    for (u = 0; u < count; u++) if (msg[1 + u] > ZSRV_PIPE_BLOCK) return ZSRV_EPROTOCOL;
+    pthread_mutex_lock(&S->pipeLock);
+    while (S->nbSubmitted - S->nbFinished >= ZSTD_GPU_DEPTH) pthread_cond_wait(&S->pipeCond, &S->pipeLock);
+    pthread_mutex_unlock(&S->pipeLock);
+    for (u = 0; u < count; u++) {
+        g_mf->batchSize[u] = msg[1 + u];
+        g_mf->batchStagingOffset[u] = (unsigned)off;
+        off += msg[1 + u];
+    }
+    g_mf->batchStagingOffset[count] = (unsigned)off;
+    g_mf->batchCount = count;
+    g_mf->batchDirect = NULL;
+    err = ZSTD_gpuBatch_submit(g_mf);
+    if (err) fprintf(stderr, "zstd-gpu-server: [s%d] submit failed : %zdu\n", S->id, err);
+    pthread_mutex_lock(&S->pipeLock);
+    S->queue[S->nbSubmitted % ZSRV_PIPE_QUEUE].slot = msg[0];
+    S->queue[S->nbSubmitted % ZSRV_PIPE_QUEUE].seqBuf = S->nbSubmitted % g_mf->nbSeqBufs;
+    S->queue[S->nbSubmitted % ZSRV_PIPE_QUEUE].failed = err != 0;
+    S->nbSubmitted++;
+    pthread_cond_broadcast(&S->pipeCond);
+    pthread_mutex_unlock(&S->pipeLock);
+    return 0;
+}
+
+static int zsrv_send_attach(int c)
+{
+    struct { zsrv_msg_t h; zsrv_attach_t at; } m;
+    struct msghdr mh;
+    struct cmsghdr* cm;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    struct iovec iov;
+    memset(&m, 0, sizeof(m));
+    m.h.magic = ZSRV_MAGIC;
+    m.h.version = ZSRV_PROTO_VERSION;
+    m.h.tag = ZSRV_TAG_OK;
+    m.h.length = sizeof(m.at);
+    m.at.size = g_mf->h_blockSize;
+    m.at.batchBlocks = g_mf->B;
+    m.at.depth = ZSTD_GPU_DEPTH;
+    m.at.nbSeqBufs = g_mf->nbSeqBufs;
+    m.at.maxSeqs = ZSRV_PIPE_BLOCK / 4;
+    memset(&mh, 0, sizeof(mh));
+    memset(cbuf, 0, sizeof(cbuf));
+    iov.iov_base = &m;
+    iov.iov_len = sizeof(m.h) + sizeof(m.at);
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+    cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &g_mf->h_blockFd, sizeof(int));
+    return sendmsg(c, &mh, MSG_NOSIGNAL) == (ssize_t)iov.iov_len ? 0 : -1;
 }
 
 /* Release the match finder ownership on the session's way out (the orphan
@@ -805,6 +955,7 @@ static void zsrv_session_run(zsrv_session_t* S)
                      * G43 phase 3d : + ZSRV_CAP_SHM_OFF (16-byte payload with a
                      * u64 offset, for sync-path blocks inside ring slots). */
                     zsrv_send_ok_caps(c, (g_shmSupported ? (ZSRV_CAP_SHM | ZSRV_CAP_SHM_OFF) : 0)
+                                        | ((g_shmSupported && g_mf->h_blockFd >= 0) ? ZSRV_CAP_PIPE : 0)
                                         | ZSRV_CAP_DICT);
                 }
             }
@@ -1103,8 +1254,40 @@ static void zsrv_session_run(zsrv_session_t* S)
             break;
         }
 
+        case ZSRV_TAG_MF_ATTACH: {
+            int err;
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); break; }
+            err = zsrv_pipe_attach(S);
+            if (err) { zsrv_send_err(c, err); break; }
+            if (zsrv_send_attach(c)) return;
+            break;
+        }
+
+        /* No replies to these two : an error message would be the only thing the client
+         * ever finds on the socket, and tells it that something is wrong. */
+        case ZSRV_TAG_MF_SUBMIT: {
+            int err;
+            if (!zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); return; }
+            err = zsrv_pipe_submit(S, payload, h.length);
+            if (err) { zsrv_send_err(c, err); return; }
+            break;
+        }
+
+        case ZSRV_TAG_MF_RESET_PIPE: {
+            size_t err;
+            if (!S->attached || !zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); return; }
+            /* The finisher looks at the batches' own data : not while it does. */
+            pthread_mutex_lock(&S->pipeLock);
+            while (S->nbSubmitted != S->nbFinished) pthread_cond_wait(&S->pipeCond, &S->pipeLock);
+            pthread_mutex_unlock(&S->pipeLock);
+            err = ZSTD_resetGpuMatchFinder(g_mf);
+            if (err) { zsrv_send_err(c, zsrv_err_code(err)); return; }
+            break;
+        }
+
         case ZSRV_TAG_MF_FREE: {
             {
+                zsrv_pipe_detach(S);
                 /* The session's chunk mapping must die BEFORE the MF is
                  * visible as free : a woken waiter may reset/reuse the
                  * match finder the moment ownership is released, and the
@@ -1164,6 +1347,7 @@ static void* zsrv_session_thread(void* arg)
      * (the orphan path the single-threaded daemon ran after every
      * session). The session's own chunk mapping goes first - see
      * zsrv_mf_release_orphan. */
+    zsrv_pipe_detach(S);
     zsrv_sess_shm_release(S);
     zsrv_mf_release_orphan(S);
     /* Deregister FIRST, then close : the SHUTDOWN sweep only shuts down
@@ -1282,6 +1466,8 @@ int main(void)
         pthread_cond_init(&g_mfCond, &attr);
         pthread_condattr_destroy(&attr);
     }
+
+    ZSTD_gpuMf_shareHostBlock();   /* G62 */
 
     /* Bring the context up once. This is the cost every client avoids. */
     cudaError_t err = cudaFree(0);

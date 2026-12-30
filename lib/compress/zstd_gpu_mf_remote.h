@@ -112,6 +112,16 @@ size_t ZSTD_gpuMfRemote_block(ZSTD_GpuMatchFinder* gpuMF,
 size_t ZSTD_gpuMfRemote_reset(ZSTD_GpuMatchFinder* gpuMF);
 
 /**
+ * G62 : the shared pipeline (gpuMF->remotePipe, see ZSRV_TAG_MF_ATTACH).
+ * pipeSubmit : hand the staged batch to the daemon. Its sequences will be in h_seq[*seqBuf].
+ * pipeWait : until the batch submitted last in @slot, if any, is finished.
+ * pipeReset : ZSTD_resetGpuMatchFinder() on the daemon's side.
+ */
+size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf);
+size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot);
+size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF);
+
+/**
  * ZSTD_gpuMfRemote_release:
  * MF_FREE (best effort) + close + free the remote match finder. The
  * daemon also releases the match finder on disconnect, so a daemon that

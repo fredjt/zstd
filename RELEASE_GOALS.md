@@ -1702,3 +1702,12 @@ between the CPU start's chunks, search and scatter for the 3060, and entropy cod
 2-5% less wall time on the 3060, up to 7% on the 3070, same frames. Numbers in
 `doc/perf_results.md` (G61), with five ideas that did not work : the kernels are close to
 what this design allows. The search's scattered stores are still the 3060's largest cost.
+
+## G62 (2026-12-30) : the GPU server on the library's pipeline - DONE, positive
+
+With the daemon running, 256 MB take ~0.18 s at levels 1-5, about half of before and of
+a run without it. Its frames are now those of a local run with ZSTD_GPU_CPU_START=0.
+Fixes minutes-long runs at -T1 with little device memory. Numbers in
+`doc/perf_results.md` (G62). To do : the checks on the 5070 Ti, and the server's stress
+test once more. Next candidates : clients reading their input straight into the shared
+buffers (one copy less), and starting the daemon on demand.

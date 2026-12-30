@@ -59,6 +59,9 @@
  * socket path. ZSRV_HAVE_MEMFD gates every piece of the shm code. */
 #ifdef __linux__
 # include <sys/syscall.h>
+# include <sys/mman.h>
+# include <linux/futex.h>
+# include <time.h>
 # ifdef SYS_memfd_create
 #  define ZSRV_HAVE_MEMFD 1
 #  ifndef MFD_CLOEXEC
@@ -370,6 +373,144 @@ static size_t remote_recv_seqs(int fd, ZSTD_GpuSequence* dst, size_t dstCapacity
     return (size_t)nb;
 }
 
+/* ---- G62 : the shared pipeline ---- */
+
+typedef struct ZSTD_GpuRemotePipe_s {
+    int fd;
+    void* map;
+    size_t mapSize;
+    zsrv_shared_t* shared;
+    uint32_t submitted;                    /* batches of this session */
+    uint32_t slotBatch[ZSTD_GPU_DEPTH];    /* number (from 1) of each slot's last one, 0 : none */
+} ZSTD_GpuRemotePipe;
+
+#if defined(ZSRV_HAVE_MEMFD) && defined(SYS_futex)
+/* The reply to ZSRV_TAG_MF_ATTACH : @return the fd that comes with it, or -1. */
+static int remote_recv_attach(int fd, zsrv_attach_t* attach)
+{
+    zsrv_msg_t h;
+    struct msghdr mh;
+    struct cmsghdr* cm;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    struct iovec iov;
+    ssize_t r;
+    int mfd = -1;
+    memset(&mh, 0, sizeof(mh));
+    iov.iov_base = &h;
+    iov.iov_len = sizeof(h);
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+    do r = recvmsg(fd, &mh, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
+    if (r <= 0) return -1;
+    for (cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm))
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS && cm->cmsg_len >= CMSG_LEN(sizeof(int)))
+            memcpy(&mfd, CMSG_DATA(cm), sizeof(mfd));
+    if ((size_t)r < sizeof(h) && remote_read_full(fd, (char*)&h + r, sizeof(h) - (size_t)r)) h.magic = 0;
+    if (h.magic != ZSRV_MAGIC || h.version != ZSRV_PROTO_VERSION
+     || h.tag != ZSRV_TAG_OK || h.length != sizeof(*attach) || remote_read_full(fd, attach, sizeof(*attach))) {
+        if (mfd >= 0) close(mfd);
+        return -1;
+    }
+    return mfd;
+}
+
+/* @return : 1 if gpuMF now uses the shared pipeline, 0 : the connection is as before,
+ * -1 : it is of no use any more. */
+static int remote_attach(ZSTD_GpuMatchFinder* gpuMF, int fd)
+{
+    const char* const e = getenv("ZSRV_PIPE");
+    zsrv_attach_t at;
+    ZSTD_GpuRemotePipe* pipe;
+    void* map;
+    int mfd;
+    if ((g_caps & ZSRV_CAP_PIPE) == 0 || !g_shmOn || (e != NULL && e[0] == '0')) return 0;
+    if (remote_send(fd, ZSRV_TAG_MF_ATTACH, NULL, 0)) return -1;
+    mfd = remote_recv_attach(fd, &at);
+    if (mfd < 0) return -1;
+    if (at.depth != ZSTD_GPU_DEPTH || at.nbSeqBufs != ZSTD_GPU_MAX_SEQBUFS || at.maxSeqs != ZSTD_BLOCKSIZE_MAX / 4
+     || at.batchBlocks == 0 || at.batchBlocks > ZSTD_GPU_MAX_BATCH
+     || at.size != ZSTD_gpuMf_hostBlockSize(at.batchBlocks, at.nbSeqBufs)) {
+        close(mfd);
+        return 0;   /* another version : the older way still works */
+    }
+    map = mmap(NULL, (size_t)at.size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    close(mfd);
+    pipe = (ZSTD_GpuRemotePipe*)calloc(1, sizeof(*pipe));
+    if (map == MAP_FAILED || pipe == NULL) {
+        if (map != MAP_FAILED) munmap(map, (size_t)at.size);
+        free(pipe);
+        return 0;
+    }
+    pipe->fd = fd;
+    pipe->map = map;
+    pipe->mapSize = (size_t)at.size;
+    pipe->shared = (zsrv_shared_t*)(void*)((char*)map + at.size - ZSTD_GPU_HOST_PAGE);
+    gpuMF->B = at.batchBlocks;
+    ZSTD_gpuMf_setHostBlock(gpuMF, map, at.nbSeqBufs);
+    gpuMF->h_blockFd = -1;
+    gpuMF->remotePipe = pipe;
+    gpuMF->remoteFd = -1;
+    return 1;
+}
+
+size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf)
+{
+    ZSTD_GpuRemotePipe* const pipe = gpuMF->remotePipe;
+    uint32_t msg[1 + ZSTD_GPU_MAX_BATCH];
+    unsigned const slot = gpuMF->batchBuf;
+    unsigned u;
+    msg[0] = slot;
+    for (u = 0; u < gpuMF->batchCount; u++) msg[1 + u] = gpuMF->batchSize[u];
+    if (remote_send(pipe->fd, ZSRV_TAG_MF_SUBMIT, msg, (1 + (uint64_t)gpuMF->batchCount) * sizeof(msg[0])))
+        return ERROR(GPU_serverUnreachable);
+    *seqBuf = pipe->submitted % gpuMF->nbSeqBufs;
+    pipe->slotBatch[slot] = ++pipe->submitted;
+    return 0;
+}
+
+size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot)
+{
+    ZSTD_GpuRemotePipe* const pipe = gpuMF->remotePipe;
+    uint32_t const target = pipe->slotBatch[slot];
+    if (target == 0) return 0;
+    for (;;) {
+        uint32_t const finished = __atomic_load_n(&pipe->shared->finished, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&pipe->shared->failed, __ATOMIC_ACQUIRE)) return ERROR(GPU_kernelLaunchFailed);
+        if ((int32_t)(finished - target) >= 0) return 0;
+        {   struct timespec const ts = { 0, 100 * 1000 * 1000 };
+            if (syscall(SYS_futex, &pipe->shared->finished, FUTEX_WAIT, finished, &ts, NULL, 0) != 0
+             && errno == ETIMEDOUT) {
+                /* Is anyone there ? There is nothing to receive but an error, or the end. */
+                char c;
+                ssize_t const r = recv(pipe->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                    return ERROR(GPU_serverUnreachable);
+        }   }
+    }
+}
+
+size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF)
+{
+    return remote_send(gpuMF->remotePipe->fd, ZSRV_TAG_MF_RESET_PIPE, NULL, 0) ? ERROR(GPU_serverUnreachable) : 0;
+}
+
+static void remote_detach(ZSTD_GpuRemotePipe* pipe)
+{
+    munmap(pipe->map, pipe->mapSize);
+    (void)remote_send(pipe->fd, ZSRV_TAG_MF_FREE, NULL, 0);   /* after that, it is another session's */
+    close(pipe->fd);
+    free(pipe);
+}
+#else
+static int remote_attach(ZSTD_GpuMatchFinder* gpuMF, int fd) { (void)gpuMF; (void)fd; return 0; }
+size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf) { (void)gpuMF; (void)seqBuf; return ERROR(GPU_serverUnreachable); }
+size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot) { (void)gpuMF; (void)slot; return ERROR(GPU_serverUnreachable); }
+size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF) { (void)gpuMF; return ERROR(GPU_serverUnreachable); }
+static void remote_detach(ZSTD_GpuRemotePipe* pipe) { free(pipe); }
+#endif
+
 /* ---- the operations (see zstd_gpu_mf_remote.h) ---- */
 
 size_t ZSTD_gpuMfRemote_create(ZSTD_GpuMatchFinder** outMF,
@@ -425,6 +566,8 @@ size_t ZSTD_gpuMfRemote_create(ZSTD_GpuMatchFinder** outMF,
                 if (w > ZSTD_GPU_WINDOW_MAX) w = ZSTD_GPU_WINDOW_MAX;
                 mf->windowSize = (unsigned)w;
             }
+            mf->h_blockFd = -1;
+            if (remote_attach(mf, fd) < 0) { free(mf); close(fd); return ERROR(GPU_serverUnreachable); }
             *outMF = mf;
         }
         return 0;
@@ -628,6 +771,10 @@ size_t ZSTD_gpuMfRemote_loadDict(ZSTD_GpuMatchFinder* gpuMF, const void* dictSrc
 void ZSTD_gpuMfRemote_release(ZSTD_GpuMatchFinder* gpuMF)
 {
     if (!gpuMF) return;
+    if (gpuMF->remotePipe) {
+        remote_detach(gpuMF->remotePipe);
+        gpuMF->remotePipe = NULL;
+    }
     if (gpuMF->remoteFd >= 0) {
         /* Best effort : the reply is not read. The daemon releases the
          * match finder on disconnect as well, so a daemon that died
