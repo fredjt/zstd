@@ -18,6 +18,13 @@
  * - Integration with ZSTD_buildSeqStore for GPU-accelerated compression
  */
 
+/* clock_gettime() (host profiling) is hidden by strict -std=c99 without a
+ * feature-test macro, which must precede every system include. Guarded so an
+ * externally supplied -D_GNU_SOURCE wins. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+# define _GNU_SOURCE 1
+#endif
+
 #include "zstd_compress_internal.h"
 #include "zstd_cuda_matchfinder.h"
 
