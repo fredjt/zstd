@@ -1658,3 +1658,11 @@ output is now about the CPU's size at -3 (-0.9% to +0.1%) and 1-4% smaller at -1
 Numbers in `doc/perf_results.md` (G55). Next candidates : the insert at -5 on the
 3060 (61 ms, one atomic per position), long matches (G46), and the CPU start,
 whose part of the frame now compresses less well than the GPU's.
+
+## G56 (2026-12-30) : insert and counts on the compute stream - DONE, positive
+
+2-11% less wall time at 1 GB, most on the 3060 at -5, with two streams less. Frames
+unchanged. Numbers in `doc/perf_results.md` (G56). The GPU is the limit on both
+cards : search (45% of the 3060's time) and scatter (25%), both bound by memory.
+Next candidates : long matches (G46), more history than one table entry per hash
+from before the batch, and the CUDA startup hidden behind the CPU start (~0.15 s).

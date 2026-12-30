@@ -863,3 +863,50 @@ including hashLog 6 to 22, same frames on all three; one frame per level over 10
 runs with 2 to 64 threads; 126 injected GPU failures, all valid; compute-sanitizer
 memcheck, address, undefined-behaviour and thread sanitizers clean;
 daemon == local.
+
+## G56 : fewer streams, insert in row order - 3-11% faster on the 3060 (2026-12-30)
+
+The remaining idle time of the GPU (3070 : 26 of 182 ms) was mostly uploads,
+running between batches although issued long before. The insert and the copy of the
+sequence counts had streams of their own, which waited for the kernels. With only 2
+hardware queues (G52) such a wait blocks whatever shares its queue, here the next
+batch's upload.
+
+- Both are on the compute stream now, right behind the kernels. Two streams and
+  the events that ordered them are gone.
+- The insert was an atomicMax per position. In the sort's row order only the last
+  element of each row counts : one plain store per distinct hash, at increasing
+  addresses. 256 MB on the 3060 : 18 -> 11 ms at -3, 61 -> 12 ms at -5.
+- The hashes need one array instead of one per slot : 16 MB less device memory.
+
+GPU phase for 256 MB (lib, 8 threads), ms : 3070 -3 173 -> 172 and -5 191 -> 176;
+3060 -3 311 -> 299 and -5 346 -> 305.
+
+CLI wall, default settings, 4 threads, runs interleaved, median of 5 (3060 at 1 GB :
+of 3) :
+
+| | G55 | **G56** |
+|---|---|---|
+| 3060, 1 GB -1 | 1.23 s | **1.18 s** |
+| 3060, 1 GB -3 | 1.44 s | **1.38 s** |
+| 3060, 1 GB -5 | 1.62 s | **1.44 s** |
+| 3060, lib -3 | 0.50 s | **0.48 s** |
+| 3060, lib -5 | 0.57 s | **0.53 s** |
+| 3070, 1 GB -1 | 0.84 s | **0.81 s** |
+| 3070, 1 GB -3 | 0.90 s | **0.88 s** |
+| 3070, 1 GB -5 | 0.95 s | **0.91 s** |
+| 3070, lib -3 | 0.38 s | 0.39 s |
+
+The GPU is now the limit on both cards (busy ~87% of its phase on the 3070, ~97% on
+the 3060). CPU at -5, 1 GB : 3.30 s (one run).
+
+Tried and dropped :
+- Uploads straight from the CLI's input buffers, page-locked (0.65 ms per 8 MB) :
+  no difference. The staging copy is not what the GPU waits for.
+- 16-byte loads in the search : no difference, it is limited by the memory itself.
+- No table lookup when the batch already gave a match of 12 or 16 bytes : no faster.
+
+Verified : frames byte-identical to G55; G5 93/93 on the 3070, 3060 and 5070 Ti;
+sort unit test 11/11 on each; 1122 edge cases per GPU; one frame per level over 10
+runs with 2 to 64 threads; 126 injected GPU failures, all valid; compute-sanitizer
+memcheck, address, undefined-behaviour and thread sanitizers clean; daemon == local.
