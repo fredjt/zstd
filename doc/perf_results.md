@@ -658,3 +658,41 @@ GPUs and for any thread count above 1; 504 injected GPU failures around the
 handover and chunk boundaries, all valid; address, undefined-behaviour and
 thread sanitizers clean; interrupting during the startup leaves no file;
 daemon == local.
+
+## G52 : a second hardware queue, and no waiting with work at hand (2026-12-30)
+
+An nsys timeline showed one batch at a time on the GPU, despite a pipeline depth
+of 3 : each upload started after the previous batch's kernels and downloads.
+G39's `CUDA_DEVICE_MAX_CONNECTIONS=1`, which halves the CUDA startup, puts all
+five streams into one hardware queue, in submission order.
+
+- 2 connections instead of 1. Each one adds ~20-25 ms to startup and exit :
+  3 or more lose more than they gain up to 256 MB (8 : 0.66 s instead of 0.43 s).
+- A full batch is submitted at once, not when the next block is staged. (With a
+  single queue this is much slower, 0.61 s vs 0.43 s : results then wait behind
+  the later batches' kernels.)
+- The driving thread tops up the pipeline before it waits for an encoder job.
+- 4 more encoder jobs in the ring.
+
+CLI wall, default 4 threads unless noted, runs interleaved, median of 5 (3060,
+-T8 and -T1 : of 3). 1 GB = lib + share, twice :
+
+| | G51 | **G52** | CPU |
+|---|---|---|---|
+| 3070, 1 GB -1 | 1.05 s | **0.90 s** | 1.24 s |
+| 3070, 1 GB -3 | 1.27 s | **1.08 s** | 2.12 s |
+| 3070, 1 GB -3, -T8 | 1.24 s | **1.09 s** | 1.43 s |
+| 3060, 1 GB -1 | 1.44 s | **1.33 s** | |
+| 3060, 1 GB -3 | 1.92 s | **1.80 s** | |
+| 3070, lib -1 | 0.36 s | **0.36 s** | 0.35 s |
+| 3070, lib -3 | 0.43 s | **0.41 s** | 0.61 s |
+| 3070, lib -5 | 0.51 s | **0.50 s** | 0.97 s |
+| 3070, lib -3, -T1 | 0.75 s | 0.78 s | 1.74 s |
+
+Tried and dropped : assigning the streams to the two queues by creation order (no
+difference), 10 more jobs instead of 4 (no difference).
+
+Verified : frames byte-identical to G51; G5 93/93 on the 3070, 3060 and 5070 Ti;
+1000 edge cases per GPU; 126 injected GPU failures, now also at batch submission,
+all valid; address, undefined-behaviour and thread sanitizers clean;
+daemon == local.

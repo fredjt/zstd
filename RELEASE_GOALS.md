@@ -1628,3 +1628,10 @@ it at 1 GB. Fixes corrupt frames when the match finder cannot be created, and
 when a context is reused at a lower level. Numbers in `doc/perf_results.md`
 (G51). Next candidates : the GPU still idles ~25% of its phase, waiting for the
 driving thread, and the ratio at -3.
+
+## G52 (2026-12-30) : second hardware queue, eager submission - DONE, positive
+
+~15% faster at 1 GB on the 3070 (6-8% on the 3060), about the same at 256 MB; -T1
+pays ~0.03 s more startup. Frames unchanged. Numbers in `doc/perf_results.md`
+(G52). Next candidates : `gpuGreedy` and the radix scatter (~70% of the GPU
+time), sequence encoding on the host (~20% of the CPU time), and the ratio at -3.

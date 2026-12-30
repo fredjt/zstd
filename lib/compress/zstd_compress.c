@@ -4987,7 +4987,7 @@ static ZSTD_GpuEncoder* ZSTD_gpuEnc_create(unsigned nbThreads)
     unsigned u;
     if (enc == NULL) return NULL;
     enc->nbThreads = nbThreads;
-    enc->nbJobs = nbThreads + 2;   /* one being filled, one waiting to be flushed */
+    enc->nbJobs = nbThreads + 6;   /* enough for the caller not to wait for each one (G52) */
     if (ZSTD_pthread_mutex_init(&enc->mutex, NULL)) { free(enc); return NULL; }
     if (ZSTD_pthread_cond_init(&enc->cond, NULL)) {
         ZSTD_pthread_mutex_destroy(&enc->mutex);
@@ -5158,6 +5158,13 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
          * After an error, keep waiting : the workers still use our buffers. */
         if (!morePosts || posted - flushed == enc->nbJobs) {
             ZSTD_GpuEncJob* const job = &enc->jobs[flushed % enc->nbJobs];
+            if (cctx->gpuMF && !err) {   /* keep the GPU busy meanwhile */
+                size_t const feedErr = ZSTD_gpuChunk_feed((ZSTD_GpuMatchFinder*)cctx->gpuMF);
+                if (ZSTD_isError(feedErr)) {
+                    ZSTD_gpuRuntimeFallback(cctx, feedErr);
+                    gpuFailed = 1;
+                }
+            }
             ZSTD_pthread_mutex_lock(&enc->mutex);
             while (!job->done) ZSTD_pthread_cond_wait(&enc->cond, &enc->mutex);
             ZSTD_pthread_mutex_unlock(&enc->mutex);

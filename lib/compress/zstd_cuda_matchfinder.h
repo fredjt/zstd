@@ -453,6 +453,9 @@ size_t ZSTD_gpuBatch_waitBlock(ZSTD_GpuMatchFinder* gpuMF, unsigned batchIdx,
  */
 size_t ZSTD_gpuChunk_begin(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t srcSize);
 
+/* G52 : top up the chunk pipeline without waiting for a block. */
+size_t ZSTD_gpuChunk_feed(ZSTD_GpuMatchFinder* gpuMF);
+
 /**
  * Stage the look-ahead and wait for the next block's sequences (in order).
  * Returns the number of sequences written to dst, or an error code.

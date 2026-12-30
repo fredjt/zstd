@@ -905,7 +905,11 @@ void ZSTD_gpuMf_prepareEnv(void)
     static int prepared = 0;
     if (prepared) return;
     prepared = 1;
-    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1", 0);
+    /* G52 : 2, not G39's 1. A single hardware queue runs everything in the order
+     * submitted : a batch's upload waits for the kernels of the batch before it,
+     * and results wait behind the kernels of later ones. Two queues cost ~20 ms
+     * more to set up, which the CPU start (G51) mostly hides. */
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "2", 0);
 }
 
 int ZSTD_cudaAvailable(void)
@@ -2050,7 +2054,18 @@ static size_t gpuChunk_stageLookahead(ZSTD_GpuMatchFinder* gpuMF, unsigned globa
             if (inBatch < 0) return ERROR(GPU_allocationFailed);
         }
     }
+    /* G52 : don't keep a full batch until the next block is staged. */
+    if (gpuMF->batchCount >= gpuMF->B && gpuMF->inFlight < ZSTD_GPU_DEPTH)
+        FORWARD_IF_ERROR(gpuChunk_submitBatch(gpuMF), "GPU chunk batch submit failed");
     return 0;
+}
+
+/* G52 : top up the pipeline without waiting for a block. For a caller about to
+ * wait for something else. */
+size_t ZSTD_gpuChunk_feed(ZSTD_GpuMatchFinder* gpuMF)
+{
+    if (gpuMF == NULL || gpuMF->remoteFd >= 0) return 0;   /* the daemon feeds itself */
+    return gpuChunk_stageLookahead(gpuMF, gpuMF->nextWait);
 }
 
 /* Stage the look-ahead and wait for the next block's sequences (in order).
