@@ -1191,7 +1191,22 @@ CLI wall, 4 threads, 3070, runs interleaved, output to memory, median of 9 (1 GB
 | 128 MB -3 | 253 ms | **110 ms** | 261 ms | 292 ms |
 | 1 GB -3 | 1408 ms | **590 ms** | 748 ms | 2071 ms |
 
-("Before" from a separate run.) Not timed on the 3060.
+("Before" from a separate run.) A second run, with old and new interleaved, median of 7
+(1 GB : 3; small files : 9) :
+
+| | server, before | **server, G62** | no server | CPU |
+|---|---|---|---|---|
+| 3060, lib -1 | 403 ms | **233 ms** | 348 ms | 349 ms |
+| 3060, lib -3 | 477 ms | **257 ms** | 398 ms | 614 ms |
+| 3060, lib -5 | 536 ms | **278 ms** | 444 ms | 956 ms |
+| 3060, 1 GB -3 | 1480 ms | **907 ms** | 1062 ms | 2136 ms |
+| 3070, lib -3 | 462 ms | **189 ms** | 340 ms | 599 ms |
+| 3070, first 64 MB of lib, -3 | 186 ms | **69 ms** | 159 ms | 152 ms |
+| 3070, first 16 MB, -3 | 65 ms | **36 ms** | 68 ms | 91 ms |
+| 3070, first 4 MB, -3 | 23 ms | **14 ms** | 22 ms | 44 ms |
+
+Without the CPU start the output is also 2-2.5% smaller at -1 and 0.1-0.6% at -3 and -5
+(256 MB).
 
 Without a server : the host buffers are filled while CUDA initializes, and use huge pages;
 the input buffers are page-locked by the startup thread; no pauses between the CPU
