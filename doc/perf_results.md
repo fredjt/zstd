@@ -1012,3 +1012,64 @@ sanitizers; 2061 edge cases per GPU, same frames on all three; the build with ra
 delays (G57) gives the same frames; 168 injected GPU failures, all valid; interrupting
 at 12 points from start to exit leaves no file; compute-sanitizer memcheck clean;
 daemon == local.
+
+## G59 : fewer scattered stores, less for the driving thread - 10-16% less on the 3060 (2026-12-30)
+
+The 3060 is limited by its memory, and what costs most there is not the bytes but the
+number of separate places written to.
+
+- Radix scatter : each CUDA block sorts its 2048 keys in shared memory first, then
+  writes them in that order, so a warp's stores go to a few runs of neighbours.
+  269 -> 159 ms per GB on the 3060 (-3); no change on the 3070.
+- Search : in the middle of a match with a close position, only one candidate in 4 is
+  stored. The greedy extends it backward, to the same match. Only for candidates from
+  the batch : one from the table says nothing about its neighbours, whose entries may
+  have been overwritten. 462 -> 404 ms on the 3060.
+- Greedy : segments of 2 KB instead of 4 (183 -> 140 ms on the 3060, 146 -> 108 on the
+  3070), and candidates are compared with what they gain backward, over 3 positions
+  instead of 2, which makes up for the size this and the search's change cost.
+- Two-level scan with groups of 32 blocks instead of 256 : 25 -> 8 ms on the 3070.
+- Host : the GPU reads its input straight from the CLI's buffers, now page-locked
+  (ZSTD_CCtx_setGpuInputBuffers), and the encoder threads put their blocks in the
+  output themselves. Both copies were the driving thread's. ~10% less CPU time.
+- What is freed at the end is freed while CUDA shuts down.
+
+CLI wall, runs interleaved, output to memory, median of 9 (256 MB, 3070) or 5 :
+
+| | G58 | **G59** | CPU |
+|---|---|---|---|
+| 3060, lib -1 | 388 ms | **351 ms** | |
+| 3060, lib -3 | 467 ms | **423 ms** | |
+| 3060, lib -5 | 515 ms | **476 ms** | |
+| 3060, share -3 | 466 ms | **418 ms** | |
+| 3060, 1 GB -1 | 1129 ms | **984 ms** | |
+| 3060, 1 GB -3 | 1333 ms | **1123 ms** | |
+| 3060, 1 GB -5 | 1400 ms | **1229 ms** | |
+| 3070, lib -1 | 315 ms | 316 ms | 338 ms |
+| 3070, lib -3 | 353 ms | 342 ms | 580 ms |
+| 3070, lib -5 | 385 ms | 368 ms | 881 ms |
+| 3070, share -1 | 344 ms | 340 ms | 332 ms |
+| 3070, share -3 | 368 ms | 363 ms | 569 ms |
+| 3070, 1 GB -1 | 758 ms | 743 ms | 1178 ms |
+| 3070, 1 GB -3 | 842 ms | **780 ms** | 2083 ms |
+| 3070, 1 GB -5 | 876 ms | **816 ms** | 3280 ms |
+| 3070, 1 GB -3 -T8 | 833 ms | 793 ms | 1408 ms |
+
+All with 4 threads, but the last. The output is up to 0.1% larger than G58's.
+
+Tried and dropped : tags in the hash table to avoid reading entries that do not match
+(-3% on the 3060's search : those reads mostly hit the cache); storing one candidate in
+2 or 4 wherever they come from (as fast, 0.2-0.4% larger); 4096 keys per scatter block;
+chunks of 16 MB (3% faster at 1 GB, 48 MB more memory); launching the kernels once
+during the startup (no difference).
+
+Also fixed (library only, older than this) : a frame abandoned after the next input had
+been announced (ZSTD_CCtx_setGpuNextInput) left that input's blocks staged, and the
+context's next frame was corrupt.
+
+Verified : G5 120/120 on the 3070, 3060 and 5070 Ti; 2061 edge cases per GPU, same frames
+on all three; context probe (new : input buffers given, some of them, replaced within a
+frame, freed after an abandoned one : same bytes as without), also under the thread,
+address and undefined-behaviour sanitizers; the build with random delays gives the same
+frames; 168 injected GPU failures, all valid; interrupting leaves no file; memcheck
+clean; daemon == local; builds without CUDA and for all architectures, make check.

@@ -563,6 +563,9 @@ struct ZSTD_CCtx_s {
     size_t        gpuPrimeCap;
     const int*    gpuPrimeReady;   /* producer stores 1 once the bytes are stable */
     const size_t* gpuPrimeLoaded;  /* number of stable bytes in gpuPrimeSrc */
+    const void*   gpuInBufs[4];    /* G59 : ZSTD_CCtx_setGpuInputBuffers */
+    unsigned      gpuNbInBufs;
+    size_t        gpuInBufSize;
 
     /* Multi-threading */
 #ifdef ZSTD_MULTITHREAD

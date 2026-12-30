@@ -1681,3 +1681,11 @@ matcher itself, which is now the limit with --long.
 `doc/perf_results.md` (G58). What remains of the ends : ~160 ms of CUDA startup, hidden
 behind the CPU start, and ~25 ms of its shutdown. Next candidates : search and scatter
 on the 3060, and the long-distance matcher with --long.
+
+## G59 (2026-12-30) : fewer scattered stores, less for the driving thread - DONE, positive
+
+10-16% less wall time on the 3060, 1-7% on the 3070, for the same size (+0.1% at most).
+Fixes corrupt frames after a frame abandoned with its next input announced (library
+only). Numbers in `doc/perf_results.md` (G59). The 3070 now waits for the encoder
+threads. Next candidates : those running dry at the end of each 8 MB chunk (~100 ms per
+GB), ~45 ms of CUDA shutdown at the end, and entropy coding.

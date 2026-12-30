@@ -4912,7 +4912,10 @@ typedef struct {
     BYTE* dst;
     size_t dstCapacity;
     size_t cSize;                /* or an error code */
-    int done;                    /* protected by enc->mutex */
+    size_t outPos;               /* where it goes in enc->out */
+    unsigned nb;                 /* job number; this and the next two are protected by enc->mutex */
+    int encoded;                 /* in dst, cSize is known */
+    int done;                    /* and copied to enc->out */
 } ZSTD_GpuEncJob;
 
 typedef struct ZSTD_GpuEncoder_s {
@@ -4927,6 +4930,12 @@ typedef struct ZSTD_GpuEncoder_s {
     int xxhDone;                 /* protected by mutex */
     POOL_ctx* pool;
     ZSTD_GpuEncJob* jobs;
+    /* G59 : the output of the current chunk. The place of a job's blocks is known once
+     * all jobs before it are encoded. Protected by mutex. */
+    BYTE* out;
+    size_t outCapacity;
+    size_t outSize;              /* of the jobs that have their place */
+    unsigned nbPlaced;           /* number of the first job that has none; never starts over */
     struct ZSTD_GpuCpuJob_s* cpuJobs;   /* G51 : [nbJobs], allocated on first use */
     /* G51 : match finder creation in the background */
     ZSTD_pthread_t initThread;
@@ -5069,10 +5078,6 @@ static void ZSTD_gpuEnc_free(void* gpuEnc)
     ZSTD_GpuEncoder* const enc = (ZSTD_GpuEncoder*)gpuEnc;
     unsigned u;
     if (enc == NULL) return;
-    if (enc->shutPending) {
-        ZSTD_pthread_join(enc->initThread);
-        ZSTD_gpuMf_freeAfterShutdown(enc->shutMF);
-    }
     if (enc->initPending) {
         ZSTD_pthread_join(enc->initThread);
         ZSTD_freeGpuMatchFinder(enc->initMF);
@@ -5107,6 +5112,10 @@ static void ZSTD_gpuEnc_free(void* gpuEnc)
     if (enc->syncInit) {
         ZSTD_pthread_mutex_destroy(&enc->mutex);
         ZSTD_pthread_cond_destroy(&enc->cond);
+    }
+    if (enc->shutPending) {   /* last : the above takes ~10 ms, during which it goes on */
+        ZSTD_pthread_join(enc->initThread);
+        ZSTD_gpuMf_freeAfterShutdown(enc->shutMF);
     }
     free(enc);
 }
@@ -5292,11 +5301,36 @@ static void ZSTD_gpuEnc_runJob(void* opaque)
         if (ZSTD_isError(cSize)) { written = cSize; break; }
         written += cSize;
     }
-    ZSTD_pthread_mutex_lock(&job->enc->mutex);
-    job->cSize = written;
-    job->done = 1;
-    ZSTD_pthread_cond_signal(&job->enc->cond);   /* only the caller waits */
-    ZSTD_pthread_mutex_unlock(&job->enc->mutex);
+    /* G59 : give their place to this job and those after it that were waiting for it,
+     * and copy them there. If it has to wait itself, another worker will do that. */
+    {   ZSTD_GpuEncoder* const enc = job->enc;
+        unsigned first, end, n;
+        ZSTD_pthread_mutex_lock(&enc->mutex);
+        job->cSize = written;
+        job->encoded = 1;
+        first = enc->nbPlaced;
+        for (;;) {
+            ZSTD_GpuEncJob* const next = &enc->jobs[enc->nbPlaced % enc->nbJobs];
+            if (next->nb != enc->nbPlaced || !next->encoded) break;
+            next->outPos = enc->outSize;
+            if (!ZSTD_isError(next->cSize)) {
+                if (next->cSize > enc->outCapacity - enc->outSize) next->cSize = ERROR(dstSize_tooSmall);
+                else enc->outSize += next->cSize;
+            }
+            enc->nbPlaced++;
+        }
+        end = enc->nbPlaced;
+        ZSTD_pthread_mutex_unlock(&enc->mutex);
+        if (first == end) return;
+        for (n = first; n != end; n++) {
+            ZSTD_GpuEncJob* const placed = &enc->jobs[n % enc->nbJobs];
+            if (!ZSTD_isError(placed->cSize)) ZSTD_memcpy(enc->out + placed->outPos, placed->dst, placed->cSize);
+        }
+        ZSTD_pthread_mutex_lock(&enc->mutex);
+        for (n = first; n != end; n++) enc->jobs[n % enc->nbJobs].done = 1;
+        ZSTD_pthread_cond_signal(&enc->cond);   /* only the caller waits */
+        ZSTD_pthread_mutex_unlock(&enc->mutex);
+    }
 }
 
 /* POOL_function */
@@ -5565,6 +5599,7 @@ static void ZSTD_gpuEnc_startShutdown(ZSTD_CCtx* cctx)
     ZSTD_GpuEncoder* const enc = ZSTD_gpuEnc_get(cctx);
     if (cctx->gpuMF == NULL || enc == NULL || enc->initPending || enc->shutPending) return;
     enc->shutMF = (ZSTD_GpuMatchFinder*)cctx->gpuMF;
+    ZSTD_gpuMf_setInputBuffers(enc->shutMF, NULL, 0, 0);   /* here : the caller may free them any time */
     if (ZSTD_pthread_create(&enc->initThread, NULL, ZSTD_gpuEnc_shutThread, enc)) return;
     enc->shutPending = 1;
     cctx->gpuMF = NULL;
@@ -5598,9 +5633,14 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
     size_t written = 0, pos = 0, err = 0;
     unsigned posted = 0, flushed = 0;
     size_t gpuFailed = 0;   /* the error */
+    unsigned firstJob;
 
     *consumed = 0;
     if (enc == NULL) return 0;
+    firstJob = enc->nbPlaced;   /* no job is running */
+    enc->out = dst;
+    enc->outCapacity = dstCapacity;
+    enc->outSize = 0;
     enc->bmi2 = ZSTD_CCtx_get_bmi2(cctx);
 
     for (;;) {
@@ -5611,8 +5651,8 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
          * After an error, keep waiting : the workers still use our buffers. */
         if (!morePosts || posted - flushed == enc->nbJobs
             || (flushed < posted   /* G53 : or its sequences' buffer is needed */
-                && enc->jobs[flushed % enc->nbJobs].firstBlock < ZSTD_gpuChunk_mustBeDone(mf))) {
-            ZSTD_GpuEncJob* const job = &enc->jobs[flushed % enc->nbJobs];
+                && enc->jobs[(firstJob + flushed) % enc->nbJobs].firstBlock < ZSTD_gpuChunk_mustBeDone(mf))) {
+            ZSTD_GpuEncJob* const job = &enc->jobs[(firstJob + flushed) % enc->nbJobs];
             if (!gpuFailed && !err && cctx->gpuMF) {   /* keep the GPU busy meanwhile */
                 size_t const feedErr = ZSTD_gpuChunk_feed(mf);
                 if (ZSTD_isError(feedErr)) gpuFailed = feedErr;
@@ -5623,8 +5663,6 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
             flushed++;
             if (err) continue;
             if (ZSTD_isError(job->cSize)) { err = job->cSize; continue; }
-            if (job->cSize > dstCapacity - written) { err = ERROR(dstSize_tooSmall); continue; }
-            ZSTD_memcpy(dst + written, job->dst, job->cSize);
             written += job->cSize;
             *consumed += job->srcSize;
             ZSTD_gpuLdm_release(enc, src + *consumed);
@@ -5635,13 +5673,12 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
 
         /* Fill the next job with the GPU's sequences, and post it. */
         {
-            ZSTD_GpuEncJob* const job = &enc->jobs[posted % enc->nbJobs];
+            ZSTD_GpuEncJob* const job = &enc->jobs[(firstJob + posted) % enc->nbJobs];
             job->params = &cctx->appliedParams;
             job->src = src + pos;
             job->srcSize = 0;
             job->nbBlocks = 0;
             job->firstBlockOfFrame = (posted == 0) && cctx->isFirstBlock;
-            job->done = 0;
             job->firstBlock = mf->nextWait;
             job->bs.prevCBlock = &job->cblocks[0];
             job->bs.nextCBlock = &job->cblocks[1];
@@ -5672,6 +5709,10 @@ static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
             }
             if (job->nbBlocks == 0) continue;   /* GPU failure on a job's first block */
             job->lastJobOfFrame = lastFrameChunk && (pos == srcSize);
+            ZSTD_pthread_mutex_lock(&enc->mutex);
+            job->nb = firstJob + posted;
+            job->encoded = job->done = 0;
+            ZSTD_pthread_mutex_unlock(&enc->mutex);
             posted++;
             POOL_add(enc->pool, ZSTD_gpuEnc_runJob, job);
             if (lastOfGpu && pos == srcSize && !gpuFailed) ZSTD_gpuEnc_startShutdown(cctx);
@@ -6019,6 +6060,8 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
                 /* G35b : hand the primed next input (if any) to the chunk
                  * pipeline, so its look-ahead can stage across this chunk's
                  * end while the GPU still works on this chunk. */
+                ZSTD_gpuMf_setInputBuffers((ZSTD_GpuMatchFinder*)cctx->gpuMF,
+                                           cctx->gpuInBufs, cctx->gpuNbInBufs, cctx->gpuInBufSize);
                 ZSTD_gpuMatchFinder_setPrime((ZSTD_GpuMatchFinder*)cctx->gpuMF,
                                              cctx->gpuPrimeSrc, cctx->gpuPrimeCap,
                                              cctx->gpuPrimeReady, cctx->gpuPrimeLoaded);
@@ -6174,6 +6217,23 @@ size_t ZSTD_CCtx_announceGpuFrame(ZSTD_CCtx* cctx, unsigned long long srcSize, i
     }
 #else
     (void)srcSize; (void)last;
+#endif
+    return 0;
+}
+
+/* See zstd.h. The buffers are page-locked when the match finder gets its next chunk. */
+size_t ZSTD_CCtx_setGpuInputBuffers(ZSTD_CCtx* cctx, const void* const* buffers, unsigned nbBuffers, size_t size)
+{
+    unsigned u;
+    unsigned const maxNb = (unsigned)(sizeof(cctx->gpuInBufs) / sizeof(cctx->gpuInBufs[0]));
+    if (cctx == NULL || (buffers == NULL && nbBuffers)) return ERROR(GENERIC);
+    if (size == 0) nbBuffers = 0;
+    cctx->gpuNbInBufs = MIN(nbBuffers, maxNb);
+    cctx->gpuInBufSize = size;
+    for (u = 0; u < cctx->gpuNbInBufs; u++) cctx->gpuInBufs[u] = buffers[u];
+#ifdef ZSTD_CUDA
+    /* The previous ones may be freed after this call. */
+    ZSTD_gpuMf_setInputBuffers((ZSTD_GpuMatchFinder*)cctx->gpuMF, NULL, 0, 0);
 #endif
     return 0;
 }

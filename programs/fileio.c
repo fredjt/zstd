@@ -2396,6 +2396,12 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
         if (pfOn) {
             const char* const primeEnv = getenv("ZSTD_GPU_PRIME");
             primeOn = (primeEnv == NULL) || (strcmp(primeEnv, "0") != 0);
+            /* G59 : the GPU reads its input straight from the ring. */
+            {   const void* bufs[FIO_PF_MAXBUF];
+                int j;
+                for (j = 0; j < pf.depth; j++) bufs[j] = pf.buf[j];
+                ZSTD_CCtx_setGpuInputBuffers(ress->cctx, bufs, (unsigned)pf.depth, pf.cap);
+            }
             {   const char* const gwEnv = getenv("ZSTD_GPU_WRITER");
                 if (gwEnv == NULL || strcmp(gwEnv, "0") != 0)
                     gwOn = FIO_GpuWriter_start(&gw, syncIO);
@@ -2623,8 +2629,10 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
 #ifdef FIO_GPU_FEED_PREFETCH
     if (gwOn)
         FIO_GpuWriter_stop(&gw);
-    if (pfOn)
+    if (pfOn) {
+        ZSTD_CCtx_setGpuInputBuffers(ress->cctx, NULL, 0, 0);
         FIO_FeedPrefetcher_stop(&pf);
+    }
 #endif
 
     if (fileSize != UTIL_FILESIZE_UNKNOWN && *readsize != fileSize) {

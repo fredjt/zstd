@@ -33,6 +33,10 @@
  *   wrong one, and as the last on the GPU when they are not, so that CUDA is shut
  *   down and started again.
  *
+ * - Input buffers given to the GPU (ZSTD_CCtx_setGpuInputBuffers, G59) : all of
+ *   them, some, replaced within a frame, and freed after an abandoned one. The
+ *   frames must be the same as without.
+ *
  * Exit status : the number of bad frames. */
 
 #define ZSTD_STATIC_LINKING_ONLY
@@ -108,9 +112,11 @@ static void genFar(char* buf, size_t size)
 }
 
 /* Like the CLI : two buffers in turn, the second announced (and filled) while the
- * first is compressed, then overwritten. */
+ * first is compressed, then overwritten.
+ * @lock : bit 0, 1 : give that buffer to the GPU; 4 : change that after each piece;
+ * 8 : abandon the frame half-way. */
 static size_t compressAnnounced(ZSTD_CCtx* cctx, char* dst, size_t cap,
-                                const char* src, size_t srcSize, size_t chunk)
+                                const char* src, size_t srcSize, size_t chunk, int lock)
 {
     char* const buf[2] = { (char*)malloc(chunk), (char*)malloc(chunk) };
     int ready[2] = { 0, 0 };
@@ -122,6 +128,14 @@ static size_t compressAnnounced(ZSTD_CCtx* cctx, char* dst, size_t cap,
     memcpy(buf[0], src, loaded[0]);
     for (;;) {
         int const next = !k;
+        if (lock && (pos == 0 || (lock & 4))) {
+            int const which = pos == 0 ? lock & 3 : (int)rnd(4);
+            const void* b[2] = { NULL, NULL };
+            if (which & 1) b[0] = buf[0];
+            if (which & 2) b[1] = buf[1];
+            ZSTD_CCtx_setGpuInputBuffers(cctx, b, which ? 2 : 0, chunk);
+        }
+        if ((lock & 8) && pos > srcSize / 2) break;
         size_t const nextPos = pos + loaded[k];
         int const last = nextPos == srcSize;
         ZSTD_inBuffer in;
@@ -144,6 +158,11 @@ static size_t compressAnnounced(ZSTD_CCtx* cctx, char* dst, size_t cap,
         pos = nextPos;
         k = next;
     }
+    if (lock & 8) {
+        ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+        memset(buf[0], 0x33, chunk);
+    }
+    if (lock) ZSTD_CCtx_setGpuInputBuffers(cctx, NULL, 0, 0);
     free(buf[0]);
     free(buf[1]);
     return ZSTD_isError(r) ? r : out;
@@ -271,7 +290,7 @@ int main(void)
             }
             if (i < 2 || i % 3 == 0) cSize = ZSTD_compress2(cctx, dst, cap, src, srcSize);
             else if (i % 3 == 1) cSize = compressPieces(cctx, dst, cap, src, srcSize, 3000000);
-            else cSize = compressAnnounced(cctx, dst, cap, src, srcSize, i & 1 ? (size_t)4 << 20 : 3333333);
+            else cSize = compressAnnounced(cctx, dst, cap, src, srcSize, i & 1 ? (size_t)4 << 20 : 3333333, (int)(i % 4));
             if (ZSTD_isError(cSize) || !decodes(dst, cSize, src, srcSize, NULL, 0)) {
                 fprintf(stderr, "bad frame : long distance, case %u\n", (unsigned)i);
                 bad++;
@@ -309,6 +328,33 @@ int main(void)
             }
         }
         ZSTD_freeCCtx(cctx);
+    }
+
+    {   static const int locks[] = { 0, 3, 1, 2, 11, 3, 7, 4, 15, 7, 3 };
+        static const size_t chunks[] = { (size_t)4 << 20, 3333333, (size_t)2 << 20 };
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        char* const ref = (char*)malloc(cap);
+        size_t refSize = 0, c;
+        if (!cctx || !ref) exit(100);
+        for (c = 0; c < 3; c++) for (i = 0; i < sizeof(locks) / sizeof(locks[0]); i++) {
+            size_t cSize;
+            ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, 4);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, c == 1 ? 1 : 3);
+            ZSTD_CCtx_setPledgedSrcSize(cctx, SRC_SIZE);
+            cSize = compressAnnounced(cctx, i ? dst : ref, cap, src, SRC_SIZE, chunks[c], locks[i]);
+            if (locks[i] & 8) continue;
+            if (i == 0) refSize = cSize;
+            if (ZSTD_isError(cSize) || !decodes(i ? dst : ref, cSize, src, SRC_SIZE, NULL, 0)) {
+                fprintf(stderr, "bad frame : input buffers, case %u.%u\n", (unsigned)c, (unsigned)i);
+                bad++;
+            } else if (i && (cSize != refSize || memcmp(dst, ref, cSize))) {
+                fprintf(stderr, "bad frame : input buffers, case %u.%u differs\n", (unsigned)c, (unsigned)i);
+                bad++;
+            }
+        }
+        ZSTD_freeCCtx(cctx);
+        free(ref);
     }
     free(src);
     free(dst);

@@ -76,7 +76,7 @@
 #define ZSTD_GPU_CAND_OFFBITS   21u
 #define ZSTD_GPU_CAND_FWDBITS   5u
 /* G54 : how the greedy chooses. */
-#define ZSTD_GPU_LAZY           2u                       /* positions after a match that may beat it */
+#define ZSTD_GPU_LAZY           3u                       /* positions after a match that may beat it */
 #define ZSTD_GPU_REP_MIN        4u                       /* shortest match at the previous offset */
 #define ZSTD_GPU_WINDOW_PAD     64u                      /* readable bytes after the device window */
 #define ZSTD_GPU_THREADS        256u                     /* threads per CUDA block */
@@ -96,10 +96,11 @@
 #define ZSTD_GPU_RADIX_POS      (ZSTD_GPU_THREADS * ZSTD_GPU_RADIX_E)  /* 1024 */
 /* G49 : the greedy splits each frame block into one segment per warp and
  * parses the segments in parallel, so the walk's dependent-load chain is
- * ZSTD_GPU_GREEDY_WARPS times shorter. 32 segments of 4 KB (G54; G50 : 16)
- * cost ~0.05% of size. At most 32 : the stitch has one warp per segment. */
+ * ZSTD_GPU_GREEDY_WARPS times shorter. 64 segments of 2 KB (G59; G54 : 32,
+ * G50 : 16) cost ~0.05% of size. The stitch shares its threads out between them. */
 #define ZSTD_GPU_GREEDY_THREADS 1024u
-#define ZSTD_GPU_GREEDY_WARPS   (ZSTD_GPU_GREEDY_THREADS / 32u)
+#define ZSTD_GPU_GREEDY_WARPS   64u
+#define ZSTD_GPU_STITCH_LANES   (ZSTD_GPU_GREEDY_THREADS / ZSTD_GPU_GREEDY_WARPS)
 #define ZSTD_GPU_GREEDY_SEG     (ZSTD_GPU_BLOCKSIZE / ZSTD_GPU_GREEDY_WARPS)   /* bytes per segment */
 #define ZSTD_GPU_GREEDY_SEGSEQS (ZSTD_GPU_MAX_SEQS / ZSTD_GPU_GREEDY_WARPS)    /* sequences per segment, max */
 /* G55 : sort keys of 4 bytes. The first pass sorts on the low bits of the hash,
@@ -117,6 +118,11 @@
  * are sized for 512 bins unconditionally. */
 #define ZSTD_GPU_MAX_PASS_BITS  9u
 #define ZSTD_GPU_MAX_BINS       (1u << ZSTD_GPU_MAX_PASS_BITS)
+/* G59 : CUDA blocks per group of the two-level scan. The two levels are serial, so
+ * the shortest total is near the square root of the number of blocks (1024). */
+#define ZSTD_GPU_SCAN_GROUP     32u
+/* G59 : in the middle of a match, only one candidate in THIN is stored. */
+#define ZSTD_GPU_THIN           4u                       /* a power of 2 */
 
 /* ======================================================================== */
 /* Device helpers                                                            */
@@ -359,7 +365,7 @@ __global__ void gpuRadixHist(const K* __restrict__ d_keys,
         d_blockHist[blockIdx.x * bins + e] = s_hist[e];
 }
 
-/* Level-1 scan : per group of 256 CUDA blocks, per digit, the exclusive
+/* Level-1 scan : per group of ZSTD_GPU_SCAN_GROUP CUDA blocks, per digit, the exclusive
  * within-group prefix (d_blockStartLocal) and the group total (d_groupTotal).
  * Serial per digit, one thread per digit (G30 : launched with `bins`
  * threads) : deterministic. */
@@ -370,8 +376,8 @@ __global__ void gpuRadixScanL1(const unsigned* __restrict__ d_blockHist,
 {
     unsigned const d = threadIdx.x;          /* digit */
     unsigned const g = blockIdx.x;           /* group */
-    unsigned const cb0 = g * 256;
-    unsigned const cb1 = min(cb0 + 256, nBlocks);
+    unsigned const cb0 = g * ZSTD_GPU_SCAN_GROUP;
+    unsigned const cb1 = min(cb0 + ZSTD_GPU_SCAN_GROUP, nBlocks);
     unsigned running = 0;
     for (unsigned cb = cb0; cb < cb1; cb++) {
         d_blockStartLocal[cb * bins + d] = running;
@@ -423,7 +429,11 @@ __global__ void gpuRadixScanL2(const unsigned* __restrict__ d_groupTotal,
  * write; across warps, each thread sums the per-warp counts of the warps
  * below it. Deterministic (no atomic ordering involved) : rank =
  * sum_{w' < myWarp} s_wcnt[w'][d] + popc(lane-mask below me in my group).
- * blockDim is ZSTD_GPU_THREADS (256 = 8 warps). */
+ * blockDim is ZSTD_GPU_THREADS (256 = 8 warps).
+ *
+ * G59 : the block's keys are first sorted by digit in shared memory, then written
+ * in that order : a warp's 32 stores go to a few runs of consecutive addresses
+ * instead of 32 different places. */
 template <typename K>
 __global__ void gpuRadixScatter(const K* __restrict__ d_keys,
                                 unsigned bitOffset, unsigned digitMask, unsigned bins,
@@ -431,12 +441,13 @@ __global__ void gpuRadixScatter(const K* __restrict__ d_keys,
                                 const unsigned* __restrict__ d_digitStart,
                                 const unsigned* __restrict__ d_groupPrefix,
                                 const unsigned* __restrict__ d_blockStartLocal,
+                                const unsigned* __restrict__ d_blockHist,
                                 K* __restrict__ d_keysB,
                                 unsigned packBits)   /* pass 0 : its digit's width; else 0 */
 {
     unsigned const lane = threadIdx.x & 31u;
     unsigned const warp = threadIdx.x >> 5u;
-    unsigned const g = blockIdx.x / 256;
+    unsigned const g = blockIdx.x / ZSTD_GPU_SCAN_GROUP;
     /* G36 : fat block - this CUDA block scatters ZSTD_GPU_RADIX_E
      * consecutive segments of blockDim positions (segment-major, so every
      * key load stays coalesced). Stability across segments :
@@ -451,33 +462,61 @@ __global__ void gpuRadixScatter(const K* __restrict__ d_keys,
     unsigned const tFirst = (blockIdx.x * blockDim.x) * ZSTD_GPU_RADIX_E + threadIdx.x;
 #if __CUDA_ARCH__ >= 700
     /* G36 : s_wcnt is zeroed per segment (see below), so it is stored flat
-     * and zeroed with 16-byte shared stores - 4 uint4 stores per thread per
-     * segment instead of 16 scalar ones (the scalar zeroing cost ~20 us/batch
+     * and zeroed with 16-byte shared stores - 2 uint4 stores per thread per
+     * segment (G59 : 16-bit counts) instead of 16 scalar ones (the scalar zeroing cost ~20 us/batch
      * on the 512-bin pass). Reader/writer indexing is unchanged :
      * s_wcntU[w * bins + dd] (rows are `bins` wide, bins % 4 == 0). One
      * array, cast to uint4 for the zeroing (16B-aligned). */
-    __shared__ __align__(16) unsigned s_wcntU[8u * ZSTD_GPU_MAX_BINS]; /* per-warp digit counts, CURRENT segment (16 KB) */
+    __shared__ __align__(16) unsigned short s_wcntU[8u * ZSTD_GPU_MAX_BINS]; /* per-warp digit counts, CURRENT segment (8 KB) */
+    __shared__ unsigned s_base[ZSTD_GPU_MAX_BINS];        /* digit -> output index - index in s_out */
+    __shared__ unsigned s_row[ZSTD_GPU_MAX_BINS / 32u];
+    __shared__ K s_out[ZSTD_GPU_RADIX_POS];               /* this block's output, sorted */
+    __shared__ unsigned short s_dig[ZSTD_GPU_RADIX_POS];  /* ... and its digits */
     __shared__ unsigned s_prior[ZSTD_GPU_MAX_BINS];                    /* earlier-segment digit totals (2 KB) */
     {
         uint4* const v = (uint4*)s_wcntU;
-        unsigned const nU = (8u * bins) / 4u;   /* uint4 cells to zero (this pass's bins) */
+        unsigned const nU = (8u * bins) / 8u;   /* uint4 cells to zero (this pass's bins) */
         for (unsigned e = threadIdx.x; e < nU; e += blockDim.x)
             v[e] = make_uint4(0u, 0u, 0u, 0u);
     }
-    for (unsigned e = threadIdx.x; e < bins; e += blockDim.x)
-        s_prior[e] = 0u;
+    /* s_prior starts at the digit's first index in s_out : the exclusive prefix of
+     * the block's histogram, by rows of 32 digits. */
+    unsigned pre[2] = { 0u, 0u };
+    for (unsigned k = 0; k < 2u; k++) {
+        unsigned const row = warp + k * (blockDim.x >> 5u);
+        unsigned const dg = row * 32u + lane;
+        unsigned const n0 = (dg < bins) ? d_blockHist[blockIdx.x * bins + dg] : 0u;
+        unsigned sum = n0;
+        for (unsigned o = 1u; o < 32u; o *= 2u) {
+            unsigned const up = __shfl_up_sync(0xFFFFFFFFu, sum, o);
+            if (lane >= o) sum += up;
+        }
+        pre[k] = sum - n0;
+        if (lane == 31u && row < ZSTD_GPU_MAX_BINS / 32u) s_row[row] = sum;
+    }
+    __syncthreads();
+    for (unsigned k = 0; k < 2u; k++) {
+        unsigned const row = warp + k * (blockDim.x >> 5u);
+        unsigned const dg = row * 32u + lane;
+        if (dg < bins) {
+            for (unsigned q = 0; q < row; q++) pre[k] += s_row[q];
+            s_prior[dg] = pre[k];
+            s_base[dg] = d_digitStart[dg] + d_groupPrefix[g * bins + dg]
+                       + d_blockStartLocal[blockIdx.x * bins + dg] - pre[k];
+        }
+    }
     __syncthreads();
     #pragma unroll
     for (unsigned s = 0; s < ZSTD_GPU_RADIX_E; s++) {
         /* s_wcnt describes the CURRENT segment only : a warp's leader writes
          * ONE entry per segment (its digit group), so stale entries from the
          * previous segment would leak into this segment's rank sums - re-zero
-         * every segment (vectorized : 8*bins/4 uint4 cells, strided over the
+         * every segment (vectorized : 8*bins/8 uint4 cells, strided over the
          * block's threads). s_prior is NOT re-zeroed : it accumulates the
          * earlier segments by design. */
         if (s > 0) {
             uint4* const v = (uint4*)s_wcntU;
-            unsigned const nU = (8u * bins) / 4u;
+            unsigned const nU = (8u * bins) / 8u;
             for (unsigned e = threadIdx.x; e < nU; e += blockDim.x)
                 v[e] = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -508,13 +547,19 @@ __global__ void gpuRadixScatter(const K* __restrict__ d_keys,
             localRank += s_prior[dd];
             for (unsigned w = 0; w < warp; w++)
                 localRank += s_wcntU[w * bins + dd];
-            unsigned const dst = d_digitStart[dd] + d_groupPrefix[g * bins + dd]
-                               + d_blockStartLocal[blockIdx.x * bins + dd] + localRank;
-            d_keysB[dst] = packBits ? (K)(((key >> packBits) << ZSTD_GPU_POSBITS) | t) : key;
+            s_out[localRank] = packBits ? (K)(((key >> packBits) << ZSTD_GPU_POSBITS) | t) : key;
+            s_dig[localRank] = (unsigned short)dd;
         }
         __syncthreads();   /* every s_wcnt/s_prior read of this segment done */
         if (grpCnt)        /* one leader per (warp, digit) : feeds the next segment */
             atomicAdd(&s_prior[dd], grpCnt);
+    }
+    __syncthreads();
+    /* G59 : in sorted order, so that each warp writes a few runs of neighbours. */
+    #pragma unroll
+    for (unsigned s = 0; s < ZSTD_GPU_RADIX_E; s++) {
+        unsigned const o = s * blockDim.x + threadIdx.x;
+        if (tFirst - threadIdx.x + o < totalPos) d_keysB[s_base[s_dig[o]] + o] = s_out[o];
     }
 #else
     /* Pre-Volta fallback (G23.2-style gating) : the original deterministic
@@ -657,7 +702,15 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
             unsigned long long const db = s_data[0][e] ^ before;
             back = db ? (unsigned)__clzll((long long)db) >> 3 : ZSTD_GPU_CAND_BACK;
             if (back > qOff) back = qOff;
-            isCand = 1;
+            /* G59 : the scattered stores below are the search's main cost where memory is
+             * slow. In the middle of a match with one of the closest positions, the
+             * next multiple of THIN has the same candidate, and the greedy extends it
+             * backward : no need to store this one. Not so for the table's entries :
+             * the next position's may be another, after a collision. */
+            {   unsigned const in = pib & (ZSTD_GPU_THIN - 1u);
+                isCand = !(in && from && from < 8u && back >= ZSTD_GPU_THIN - 1u
+                          && fwd >= ZSTD_GPU_MIN_MATCH + ZSTD_GPU_THIN - in);
+            }
         }
         /* In row order these stores are scattered, hence only for candidates : the
          * driver has cleared d_cand (a coalesced memset, much cheaper). */
@@ -753,6 +806,9 @@ __global__ void gpuGreedyWalk(const unsigned char* __restrict__ d_window, unsign
         #define CAND_AT(pos_) __shfl_sync(0xFFFFFFFFu, c[((pos_) - win) >> 5], (pos_) & 31u)
         #define CAND_OFF(cand_) ((cand_) & ((1u << ZSTD_GPU_CAND_OFFBITS) - 1u))
         #define CAND_LEN(cand_) (((cand_) >> ZSTD_GPU_CAND_OFFBITS) & ((1u << ZSTD_GPU_CAND_FWDBITS) - 1u))
+        #define CAND_BACK(cand_) ((cand_) >> (ZSTD_GPU_CAND_OFFBITS + ZSTD_GPU_CAND_FWDBITS))
+        /* G59 : what a candidate saves, with what it gains backward (up to room_ bytes). */
+        #define CAND_GAIN(cand_, room_) gpuGain(CAND_LEN(cand_) + min(CAND_BACK(cand_), (room_)), CAND_OFF(cand_))
         while (pib < slotEnd) {
             /* G53 : the candidates of 128 positions at once, 4 rows of 32. */
             unsigned const win = pib & ~127u;
@@ -795,7 +851,7 @@ __global__ void gpuGreedyWalk(const unsigned char* __restrict__ d_window, unsign
                         if (!useRep) {
                             /* 8 : measured no further, probably longer */
                             unsigned const cand = CAND_AT(win + row*32 + cpos);
-                            useRep = (int)(rl * 4u) + 2 + (rl == 8 ? 8 : 0) >= gpuGain(CAND_LEN(cand), CAND_OFF(cand));
+                            useRep = (int)(rl * 4u) + 2 + (rl == 8 ? 8 : 0) >= CAND_GAIN(cand, cpos - rpos);
                         }
                         if (useRep) {
                             pos = win + row*32 + rpos;
@@ -811,10 +867,9 @@ __global__ void gpuGreedyWalk(const unsigned char* __restrict__ d_window, unsign
                     cand = CAND_AT(pos);
                     off = CAND_OFF(cand);
                     len = CAND_LEN(cand);
-                    /* The margins are those of the CPU's lazy strategies. */
                     for (unsigned d = 1; d <= ZSTD_GPU_LAZY && len < ZSTD_GPU_CAND_FWD && pos + d < win + 128; ) {
                         unsigned const next = CAND_AT(pos + d);
-                        if (next && gpuGain(CAND_LEN(next), CAND_OFF(next)) > gpuGain(len, off) + (d == 1 ? 4 : 7)) {
+                        if (next && CAND_GAIN(next, pos + d - anchor) > CAND_GAIN(cand, pos - anchor) + (d == 1 ? 2 : 4)) {
                             pos += d;
                             cand = next;
                             off = CAND_OFF(cand);
@@ -824,7 +879,7 @@ __global__ void gpuGreedyWalk(const unsigned char* __restrict__ d_window, unsign
                             d++;
                         }
                     }
-                    back = cand >> (ZSTD_GPU_CAND_OFFBITS + ZSTD_GPU_CAND_FWDBITS);
+                    back = CAND_BACK(cand);
                     extend = (len == ZSTD_GPU_CAND_FWD);
                 }
                 pib = pos;
@@ -899,8 +954,8 @@ __global__ void gpuGreedyStitch(unsigned B,
     __shared__ unsigned s_dst[ZSTD_GPU_GREEDY_WARPS];              /* output index of the first kept one */
     __shared__ unsigned s_fixIdx[ZSTD_GPU_GREEDY_WARPS];           /* merged sequence to patch ... */
     __shared__ unsigned s_fixLen[ZSTD_GPU_GREEDY_WARPS];           /* ... and its final length (0 : none) */
-    unsigned const w = threadIdx.x >> 5;
-    unsigned const lane = threadIdx.x & 31u;
+    unsigned const w = threadIdx.x / ZSTD_GPU_STITCH_LANES;
+    unsigned const lane = threadIdx.x % ZSTD_GPU_STITCH_LANES;
     const ZSTD_GpuSequence* const tmp = d_tmp + ((size_t)i * ZSTD_GPU_MAX_SEQS + w * ZSTD_GPU_GREEDY_SEGSEQS);
     unsigned const nb = d_seg[i * ZSTD_GPU_GREEDY_WARPS + w].count;
     if (lane == 0) {
@@ -937,7 +992,7 @@ __global__ void gpuGreedyStitch(unsigned B,
     {
         ZSTD_GpuSequence* const seq = d_seq + (size_t)i * ZSTD_GPU_MAX_SEQS;
         unsigned const skip = s_skip[w];
-        for (unsigned k = skip + lane; k < nb; k += 32) seq[s_dst[w] + k - skip] = tmp[k];
+        for (unsigned k = skip + lane; k < nb; k += ZSTD_GPU_STITCH_LANES) seq[s_dst[w] + k - skip] = tmp[k];
         __syncthreads();
         /* In order : a match merged over several segments is patched once per
          * boundary, the last (longest) length wins. */
@@ -1145,7 +1200,7 @@ size_t ZSTD_createGpuMatchFinder(
             {
                 /* G30 : scratch rows are maxBins wide (was fixed 256). */
                 size_t const hbytes = (size_t)mf->nBlocksMax * mf->maxBins * 4;
-                size_t const gbytes = (size_t)((mf->nBlocksMax + 255) / 256) * mf->maxBins * 4;
+                size_t const gbytes = (size_t)((mf->nBlocksMax + ZSTD_GPU_SCAN_GROUP - 1) / ZSTD_GPU_SCAN_GROUP) * mf->maxBins * 4;
                 if (cudaMalloc(&mf->d_blockHist, hbytes) != cudaSuccess) goto fail;
                 if (cudaMalloc(&mf->d_blockStartLocal, hbytes) != cudaSuccess) goto fail;
                 if (cudaMalloc(&mf->d_groupTotal, gbytes) != cudaSuccess) goto fail;
@@ -1280,6 +1335,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     if (gpuMF->stream) cudaStreamSynchronize(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamSynchronize(gpuMF->copyStream);
     if (gpuMF->d2hStream) cudaStreamSynchronize(gpuMF->d2hStream);
+    ZSTD_gpuMf_setInputBuffers(gpuMF, NULL, 0, 0);
     for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
         if (gpuMF->d_window[b]) cudaFree(gpuMF->d_window[b]);
     }
@@ -1334,6 +1390,7 @@ void ZSTD_gpuMf_shutdownDevice(ZSTD_GpuMatchFinder* gpuMF)
     gpuProfReport(gpuMF);
     ZSTD_gpuHostProfReport();
     (void)cudaDeviceSynchronize();
+    ZSTD_gpuMf_setInputBuffers(gpuMF, NULL, 0, 0);
     if (gpuMF->h_block) (void)cudaHostUnregister(gpuMF->h_block);
     (void)cudaDeviceReset();
 }
@@ -1345,6 +1402,44 @@ void ZSTD_gpuMf_freeAfterShutdown(ZSTD_GpuMatchFinder* gpuMF)
     free(gpuMF->h_block);
     free(gpuMF);
     if (g_gpuRefCount > 0) __atomic_fetch_sub(&g_gpuRefCount, 1, __ATOMIC_SEQ_CST);
+}
+
+void ZSTD_gpuMf_setInputBuffers(ZSTD_GpuMatchFinder* gpuMF, const void* const* buffers, unsigned nbBuffers, size_t size)
+{
+    if (gpuMF == NULL || gpuMF->remoteFd >= 0) return;
+    if (nbBuffers > ZSTD_GPU_MAX_INBUFS) nbBuffers = ZSTD_GPU_MAX_INBUFS;
+    if (nbBuffers == gpuMF->nbInBufs && (nbBuffers == 0 || (size == gpuMF->inBufSize
+        && memcmp(gpuMF->inBuf, buffers, nbBuffers * sizeof(*buffers)) == 0))) return;
+    if (gpuMF->nbInBufs) {
+        if (gpuMF->batchCount && gpuMF->batchDirect) {   /* staged, not submitted yet */
+            memcpy(gpuMF->h_staging[gpuMF->batchBuf], gpuMF->batchDirect, gpuMF->batchStagingOffset[gpuMF->batchCount]);
+            gpuMF->batchDirect = NULL;
+        }
+        /* Uploads of an abandoned frame may still be reading them. */
+        if (gpuMF->copyStream) (void)cudaStreamSynchronize(gpuMF->copyStream);
+        for (unsigned i = 0; i < gpuMF->nbInBufs; i++)
+            if (gpuMF->inBufLocked[i]) (void)cudaHostUnregister((void*)gpuMF->inBuf[i]);
+    }
+    gpuMF->nbInBufs = nbBuffers;
+    gpuMF->inBufSize = size;
+    for (unsigned i = 0; i < nbBuffers; i++) {
+        gpuMF->inBuf[i] = buffers[i];
+        gpuMF->inBufLocked[i] = buffers[i] != NULL
+            && cudaHostRegister((void*)buffers[i], size, cudaHostRegisterDefault) == cudaSuccess;
+        /* Not fatal, its blocks are copied then. The error must not stay for the next submit to find. */
+        if (!gpuMF->inBufLocked[i]) (void)cudaGetLastError();
+    }
+}
+
+/* Is [p, p + size) in a page-locked input buffer ? */
+static int gpuInLockedBuffer(const ZSTD_GpuMatchFinder* gpuMF, const unsigned char* p, size_t size)
+{
+    for (unsigned i = 0; i < gpuMF->nbInBufs; i++) {
+        const unsigned char* const b = (const unsigned char*)gpuMF->inBuf[i];
+        if (gpuMF->inBufLocked[i] && p >= b && size <= gpuMF->inBufSize
+         && (size_t)(p - b) <= gpuMF->inBufSize - size) return 1;
+    }
+    return 0;
 }
 
 /* Reset the match finder to its initial (empty) state, keeping the device
@@ -1375,6 +1470,17 @@ size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     for (unsigned i = 0; i < ZSTD_GPU_DEPTH; i++) {
         gpuMF->batchInfo[i].seqsCopied = 0;
         gpuMF->batchInfo[i].synced = 0;
+    }
+    /* G59 : forget what an abandoned frame had staged or submitted. The look-ahead may
+     * have been in its next chunk already : ZSTD_gpuChunk_begin() would take those
+     * blocks for the first ones of the new frame. After a complete frame, all of this
+     * is so already. */
+    gpuMF->chunkStartBlock = gpuMF->chunkEndBlock = gpuMF->nextWait;
+    gpuMF->curBatchStart = gpuMF->nextWait;
+    gpuMF->inFlight = 0;
+    for (unsigned i = 0; i < ZSTD_GPU_DEPTH; i++) {
+        gpuMF->histCount[i] = 0;
+        gpuMF->seqEnd[i] = gpuMF->nextWait;   /* no job reads them any more */
     }
     /* G35b : drop any primed input : its buffers belong to the
      * previous stream/job and may be gone. */
@@ -1462,7 +1568,18 @@ int ZSTD_gpuBatch_addBlock(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
          * after a short one (end of a chunk, dictionary) it can be a batch ahead of
          * what the host has waited for. */
         if (inBatch == 0 && cudaEventSynchronize(gpuMF->evH2d[gpuMF->batchBuf]) != cudaSuccess) return -1;
-        memcpy(gpuMF->h_staging[gpuMF->batchBuf] + off, src, srcSize);
+        /* G59 : no copy if the batch is in one piece in a page-locked buffer. The bytes
+         * stay there at least until its results have been waited for. */
+        {   const unsigned char* const s = (const unsigned char*)src;
+            int const locked = gpuInLockedBuffer(gpuMF, s, srcSize);
+            if (inBatch == 0) {
+                gpuMF->batchDirect = locked ? s : NULL;
+            } else if (gpuMF->batchDirect && !(locked && s == gpuMF->batchDirect + off)) {
+                memcpy(gpuMF->h_staging[gpuMF->batchBuf], gpuMF->batchDirect, off);
+                gpuMF->batchDirect = NULL;
+            }
+            if (gpuMF->batchDirect == NULL) memcpy(gpuMF->h_staging[gpuMF->batchBuf] + off, s, srcSize);
+        }
         gpuMF->batchSize[inBatch] = (unsigned)srcSize;
         gpuMF->batchStagingOffset[inBatch + 1] = off + srcSize;
         gpuMF->batchCount++;
@@ -1599,7 +1716,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
         /* H2D: append the batch bytes to the device window. */
         gpuProfRec(gpuMF, buf, 0, gpuMF->copyStream);   /* H2D phase start */
         if (cudaMemcpyAsync(gpuMF->d_window[buf] + gpuMF->winUsed,
-                            gpuMF->h_staging[buf], totalBytes,
+                            gpuMF->batchDirect ? gpuMF->batchDirect : gpuMF->h_staging[buf], totalBytes,
                             cudaMemcpyHostToDevice, gpuMF->copyStream) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
         gpuMF->winUsed += totalBytes;
@@ -1657,7 +1774,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
             gpuProfRec(gpuMF, buf, 4, gpuMF->stream);
             unsigned* sortedRow = (unsigned*)gpuMF->d_hash;
             {
-                unsigned const nRG = (gridR + 255u) / 256u;
+                unsigned const nRG = (gridR + ZSTD_GPU_SCAN_GROUP - 1u) / ZSTD_GPU_SCAN_GROUP;
                 unsigned* cur = (unsigned*)gpuMF->d_hash;
                 unsigned* nxt = (unsigned*)gpuMF->d_keyB;
                 unsigned bitOffset = 0;   /* G30 : cumulative pass widths */
@@ -1686,7 +1803,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                     gpuRadixScatter<<<gridR, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                         cur, bitOffset, digitMask, bins, totalPos,
                         (unsigned*)gpuMF->d_digitStart, (unsigned*)gpuMF->d_groupPrefix,
-                        (unsigned*)gpuMF->d_blockStartLocal, nxt, pass ? 0u : gpuMF->passBits[0]);
+                        (unsigned*)gpuMF->d_blockStartLocal, (unsigned*)gpuMF->d_blockHist, nxt, pass ? 0u : gpuMF->passBits[0]);
                     bitOffset = pass ? bitOffset + gpuMF->passBits[pass] : ZSTD_GPU_POSBITS;
                     /* Swap - but never recycle d_hash as a scatter target
                      * (the insert reads it) : after the first pass the

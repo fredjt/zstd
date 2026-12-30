@@ -50,6 +50,7 @@ extern "C" {
 
 /* Maximum sliding window size (1 MB) */
 #define ZSTD_GPU_WINDOW_MAX (1u << 20)
+#define ZSTD_GPU_MAX_INBUFS 4   /* ZSTD_CCtx_setGpuInputBuffers */
 
 /* ======================================================================== */
 /* GPU Match Finder Types                                                     */
@@ -172,6 +173,13 @@ struct ZSTD_GpuMatchFinder_s {
     size_t      primeCap;
     const int*  primeReady;
     const size_t* primeLoaded;
+    /* G59 : the caller's input buffers, page-locked : their blocks are uploaded from
+     * where they are, instead of from a copy in h_staging. */
+    const void* inBuf[ZSTD_GPU_MAX_INBUFS];
+    int         inBufLocked[ZSTD_GPU_MAX_INBUFS];
+    unsigned    nbInBufs;
+    size_t      inBufSize;
+    const unsigned char* batchDirect;   /**< the unsubmitted batch's input in such a buffer, NULL : in h_staging */
 
     /* CUDA resources */
 #ifdef ZSTD_CUDA
@@ -345,6 +353,10 @@ void ZSTD_gpuMf_freeAfterShutdown(ZSTD_GpuMatchFinder* gpuMF);
  * freshly created one and frames stay bit-identical to the local path's.
  */
 size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF);
+
+/* G59 : page-lock the buffers that the input will be in (ZSTD_CCtx_setGpuInputBuffers),
+ * instead of those given before. Does nothing if they are the same. */
+void ZSTD_gpuMf_setInputBuffers(ZSTD_GpuMatchFinder* gpuMF, const void* const* buffers, unsigned nbBuffers, size_t size);
 
 /* G35b : set (or clear, with primeSrc == NULL) the primed next input used by
  * the chunk pipeline's cross-chunk look-ahead. Pure host-side metadata ; the

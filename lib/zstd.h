@@ -1507,6 +1507,21 @@ ZSTDLIB_API size_t ZSTD_CCtx_setGpuNextInput(ZSTD_CCtx* zc,
 }
 #endif
 
+/* ZSTD_CCtx_setGpuInputBuffers (GPU POC, G59)
+ * Optional : tell which buffers the input will be in, @nbBuffers (up to 4) of @size
+ * bytes each. They are page-locked while the GPU is in use, and it then reads its input
+ * straight from them, which saves a copy. Input from anywhere else still works.
+ * They must not be freed before the context is, or before another call replaces them
+ * (@nbBuffers == 0 : by none). Their content may change like that of any input. The
+ * frame is the same with and without. Without effect in a build without CUDA. */
+#if defined(__cplusplus)
+extern "C" {
+#endif
+ZSTDLIB_API size_t ZSTD_CCtx_setGpuInputBuffers(ZSTD_CCtx* cctx, const void* const* buffers, unsigned nbBuffers, size_t size);
+#if defined(__cplusplus)
+}
+#endif
+
 /* ZSTD_CCtx_announceGpuFrame (GPU POC, G58)
  * Optional, for callers that want the last bit of speed : announce the next frame,
  * of @srcSize bytes, right after setting the parameters (ZSTD_c_gpuMatchFinder > 1).
