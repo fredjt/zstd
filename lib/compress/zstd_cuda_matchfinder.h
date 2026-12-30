@@ -185,6 +185,8 @@ struct ZSTD_GpuMatchFinder_s {
     size_t      primeCap;
     const int*  primeReady;
     const size_t* primeLoaded;
+    int         primeFrame;             /**< G67 : it is the start of the next frame, not more of this one */
+    int         aheadFrame;             /**< G67 : ... and the look-ahead has started that frame */
     const void* aheadSrc;               /**< G60 : what the look-ahead has staged of the next chunk is from there ... */
     size_t      aheadSize;              /**< ... assuming a chunk of this size */
     /* G59 : the caller's input buffers, page-locked : their blocks are uploaded from
@@ -420,7 +422,11 @@ void ZSTD_gpuMf_setInputBuffers(ZSTD_GpuMatchFinder* gpuMF, const void* const* b
  * ZSTD_gpuChunk_begin() from ZSTD_compress_frameChunk(). */
 void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF,
                                   const void* primeSrc, size_t primeCap,
-                                  const int* primeReady, const size_t* primeLoaded);
+                                  const int* primeReady, const size_t* primeLoaded, int newFrame);
+
+/* G67 : the batches from here on belong to a new frame. Unlike the resets, it does not
+ * disturb those of the current one, which may still be in the pipeline. */
+size_t ZSTD_gpuMf_startFrame(ZSTD_GpuMatchFinder* gpuMF);
 
 /**
  * Estimate GPU memory usage for a given configuration.

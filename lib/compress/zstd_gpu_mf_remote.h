@@ -132,11 +132,13 @@ size_t ZSTD_gpuMfRemote_reset(ZSTD_GpuMatchFinder* gpuMF);
  * pipeSubmit : hand the staged batch to the daemon. Its sequences will be in h_seq[*seqBuf].
  * pipeWait : until the batch submitted last in @slot, if any, is finished.
  * pipeReset : ZSTD_resetGpuMatchFinder() on the daemon's side.
+ * pipeStartFrame : ZSTD_gpuMf_startFrame(), idem (G67).
  */
 size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf);
 size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot);
 int ZSTD_gpuMfRemote_pipeIsDone(const ZSTD_GpuMatchFinder* gpuMF, unsigned slot);   /* without waiting */
 size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF);
+size_t ZSTD_gpuMfRemote_pipeStartFrame(ZSTD_GpuMatchFinder* gpuMF);
 
 /**
  * G63 : lend the daemon's input buffers to the caller. @return : their number, 0 : none.

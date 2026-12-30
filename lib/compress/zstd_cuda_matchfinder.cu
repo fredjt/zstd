@@ -1770,6 +1770,24 @@ size_t ZSTD_resetGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->primeCap = 0;
     gpuMF->primeReady = NULL;
     gpuMF->primeLoaded = NULL;
+    gpuMF->primeFrame = gpuMF->aheadFrame = 0;
+    return 0;
+}
+
+/* G67 : see the header. The slots go round as within a frame : theirs are in use. */
+size_t ZSTD_gpuMf_startFrame(ZSTD_GpuMatchFinder* gpuMF)
+{
+    if (gpuMF->remotePipe) {
+        size_t const err = ZSTD_gpuMfRemote_pipeStartFrame(gpuMF);
+        if (ZSTD_isError(err)) return err;
+    } else
+    /* On the compute stream, hence after the batches submitted so far. */
+    if (cudaMemsetAsync(gpuMF->d_table, 0, (size_t)(1u << gpuMF->hashLog) * 4, gpuMF->stream) != cudaSuccess)
+        return ERROR(GPU_cudaMemcpyFailed);
+    gpuMF->winBase = 0;
+    gpuMF->winUsed = 0;
+    gpuMF->framePos = 0;
+    gpuMF->dictLoaded = 1;   /* it has none */
     return 0;
 }
 
@@ -1831,6 +1849,7 @@ size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF)
     gpuMF->primeCap = 0;
     gpuMF->primeReady = NULL;
     gpuMF->primeLoaded = NULL;
+    gpuMF->primeFrame = gpuMF->aheadFrame = 0;
     return 0;
 }
 
@@ -2021,6 +2040,11 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                             cudaMemcpyHostToDevice, gpuMF->copyStream) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
         gpuMF->winUsed += totalBytes;
+        /* G67 : the search looks at 24 bytes from each position, also from the last ones. It
+         * must not find what an earlier batch, frame or client has left there : the match
+         * would be cut, but another one might have been the choice. */
+        if (cudaMemsetAsync(gpuMF->d_window[buf] + gpuMF->winUsed, 0, ZSTD_GPU_WINDOW_PAD, gpuMF->copyStream) != cudaSuccess)
+            return ERROR(GPU_cudaMemcpyFailed);
         if (cudaEventRecord(gpuMF->evH2d[buf], gpuMF->copyStream) != cudaSuccess)
             return ERROR(GPU_cudaMemcpyFailed);
         gpuProfRec(gpuMF, buf, 1, gpuMF->copyStream);   /* H2D phase end */
@@ -2488,6 +2512,11 @@ static size_t gpuChunk_stageLookahead(ZSTD_GpuMatchFinder* gpuMF, unsigned globa
             unsigned const b = gpuMF->curBatchStart + gpuMF->batchCount;
             const char* blockSrc;
             size_t blockSz;
+            if (gpuMF->primeFrame && !gpuMF->aheadFrame && b == gpuMF->chunkEndBlock) {
+                /* G67 : this frame's last batch has been submitted just above */
+                FORWARD_IF_ERROR(ZSTD_gpuMf_startFrame(gpuMF), "GPU frame start failed");
+                gpuMF->aheadFrame = 1;
+            }
             if (b < gpuMF->chunkEndBlock) {
                 size_t const off = (size_t)(b - gpuMF->chunkStartBlock) * ZSTD_GPU_BLOCKSIZE;
                 blockSz = (gpuMF->chunkSize - off < ZSTD_GPU_BLOCKSIZE)

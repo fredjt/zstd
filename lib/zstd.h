@@ -1509,6 +1509,25 @@ ZSTDLIB_API size_t ZSTD_CCtx_setGpuNextInput(ZSTD_CCtx* zc,
 }
 #endif
 
+/* ZSTD_CCtx_setGpuNextFrame (GPU POC, G67)
+ * The same for the start of the next frame, of @frameSize bytes, while the current one is
+ * finished : for the ZSTD_compressStream2(ZSTD_e_end) call that ends it. The next frame
+ * should have the same parameters, no dictionary, and its first call should pass this very
+ * buffer. If not, or after ZSTD_CCtx_reset(), what has been started is dropped. The buffer
+ * and the flags must stay until that first call, or ZSTD_CCtx_reset(), has returned. Frames are the
+ * same with and without. Only used if the GPU compresses the next frame from its first
+ * byte (see ZSTD_CCtx_announceGpuSeries). */
+#if defined(__cplusplus)
+extern "C" {
+#endif
+ZSTDLIB_API size_t ZSTD_CCtx_setGpuNextFrame(ZSTD_CCtx* zc,
+                                     const void* nextSrc, size_t nextCap,
+                                     const int* readyFlag, const size_t* loadedFlag,
+                                     unsigned long long frameSize);
+#if defined(__cplusplus)
+}
+#endif
+
 /* ZSTD_CCtx_setGpuInputBuffers (GPU POC, G59)
  * Optional : tell which buffers the input will be in, @nbBuffers (up to 4) of @size
  * bytes each. They are page-locked while the GPU is in use, and it then reads its input

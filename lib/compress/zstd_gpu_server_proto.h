@@ -172,8 +172,10 @@ typedef struct {
 #define ZSRV_TAG_MF_ATTACH     25u /* c->d : len 0 -> OK (zsrv_attach_t + SCM_RIGHTS memfd) | ERR */
 #define ZSRV_TAG_MF_SUBMIT     26u /* c->d : u32 slot + u32 offset + n * u32 block size ; the bytes are at
                                     * this offset of the memory. No reply : see zsrv_shared_t */
-#define ZSRV_TAG_MF_RESET_PIPE 27u /* c->d : len 0. MF_RESET without a reply */
-#define ZSRV_CAP_PIPE (1ull << 5)   /* 1 << 3 : G62's, without input buffers; 1 << 4 : G63's, without literals */
+#define ZSRV_TAG_MF_RESET_PIPE 27u /* c->d : len 0. MF_RESET without a reply.
+                                    * u32 1 : the next batches start a frame, those before go on */
+#define ZSRV_CAP_PIPE (1ull << 6)   /* 1 << 3 : G62's, without input buffers; 1 << 4 : G63's, without literals;
+                                     * 1 << 5 : G65's, which must finish a frame before the next */
 #define ZSRV_SUBMIT_LITERALS 0x100u /* G65 : with the slot : collect the literals too */
 
 typedef struct {

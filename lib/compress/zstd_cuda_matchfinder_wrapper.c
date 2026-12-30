@@ -189,13 +189,14 @@ int ZSTD_shouldUseGpu(ZSTD_CCtx const* zc)
  * semantics and never reads past *primeLoaded bytes. */
 void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF,
                                   const void* primeSrc, size_t primeCap,
-                                  const int* primeReady, const size_t* primeLoaded)
+                                  const int* primeReady, const size_t* primeLoaded, int newFrame)
 {
     if (!gpuMF) return;
     gpuMF->primeSrc = primeSrc;
     gpuMF->primeCap = primeCap;
     gpuMF->primeReady = primeReady;
     gpuMF->primeLoaded = primeLoaded;
+    gpuMF->primeFrame = newFrame && primeSrc != NULL;
 }
 
 /* Fill @seqStore from one block's GPU sequences. Touches nothing but its

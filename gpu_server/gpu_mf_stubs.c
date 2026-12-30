@@ -153,6 +153,13 @@ size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF)
     return (size_t)-1;
 }
 
+size_t ZSTD_gpuMfRemote_pipeStartFrame(ZSTD_GpuMatchFinder* gpuMF)
+{
+    (void)gpuMF;
+    remote_stub_unreachable("ZSTD_gpuMfRemote_pipeStartFrame");
+    return (size_t)-1;
+}
+
 int ZSTD_gpuMfRemote_pipeIsDone(const ZSTD_GpuMatchFinder* gpuMF, unsigned slot)
 {
     (void)gpuMF; (void)slot;

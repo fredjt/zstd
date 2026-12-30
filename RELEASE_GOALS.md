@@ -1739,3 +1739,9 @@ One CPU start, one set of buffers, and the GPU for files from 256 KB : 256 files
 take 1.4 s instead of 4.4, and 0.8 s with the server (CPU : 4.4 s, 2.1 s with -T1). Numbers
 in `doc/perf_results.md` (G66). Next candidate : overlapping the files - each one still
 waits until the one before it is written.
+
+## G67 (2026-12-30) : the next file starts while the current one is finished - DONE, positive
+
+The look-ahead from one chunk to the next now also crosses the end of a file. 256 files of
+1 MB : 1.05 s instead of 1.44, with the server 0.40 s instead of 0.84. Same frames. Numbers
+in `doc/perf_results.md` (G67). Next candidate : files of 1 MB fill only half a GPU batch.

@@ -1373,3 +1373,49 @@ commands per card, same frames on both (levels 1, 3, 5, with and without a serve
 threads, repeated; one output for all; missing files; dictionary, --long, --adapt, -T1;
 interrupted; server killed); context probe (new : series, with frames abandoned, not
 announced, or of another size); 4 new cells in the suite.
+
+## G67 : the next file starts while the current one is finished (2026-12-30)
+
+G66 left the pipeline running empty at the end of each file : a file of 16 MB took 24 ms,
+the same bytes inside a large file ~6 ms. What G35b and G60 do from one 8 MB chunk to the
+next now also works from one frame to the next.
+
+- ZSTD_CCtx_setGpuNextFrame : with the call that ends a frame, the start of the next one.
+  The GPU takes its batches, and the encoder threads its jobs, while the current frame's
+  last jobs run. The match finder starts a frame without touching the batches in flight
+  (ZSTD_gpuMf_startFrame; in the server's pipe too, whose reset used to wait for them :
+  new capability bit, so rebuild the server with the client).
+- If the next frame turns out not to be the announced one (input, size, parameters,
+  dictionary, reset), what has been started is dropped.
+- The CLI's reader thread goes through all files over 256 KB, in one ring of 3 buffers of
+  8 MB. The main thread opens and checks each file as before when it is its turn, and takes
+  what has been read only if it is the same file, with the same size and times. Else it reads
+  the file itself. Not with --adapt.
+- Frames do not change with any of this.
+- Found on the way : the search looks at 24 bytes from each position, so up to 16 beyond
+  the end of a batch, where an earlier batch, or another client of the server, had left its
+  own. Matches were cut to what is valid, but which one was chosen could depend on it. These
+  bytes are cleared now. It changes few frames, by a few bytes.
+
+CLI wall, -3 -T4, /usr/lib as files, output to memory, median of 2 :
+
+| | CPU | G66 | **G67** | G66, server | **G67, server** |
+|---|---|---|---|---|---|
+| 3070, 256 x 1 MB | 4454 ms | 1442 ms | **1049 ms** | 844 ms | **403 ms** |
+| 3070, 64 x 4 MB | 2718 ms | 617 ms | **402 ms** | 478 ms | **245 ms** |
+| 3070, 16 x 16 MB | 1346 ms | 537 ms | **362 ms** | 373 ms | **196 ms** |
+| 3070, 4 x 64 MB | 713 ms | 433 ms | **338 ms** | 217 ms | **171 ms** |
+| 3060, 256 x 1 MB | 4405 ms | 1458 ms | **1114 ms** | 838 ms | **486 ms** |
+| 3060, 64 x 4 MB | 2722 ms | 665 ms | **463 ms** | 572 ms | **283 ms** |
+| 3060, 16 x 16 MB | 1296 ms | 588 ms | **399 ms** | 431 ms | **255 ms** |
+| 3060, 4 x 64 MB | 712 ms | 459 ms | **408 ms** | 298 ms | **257 ms** |
+
+(CPU, 1 MB files : -T1 is about twice as fast as -T4, see G66.) Same output size. One file
+per command : as G66 with -T4 and -T8, up to 9% faster with -T2.
+
+Verified on the 3070 and 3060 : the checks of G66, against G66 plus the cleared bytes (same
+frames, single files and several); context probe (new : the next frame comes as announced,
+from another buffer, with another size, late, after a reset, after a frame of another kind,
+or is abandoned first); files skipped, missing, unreadable, twice, symlinks, FIFO, --rm,
+replaced, removed or appended to while they are read ahead; several files with random
+delays in the reader, the main thread and the jobs, and with the thread sanitizer.

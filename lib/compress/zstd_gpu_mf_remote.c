@@ -619,6 +619,12 @@ size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF)
     return remote_send(gpuMF->remotePipe->fd, ZSRV_TAG_MF_RESET_PIPE, NULL, 0) ? ERROR(GPU_serverUnreachable) : 0;
 }
 
+size_t ZSTD_gpuMfRemote_pipeStartFrame(ZSTD_GpuMatchFinder* gpuMF)
+{
+    uint32_t const goOn = 1;
+    return remote_send(gpuMF->remotePipe->fd, ZSRV_TAG_MF_RESET_PIPE, &goOn, sizeof(goOn)) ? ERROR(GPU_serverUnreachable) : 0;
+}
+
 static void remote_detach(ZSTD_GpuRemotePipe* pipe)
 {
     if (pipe == g_lent) { pipe->orphan = 1; return; }
@@ -657,6 +663,7 @@ size_t ZSTD_gpuMfRemote_pipeSubmit(ZSTD_GpuMatchFinder* gpuMF, unsigned* seqBuf)
 size_t ZSTD_gpuMfRemote_pipeWait(ZSTD_GpuMatchFinder* gpuMF, unsigned slot) { (void)gpuMF; (void)slot; return ERROR(GPU_serverUnreachable); }
 int ZSTD_gpuMfRemote_pipeIsDone(const ZSTD_GpuMatchFinder* gpuMF, unsigned slot) { (void)gpuMF; (void)slot; return 0; }
 size_t ZSTD_gpuMfRemote_pipeReset(ZSTD_GpuMatchFinder* gpuMF) { (void)gpuMF; return ERROR(GPU_serverUnreachable); }
+size_t ZSTD_gpuMfRemote_pipeStartFrame(ZSTD_GpuMatchFinder* gpuMF) { (void)gpuMF; return ERROR(GPU_serverUnreachable); }
 static void remote_detach(ZSTD_GpuRemotePipe* pipe) { free(pipe); }
 #endif
 

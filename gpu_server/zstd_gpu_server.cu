@@ -1309,6 +1309,11 @@ static void zsrv_session_run(zsrv_session_t* S)
         case ZSRV_TAG_MF_RESET_PIPE: {
             size_t err;
             if (!S->attached || !zsrv_mf_mine(S)) { zsrv_send_err(c, ZSRV_ENOSESSION); return; }
+            if (h.length != 0) {   /* G67 : the batches in the pipeline are not concerned */
+                err = ZSTD_gpuMf_startFrame(g_mf);
+                if (err) { zsrv_send_err(c, zsrv_err_code(err)); return; }
+                break;
+            }
             /* The finisher looks at the batches' own data : not while it does. */
             pthread_mutex_lock(&S->pipeLock);
             while (S->nbSubmitted != S->nbFinished) pthread_cond_wait(&S->pipeCond, &S->pipeLock);

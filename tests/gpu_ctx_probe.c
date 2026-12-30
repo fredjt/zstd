@@ -48,6 +48,9 @@
  * - Series (ZSTD_CCtx_announceGpuSeries, G66) : frames of many sizes, some of them
  *   abandoned, not announced, or not of the announced size; twice the same series
  *   must give the same frames.
+ * - Next frame (ZSTD_CCtx_setGpuNextFrame, G67) : the GPU starts a frame while the one
+ *   before is finished. It then comes as announced, or from elsewhere, or with another size
+ *   or level, or after a reset, or its input is ready late. Always the same frames as without.
  *
  * Exit status : the number of bad frames. */
 
@@ -478,6 +481,103 @@ int main(void)
         }
         ZSTD_CCtx_announceGpuSeries(cctx, 0, 0);
         ZSTD_freeCCtx(cctx);
+    }
+
+    {   static const size_t sizes[] = { 1000000, 3000000, 262145, 9000000, 300000, 700000, 8388608, 1048576, 100, 2000000, 5000000, 400000 };
+        size_t const nbSizes = sizeof(sizes) / sizeof(sizes[0]);
+        static size_t ref[3][12];
+        static unsigned long long refHash[3][12];
+        size_t const chunk = (size_t)8 << 20;
+        size_t const textSize = (size_t)34 << 20;   /* all of them, and the first again */
+        char* const text = (char*)malloc(textSize);
+        char* const copy = (char*)malloc(cap);
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        int round;
+        if (!cctx || !text || !copy) exit(100);
+        for (i = 0; i < textSize; i++) text[i] = src[(i + (i >> 21) * 4111) % SRC_SIZE];
+        for (round = 0; round < 3 + 7 * 3; round++) {
+            int const how = round < 3 ? 0 : 1 + (round - 3) / 3;   /* 0 : not announced */
+            int const variant = round % 3;                         /* level 3, 1, 3 without checksum */
+            unsigned long long total = (unsigned long long)200 << 20;
+            size_t start = 0;
+            ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, 2 + round % 5);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, variant == 1 ? 1 : 3);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, variant != 2);
+            ZSTD_CCtx_announceGpuSeries(cctx, total, 9000000);
+            ZSTD_CCtx_announceGpuFrame(cctx, (unsigned long long)150 << 20, 0);   /* so that the CPU start is over */
+            for (i = 0; i < nbSizes; i++) {
+                size_t const size = sizes[i];
+                size_t const next = sizes[(i + 1) % nbSizes];
+                size_t const nextStart = start + size;
+                const char* in = text + start;
+                static int ready;
+                static size_t loaded;
+                size_t pos = 0, cSize = 0;
+                unsigned long long h = 0;
+                if (how == 2 && i % 2) in = (const char*)memcpy(copy, in, size);   /* the next frame's input is elsewhere */
+                ZSTD_CCtx_announceGpuFrame(cctx, size, 0);
+                ZSTD_CCtx_setPledgedSrcSize(cctx, size);
+                for (;;) {
+                    size_t const n = size - pos < chunk ? size - pos : chunk;
+                    int const last = pos + n == size;
+                    ZSTD_inBuffer ib;
+                    ZSTD_outBuffer o;
+                    size_t r;
+                    ib.src = in + pos; ib.size = n; ib.pos = 0;
+                    o.dst = (char*)dst + cSize; o.size = cap - cSize; o.pos = 0;
+                    if (last && how) {
+                        ready = how != 5;      /* 5 : not in time */
+                        loaded = next < chunk ? next : chunk;
+                        ZSTD_CCtx_setGpuNextFrame(cctx, text + nextStart, chunk, &ready, &loaded, how == 3 && i % 2 ? next + 1 : next);
+                    }
+                    r = ZSTD_compressStream2(cctx, &o, &ib, last ? ZSTD_e_end : ZSTD_e_continue);
+                    if (ZSTD_isError(r)) { fprintf(stderr, "next frame, how %d : %s\n", how, ZSTD_getErrorName(r)); cSize = r; break; }
+                    cSize += o.pos;
+                    pos += n;
+                    if (last) break;
+                }
+                if (how == 4 && i % 3 == 1) ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+                if (how == 6 && i % 3 == 1) {   /* a frame of another kind in between */
+                    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, i % 2 ? 2 : 7);
+                    if (!decodes(copy, ZSTD_compress2(cctx, copy, cap, text + 77, 1500000), text + 77, 1500000, NULL, 0)) {
+                        fprintf(stderr, "bad frame : next frame, one in between\n");
+                        bad++;
+                    }
+                    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, variant == 1 ? 1 : 3);
+                }
+                if (how == 7 && i % 3 == 1) {   /* the next frame is abandoned, then compressed after all */
+                    ZSTD_inBuffer ib;
+                    ZSTD_outBuffer o;
+                    size_t const n = next < chunk ? next : chunk;
+                    ib.src = text + nextStart; ib.size = n / 2; ib.pos = 0;
+                    o.dst = copy; o.size = cap; o.pos = 0;
+                    ZSTD_CCtx_setPledgedSrcSize(cctx, next);
+                    ZSTD_compressStream2(cctx, &o, &ib, ZSTD_e_continue);
+                    ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+                }
+                if (ZSTD_isError(cSize) || !decodes(dst, cSize, text + start, size, NULL, 0)) {
+                    fprintf(stderr, "bad frame : next frame, how %d, variant %d, frame %u\n", how, variant, (unsigned)i);
+                    bad++;
+                } else {
+                    size_t u;
+                    for (u = 0; u < cSize; u++) h = (h ^ ((const unsigned char*)dst)[u]) * 1099511628211ULL;
+                    if (how == 0) {
+                        ref[variant][i] = cSize;
+                        refHash[variant][i] = h;
+                    } else if (cSize != ref[variant][i] || h != refHash[variant][i]) {
+                        fprintf(stderr, "bad frame : next frame, how %d, variant %d, frame %u differs : %u bytes, not %u\n",
+                                how, variant, (unsigned)i, (unsigned)cSize, (unsigned)ref[variant][i]);
+                        bad++;
+                    }
+                }
+                start = nextStart;
+            }
+        }
+        ZSTD_CCtx_announceGpuSeries(cctx, 0, 0);
+        ZSTD_freeCCtx(cctx);
+        free(text);
+        free(copy);
     }
 
     /* how : 0, 1 : complete frame; 2 : abandoned half-way; 3 : never started;
