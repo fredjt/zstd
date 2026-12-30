@@ -328,6 +328,20 @@ if [ "$GPU" = "1" ]; then
         done
     done
     rt_stdin "start_stdin" 3 "$WORKDIR/mt_in"
+    # the output must not depend on how far ahead the input has been read (G57) :
+    # 9 MB is in the middle of a chunk
+    ZSTD_GPU_CPU_START=9
+    : > "$WORKDIR/ahead_in"
+    while [ "$(wc -c < "$WORKDIR/ahead_in")" -lt 30000000 ]; do
+        cat "$ROOT"/lib/common/*.[ch] "$ROOT"/lib/compress/*.[ch] "$ROOT"/lib/decompress/*.[ch] >> "$WORKDIR/ahead_in"
+    done
+    "$ZSTD_BIN" -q -3 -T4 --gpu -f "$WORKDIR/ahead_in" -o "$WORKDIR/ahead1.zst" 2>/dev/null
+    ZSTD_GPU_FEED_PREFETCH=0 "$ZSTD_BIN" -q -3 -T4 --gpu -f "$WORKDIR/ahead_in" -o "$WORKDIR/ahead0.zst" 2>/dev/null
+    if cmp -s "$WORKDIR/ahead0.zst" "$WORKDIR/ahead1.zst"; then
+        pass=$((pass + 1)); note "G57 same frame with and without read-ahead"
+    else
+        failcase "G57 the frame depends on the read-ahead"
+    fi
     # a file too small for the GPU must not touch it : no device, no warning
     ZSTD_GPU_CPU_START=64
     if env -u ZSTD_GPU_SERVER CUDA_VISIBLE_DEVICES= "$ZSTD_BIN" -q -3 --gpu -T4 -f "$WORKDIR/mt_in" -o "$WORKDIR/small.zst" 2>"$WORKDIR/small.err" \
@@ -406,8 +420,10 @@ build_probe gpu_ctx_probe
 # one context over frames with different levels, windows and dictionaries (G51)
 if [ -x "$CTXP" ]; then
     for c in 0 4; do
-        if ZSTD_GPU_CPU_START=$c "$CTXP" 2>"$WORKDIR/ctx.err"; then
+        if ZSTD_GPU_CPU_START=$c "$CTXP" >"$WORKDIR/ctx.out" 2>"$WORKDIR/ctx.err"; then
             pass=$((pass + 1)); note "G51 reused context (CPU start $c MB) OK"
+            # its cases with several threads need : make -C lib libzstd.a-mt
+            grep -q "without threads" "$WORKDIR/ctx.out" && note "  (on one thread only : libzstd.a is built without ZSTD_MULTITHREAD)"
         else
             failcase "G51 reused context (CPU start $c MB)"; showerr "$WORKDIR/ctx.err"
         fi
@@ -464,14 +480,32 @@ else
 fi
 
 if [ "$GPU" -eq 1 ]; then
-    # LZDM : one warning with a GPU-eligible strategy, none at CPU strategies
-    "$ZSTD_BIN" -q --long -3 --gpu -f "$WORKDIR/g44_in.bin" -o "$WORKDIR/lz3.zst" 2>"$WORKDIR/lz3.err"
+    # --long : one warning on a single thread with a GPU-eligible strategy, none at
+    # CPU strategies, none with more threads (G57)
+    "$ZSTD_BIN" -q --long -3 -T1 --gpu -f "$WORKDIR/g44_in.bin" -o "$WORKDIR/lz3.zst" 2>"$WORKDIR/lz3.err"
     if [ "$(grep -c 'no effect with --gpu' "$WORKDIR/lz3.err")" -eq 1 ]; then
-        pass=$((pass + 1)); note "G44 --long + GPU-eligible strategy : exactly one LZDM warning"
+        pass=$((pass + 1)); note "G44 --long -3 -T1 --gpu : exactly one LDM warning"
     else
-        failcase "G44 --long LZDM warning (want exactly 1)"; showerr "$WORKDIR/lz3.err"
+        failcase "G44 --long LDM warning (want exactly 1)"; showerr "$WORKDIR/lz3.err"
     fi
-    rt "lz3rt" 3 "$WORKDIR/g44_in.bin" --long
+    # 5 MB of noise, 4 times, 5 MB apart : nothing for the GPU's 1 MB window
+    gen far_u 5000000 random
+    gen far_t 300000 dictlike
+    cat "$WORKDIR/far_u" "$WORKDIR/far_t" "$WORKDIR/far_u" "$WORKDIR/far_u" "$WORKDIR/far_t" "$WORKDIR/far_u" > "$WORKDIR/far_in"
+    for c in 0 3 64; do
+        ZSTD_GPU_CPU_START=$c
+        for l in 1 3 5; do
+            rt "long${c}_T2_$l" $l "$WORKDIR/far_in" -T2 --long
+            rt "long${c}_T4_$l" $l "$WORKDIR/far_in" -T4 --long
+            if cmp -s "$WORKDIR/long${c}_T2_$l.zst" "$WORKDIR/long${c}_T4_$l.zst" \
+               && [ "$(wc -c < "$WORKDIR/long${c}_T4_$l.zst")" -lt 6000000 ]; then
+                pass=$((pass + 1)); note "G57 --long start $c MB lvl $l : same frame with 2 and 4 threads, far matches found"
+            else
+                failcase "G57 --long start $c MB lvl $l : thread-dependent, or $(wc -c < "$WORKDIR/long${c}_T4_$l.zst") bytes"
+            fi
+        done
+    done
+    ZSTD_GPU_CPU_START=0
     "$ZSTD_BIN" -q --long -19 --gpu -f "$WORKDIR/g44_in.bin" -o "$WORKDIR/lz19.zst" 2>"$WORKDIR/lz19.err"
     if grep -q 'no effect with --gpu' "$WORKDIR/lz19.err"; then
         failcase "G44 spurious LZDM warning at level 19 (LZDM runs on the CPU there)"; showerr "$WORKDIR/lz19.err"

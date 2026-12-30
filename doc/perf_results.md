@@ -910,3 +910,58 @@ Verified : frames byte-identical to G55; G5 93/93 on the 3070, 3060 and 5070 Ti;
 sort unit test 11/11 on each; 1122 edge cases per GPU; one frame per level over 10
 runs with 2 to 64 threads; 126 injected GPU failures, all valid; compute-sanitizer
 memcheck, address, undefined-behaviour and thread sanitizers clean; daemon == local.
+
+## G57 : long-distance matching (--long) next to the GPU (2026-12-30)
+
+`--long` had no effect with `--gpu` (G44 warned about it). The GPU sees 1 MB of
+history; long-range matching needs 128 MB or more. It now runs on the host threads,
+with zstd's own matcher (`zstd_ldm.c`), while the GPU works on the same chunk :
+
+- The input is matched in pieces of 1 MB. Finding the split points and hashing them
+  does not depend on earlier data, so it is a step of its own that any thread can do
+  (`ZSTD_ldm_findSplits()`); looking them up follows in order. Two workers (one below
+  4 threads) share the steps, and go on with the next chunk if it is there.
+- Each encoder job merges the long matches into the GPU's sequences for its blocks.
+  A GPU sequence that overlaps one is cut, or wins if it covers more. The CPU jobs at
+  the start of the frame take them as external sequences, like zstdmt's.
+- The matcher copies the input into a round buffer as large as the window : the
+  caller's buffers do not last. Same memory as `--long` without `--gpu`.
+- One thread (`-T1`) : no effect, with a warning.
+
+CLI, 4 threads, runs interleaved, median of 3 (1 GB : of 2 on the 3070, 1 on the
+3060). `vers` : 10 versions of a source tree, 104 MB. 1 GB = lib + share, twice.
+
+| | --gpu | **--gpu --long** | --long (CPU) |
+|---|---|---|---|
+| 3070, lib -1 | 0.36 s, 122.0 MB | **0.51 s, 113.5 MB** | 0.54 s, 118.4 MB |
+| 3070, lib -3 | 0.37 s, 109.2 MB | **0.55 s, 105.5 MB** | 0.70 s, 107.2 MB |
+| 3070, share -1 | | **0.49 s, 150.8 MB** | 0.66 s, 152.5 MB |
+| 3070, share -3 | | **0.51 s, 147.1 MB** | 0.68 s, 148.8 MB |
+| 3070, 1 GB -3 | 0.86 s, 522.4 MB | **1.44 s, 503.1 MB** | 2.51 s, 511.8 MB |
+| 3070, 1 GB -3, --long=30 | | **1.33 s, 251.6 MB** | 1.67 s, 255.8 MB |
+| 3070, vers -1 | 28.9 MB | 0.14 s, 2.7 MB | **0.11 s**, 2.7 MB |
+| 3070, vers -3 | 25.4 MB | 0.31 s, 2.5 MB | **0.12 s**, 2.5 MB |
+| 3060, lib -3 | | 0.55 s, 105.5 MB | |
+| 3060, 1 GB -3 | | 1.49 s, 503.1 MB | |
+
+First version, one worker and no look-ahead : 0.76 s for lib -3, same size. Where
+nearly everything is a long match (`vers`) there is nothing left for the GPU to do,
+and its startup costs more than it brings.
+
+Also fixed : a batch could be filled up from the next chunk, if that had been read
+already, so the frame depended on timing when the CPU start ended in the middle of a
+chunk (not with the default settings), or with chunks of odd sizes through the API. A
+batch now ends with its chunk. After such a short batch the look-ahead could reuse a
+staging buffer before its upload was over, so the first block waits for that.
+
+`tests/gpu_ctx_probe.c` had been linked against a `libzstd.a` without threads (the
+Makefile's default) in all earlier rounds, so its cases with several threads ran on
+one. It says so now; `make -C lib libzstd.a-mt` builds the right one.
+
+Verified : frames without --long byte-identical to G56, CPU --long too; G5 120/120 on
+the 3070, 3060 and 5070 Ti (new : --long, read-ahead); context probe with threads (new :
+windows of 1 to 8 MB, announced chunks, abandoned frames), also under the thread,
+address and undefined-behaviour sanitizers; 2061 edge cases per GPU, same frames on
+all three; 168 injected GPU failures, half with --long, all valid; daemon == local.
+New : a build with random delays before every upload, kernel group and download gives
+the same frames as the normal one (54 command lines per GPU), and passes the probe.

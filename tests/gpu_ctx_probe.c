@@ -25,6 +25,10 @@
  *   the choice between a repeat offset and a candidate (G54), in all the
  *   positions relative to the greedy's rows, windows and segments.
  *
+ * - Long-distance matching (G57) with windows of 1 to 8 MB, so that its round
+ *   buffer wraps all the time; in one piece, in pieces of random sizes, announced
+ *   ahead (ZSTD_CCtx_setGpuNextInput) or not, after abandoned frames.
+ *
  * Exit status : the number of bad frames. */
 
 #define ZSTD_STATIC_LINKING_ONLY
@@ -85,6 +89,62 @@ static size_t compressPieces(ZSTD_CCtx* cctx, char* dst, size_t cap,
     }
 }
 
+static size_t rnd(size_t n);
+
+/* Noise that repeats at distances of 1 to 7 MB, with changes : only LDM finds it. */
+static void genFar(char* buf, size_t size)
+{
+    size_t pos, n;
+    for (pos = 0; pos < size && pos < ((size_t)1 << 20); pos++) buf[pos] = (char)rand();
+    while (pos < size) {
+        size_t const dist = pos < ((size_t)8 << 20) ? 1 + rnd(pos) : ((size_t)1 << 20) + rnd((size_t)6 << 20);
+        for (n = 100 + rnd(60000); n && pos < size; n--, pos++) buf[pos] = buf[pos - dist];
+        for (n = rnd(300); n && pos < size; n--) buf[pos++] = (char)rand();
+    }
+}
+
+/* Like the CLI : two buffers in turn, the second announced (and filled) while the
+ * first is compressed, then overwritten. */
+static size_t compressAnnounced(ZSTD_CCtx* cctx, char* dst, size_t cap,
+                                const char* src, size_t srcSize, size_t chunk)
+{
+    char* const buf[2] = { (char*)malloc(chunk), (char*)malloc(chunk) };
+    int ready[2] = { 0, 0 };
+    size_t loaded[2] = { 0, 0 };
+    size_t pos = 0, out = 0, r = 0;
+    int k = 0;
+    if (!buf[0] || !buf[1]) exit(100);
+    loaded[0] = srcSize < chunk ? srcSize : chunk;
+    memcpy(buf[0], src, loaded[0]);
+    for (;;) {
+        int const next = !k;
+        size_t const nextPos = pos + loaded[k];
+        int const last = nextPos == srcSize;
+        ZSTD_inBuffer in;
+        ZSTD_outBuffer o;
+        if (last) {
+            ZSTD_CCtx_setGpuNextInput(cctx, NULL, 0, NULL, NULL);
+        } else {
+            loaded[next] = srcSize - nextPos < chunk ? srcSize - nextPos : chunk;
+            memcpy(buf[next], src + nextPos, loaded[next]);
+            ready[next] = 1;
+            ZSTD_CCtx_setGpuNextInput(cctx, buf[next], chunk, &ready[next], &loaded[next]);
+        }
+        in.src = buf[k]; in.size = loaded[k]; in.pos = 0;
+        o.dst = dst + out; o.size = cap - out; o.pos = 0;
+        r = ZSTD_compressStream2(cctx, &o, &in, last ? ZSTD_e_end : ZSTD_e_continue);
+        if (ZSTD_isError(r) || in.pos != in.size) break;
+        out += o.pos;
+        memset(buf[k], 0x55, chunk);   /* it is ours again */
+        if (last) break;
+        pos = nextPos;
+        k = next;
+    }
+    free(buf[0]);
+    free(buf[1]);
+    return ZSTD_isError(r) ? r : out;
+}
+
 static size_t rnd(size_t n) { return (((size_t)rand() << 12) ^ (size_t)rand()) % n; }
 
 static void genRepeats(char* buf, size_t size)
@@ -108,7 +168,9 @@ int main(void)
     char* const dst = (char*)malloc(cap);
     int threads, abandon, bad = 0;
     size_t i;
+    int const mt = ZSTD_cParam_getBounds(ZSTD_c_nbWorkers).upperBound > 0;
     if (!src || !dst) return 100;
+    if (!mt) printf("library without threads\n");
     srand(7);
     for (i = 0; i < PERIOD; i++) src[i] = (char)rand();
     for (; i < SRC_SIZE; i++) src[i] = src[i - PERIOD];
@@ -180,6 +242,45 @@ int main(void)
             bad++;
         }
         ZSTD_freeCCtx(cctx);
+    }
+
+    {   size_t plain = 0, withLdm = 0;
+        ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        genFar(src, SRC_SIZE);
+        for (i = 0; cctx && i < 24; i++) {
+            int const nbThreads = (i & 1) ? 4 : 2;
+            size_t const srcSize = SRC_SIZE - (i % 5) * 700001;
+            size_t cSize;
+            if (i % 6 == 5) { ZSTD_freeCCtx(cctx); cctx = ZSTD_createCCtx(); if (!cctx) return 100; }
+            ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, nbThreads);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 1 + (int)(i % 5));
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_enableLongDistanceMatching, i > 0);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, i < 2 ? 24 : 20 + (int)(i % 4));
+            if (i % 7 == 6) {   /* abandon a frame in the middle */
+                ZSTD_inBuffer in;
+                ZSTD_outBuffer o;
+                in.src = src; in.size = (size_t)9 << 20; in.pos = 0;
+                o.dst = dst; o.size = cap; o.pos = 0;
+                ZSTD_compressStream2(cctx, &o, &in, ZSTD_e_continue);
+                ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+            }
+            if (i < 2 || i % 3 == 0) cSize = ZSTD_compress2(cctx, dst, cap, src, srcSize);
+            else if (i % 3 == 1) cSize = compressPieces(cctx, dst, cap, src, srcSize, 3000000);
+            else cSize = compressAnnounced(cctx, dst, cap, src, srcSize, i & 1 ? (size_t)4 << 20 : 3333333);
+            if (ZSTD_isError(cSize) || !decodes(dst, cSize, src, srcSize, NULL, 0)) {
+                fprintf(stderr, "bad frame : long distance, case %u\n", (unsigned)i);
+                bad++;
+                continue;
+            }
+            if (i == 0) plain = cSize;
+            if (i == 1) withLdm = cSize;
+        }
+        ZSTD_freeCCtx(cctx);
+        if (mt && withLdm * 2 > plain) {
+            fprintf(stderr, "long distance matching found too little : %u bytes, %u without\n", (unsigned)withLdm, (unsigned)plain);
+            bad++;
+        }
     }
     free(src);
     free(dst);

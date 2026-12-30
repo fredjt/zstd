@@ -1423,6 +1423,11 @@ int ZSTD_gpuBatch_addBlock(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
     {
         unsigned const inBatch = gpuMF->batchCount;
         size_t const off = gpuMF->batchStagingOffset[inBatch];
+        /* G57 : the slot's previous upload must be over before its staging buffer is
+         * filled again. With full batches the look-ahead never gets that far, but
+         * after a short one (end of a chunk, dictionary) it can be a batch ahead of
+         * what the host has waited for. */
+        if (inBatch == 0 && cudaEventSynchronize(gpuMF->evH2d[gpuMF->batchBuf]) != cudaSuccess) return -1;
         memcpy(gpuMF->h_staging[gpuMF->batchBuf] + off, src, srcSize);
         gpuMF->batchSize[inBatch] = (unsigned)srcSize;
         gpuMF->batchStagingOffset[inBatch + 1] = off + srcSize;
@@ -1971,7 +1976,10 @@ static size_t gpuChunk_stageLookahead(ZSTD_GpuMatchFinder* gpuMF, unsigned globa
         }
     }
     while (gpuMF->curBatchStart + gpuMF->batchCount < upTo) {
-        if (gpuMF->batchCount >= gpuMF->B) {
+        /* G57 : a batch ends with its chunk. Filling it up from the next one if that
+         * happens to be there already would make the output depend on timing. */
+        if (gpuMF->batchCount >= gpuMF->B
+         || (gpuMF->batchCount && gpuMF->curBatchStart + gpuMF->batchCount == gpuMF->chunkEndBlock)) {
             if (gpuMF->inFlight >= ZSTD_GPU_DEPTH) break;   /* pipeline full; resume on the next block */
             FORWARD_IF_ERROR(gpuChunk_submitBatch(gpuMF), "GPU chunk batch submit failed");
         }

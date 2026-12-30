@@ -1470,10 +1470,10 @@ ZSTDLIB_API size_t ZSTD_sizeof_DDict(const ZSTD_DDict* ddict);
  *   the CPU match finder; frames stay valid either way.
  * - ZSTD_c_targetCBlockSize and the block splitter disable the GPU path
  *   (it requires fixed 128 KB blocks).
- * - Long-distance matching (ZSTD_c_enableLongDistanceMatching) has no GPU
- *   path yet : combined with a GPU-eligible strategy it prints a one-time
- *   warning and the frame is compressed without LZDM. At CPU strategies
- *   LZDM runs on the CPU as usual (no warning).
+ * - Long-distance matching (ZSTD_c_enableLongDistanceMatching) runs on the
+ *   host threads, next to the GPU, so it needs N > 1. It keeps a copy of the
+ *   input as large as the window. With N == 1 and a GPU-eligible strategy it
+ *   has no effect, and a one-time warning says so.
  * - Streaming (ZSTD_compressStream2) : the GPU engages through its bulk
  *   path when the output buffer can hold compressBound(remaining input).
  *   Smaller buffers still run the GPU, per block - valid frames, but each

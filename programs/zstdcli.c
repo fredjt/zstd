@@ -261,8 +261,8 @@ static void usageAdvanced(const char* programName)
     DISPLAYOUT("                                Only the fast/dfast/greedy strategies (levels 1-5 by\n");
     DISPLAYOUT("                                default) run on the GPU; other levels and\n");
     DISPLAYOUT("                                --target-compressed-block-size stay on the CPU\n");
-    DISPLAYOUT("                                (-v explains which applies), and --long is not\n");
-    DISPLAYOUT("                                supported on the GPU path (warns once).\n");
+    DISPLAYOUT("                                (-v explains which applies). --long needs -T2 or\n");
+    DISPLAYOUT("                                more with it.\n");
 #endif
 
     DISPLAYOUT("\n");

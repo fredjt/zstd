@@ -2007,9 +2007,8 @@ static cRess_t FIO_createCResources(FIO_prefs_t* const prefs,
              * option). Combinations outside that run on the CPU match finder
              * by design : say so in verbose mode (-v). A warning would fire on
              * legitimate flag mixes, and the G8 warning budget stays reserved
-             * for real failures. The LZDM case (--long with a GPU-eligible
-             * strategy) is a library one-time warning instead : there the GPU
-             * runs but drops LZDM, which is a silent no-op flag. */
+             * for real failures. --long on a single thread is a
+             * library one-time warning instead : it would have no effect. */
             {
                 static const char* const strategyNames[] = {
                     "", "ZSTD_fast", "ZSTD_dfast", "ZSTD_greedy", "ZSTD_lazy",

@@ -1576,7 +1576,7 @@ memory within the documented per-session budget.
 
 </details>
 
-## G46 (2026-12-10) : LZDM / long-range on the GPU - PROPOSED
+## G46 (2026-12-10) : LZDM / long-range on the GPU - DONE as G57, on the host threads
 
 Finding 3 is the one real functional gap in the stretch list. Make
 `--long --gpu` actual long-range matching on the device : either a
@@ -1666,3 +1666,11 @@ unchanged. Numbers in `doc/perf_results.md` (G56). The GPU is the limit on both
 cards : search (45% of the 3060's time) and scatter (25%), both bound by memory.
 Next candidates : long matches (G46), more history than one table entry per hash
 from before the batch, and the CUDA startup hidden behind the CPU start (~0.15 s).
+
+## G57 (2026-12-30) : --long with --gpu - DONE, positive
+
+zstd's long-distance matcher on the host threads, next to the GPU, merged with its
+sequences (the "hybrid" of G46). Smaller and faster than the CPU's `--long` on
+ordinary files. Numbers in `doc/perf_results.md` (G57). Next candidates : skipping
+the GPU for data that is nearly all long matches (`vers` : 0.31 s vs 0.12 s), and the
+matcher itself, which is now the limit with --long.

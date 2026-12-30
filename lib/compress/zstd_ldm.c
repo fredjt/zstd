@@ -337,11 +337,43 @@ static void ZSTD_ldm_limitTableUpdate(ZSTD_MatchState_t* ms, const BYTE* anchor)
     }
 }
 
+size_t ZSTD_ldm_findSplits(ldmParams_t const* params, void const* src, size_t srcSize,
+                           U32* ends, U64* hashes, size_t capacity)
+{
+    U32 const minMatchLength = params->minMatchLength;
+    BYTE const* const istart = (BYTE const*)src;
+    BYTE const* const ilimit = istart + srcSize - HASH_READ_SIZE;
+    BYTE const* ip = istart;
+    ldmRollingHashState_t hashState;
+    size_t splits[LDM_BATCH_SIZE];
+    size_t nb = 0;
+    if (srcSize < minMatchLength) return 0;
+    /* Same steps as ZSTD_ldm_generateSequences_internal() */
+    ZSTD_ldm_gear_init(&hashState, params);
+    ZSTD_ldm_gear_reset(&hashState, ip, minMatchLength);
+    ip += minMatchLength;
+    while (ip < ilimit) {
+        unsigned numSplits = 0, n;
+        size_t const hashed = ZSTD_ldm_gear_feed(&hashState, ip, ilimit - ip, splits, &numSplits);
+        if (nb + numSplits > capacity) return capacity + 1;
+        for (n = 0; n < numSplits; n++) {
+            BYTE const* const end = ip + splits[n];
+            ends[nb] = (U32)(end - istart);
+            hashes[nb++] = XXH64(end - minMatchLength, minMatchLength, 0);
+        }
+        ip += hashed;
+    }
+    return nb;
+}
+
+/* @found : NULL, or the block's split points from ZSTD_ldm_findSplits(). The result
+ * is the same : a split point only depends on the minMatchLength bytes before it. */
 static
 ZSTD_ALLOW_POINTER_OVERFLOW_ATTR
 size_t ZSTD_ldm_generateSequences_internal(
         ldmState_t* ldmState, RawSeqStore_t* rawSeqStore,
-        ldmParams_t const* params, void const* src, size_t srcSize)
+        ldmParams_t const* params, void const* src, size_t srcSize,
+        ldmSplits_t const* found)
 {
     /* LDM parameters */
     int const extDict = ZSTD_window_hasExtDict(ldmState->window);
@@ -369,6 +401,7 @@ size_t ZSTD_ldm_generateSequences_internal(
     size_t* const splits = ldmState->splitIndices;
     ldmMatchCandidate_t* const candidates = ldmState->matchCandidates;
     unsigned numSplits;
+    size_t nextFound = 0;
 
     if (srcSize < minMatchLength)
         return iend - anchor;
@@ -383,12 +416,22 @@ size_t ZSTD_ldm_generateSequences_internal(
         unsigned n;
 
         numSplits = 0;
-        hashed = ZSTD_ldm_gear_feed(&hashState, ip, ilimit - ip,
-                                    splits, &numSplits);
+        if (found) {
+            /* the points that ZSTD_ldm_gear_feed() would find from ip on */
+            while (nextFound < found->nb && istart + found->ends[nextFound] <= ip) nextFound++;
+            while (numSplits < LDM_BATCH_SIZE && nextFound + numSplits < found->nb) {
+                splits[numSplits] = (size_t)(istart + found->ends[nextFound + numSplits] - ip);
+                numSplits++;
+            }
+            hashed = (numSplits == LDM_BATCH_SIZE) ? splits[LDM_BATCH_SIZE - 1] : (size_t)(ilimit - ip);
+        } else {
+            hashed = ZSTD_ldm_gear_feed(&hashState, ip, ilimit - ip,
+                                        splits, &numSplits);
+        }
 
         for (n = 0; n < numSplits; n++) {
             BYTE const* const split = ip + splits[n] - minMatchLength;
-            U64 const xxhash = XXH64(split, minMatchLength, 0);
+            U64 const xxhash = found ? found->hashes[nextFound + n] : XXH64(split, minMatchLength, 0);
             U32 const hash = (U32)(xxhash & (((U32)1 << hBits) - 1));
 
             candidates[n].split = split;
@@ -527,6 +570,14 @@ size_t ZSTD_ldm_generateSequences(
         ldmState_t* ldmState, RawSeqStore_t* sequences,
         ldmParams_t const* params, void const* src, size_t srcSize)
 {
+    return ZSTD_ldm_generateSequences_withSplits(ldmState, sequences, params, src, srcSize, NULL);
+}
+
+size_t ZSTD_ldm_generateSequences_withSplits(
+        ldmState_t* ldmState, RawSeqStore_t* sequences,
+        ldmParams_t const* params, void const* src, size_t srcSize,
+        ldmSplits_t const* found)
+{
     U32 const maxDist = 1U << params->windowLog;
     BYTE const* const istart = (BYTE const*)src;
     BYTE const* const iend = istart + srcSize;
@@ -536,6 +587,7 @@ size_t ZSTD_ldm_generateSequences(
     size_t leftoverSize = 0;
 
     assert(ZSTD_CHUNKSIZE_MAX >= kMaxChunkSize);
+    assert(found == NULL || nbChunks <= 1);   /* split points count from the chunk's start */
     /* Check that ZSTD_window_update() has been called for this chunk prior
      * to passing it to this function.
      */
@@ -581,7 +633,7 @@ size_t ZSTD_ldm_generateSequences(
         ZSTD_window_enforceMaxDist(&ldmState->window, chunkEnd, maxDist, &ldmState->loadedDictEnd, NULL);
         /* 3. Generate the sequences for the chunk, and get newLeftoverSize. */
         newLeftoverSize = ZSTD_ldm_generateSequences_internal(
-            ldmState, sequences, params, chunkStart, chunkSize);
+            ldmState, sequences, params, chunkStart, chunkSize, found);
         if (ZSTD_isError(newLeftoverSize))
             return newLeftoverSize;
         /* 4. We add the leftover literals from previous iterations to the first

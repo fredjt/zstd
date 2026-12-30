@@ -54,6 +54,35 @@ size_t ZSTD_ldm_generateSequences(
             ldmParams_t const* params, void const* src, size_t srcSize);
 
 /**
+ * ZSTD_ldm_findSplits():
+ *
+ * The part of ZSTD_ldm_generateSequences() that does not depend on the history :
+ * find the split points of a block of at most 1 MB, and hash the minMatchLength
+ * bytes before each. It can run on another thread, ahead of the matching.
+ *
+ * Returns: the number of split points, or capacity + 1 if there are too many.
+ */
+size_t ZSTD_ldm_findSplits(ldmParams_t const* params, void const* src, size_t srcSize,
+                           U32* ends, U64* hashes, size_t capacity);
+
+typedef struct {
+    const U32* ends;      /* offset of the first byte after each hashed window */
+    const U64* hashes;
+    size_t nb;
+} ldmSplits_t;
+
+/**
+ * ZSTD_ldm_generateSequences_withSplits():
+ *
+ * ZSTD_ldm_generateSequences() for a block of at most 1 MB whose split points have
+ * been found by ZSTD_ldm_findSplits(). Same sequences. found == NULL : finds them.
+ */
+size_t ZSTD_ldm_generateSequences_withSplits(
+            ldmState_t* ldms, RawSeqStore_t* sequences,
+            ldmParams_t const* params, void const* src, size_t srcSize,
+            ldmSplits_t const* found);
+
+/**
  * ZSTD_ldm_blockCompress():
  *
  * Compresses a block using the predefined sequences, along with a secondary

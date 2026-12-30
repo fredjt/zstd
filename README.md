@@ -281,6 +281,12 @@ levels 1-2, 64 MB at 3-4, 32 MB at 5) while the GPU starts up, and files up to
 1.5 times that size (2 times at levels 1-2) never use the GPU.
 `ZSTD_GPU_CPU_START=<MB>` changes the amount; 0 turns this off, as does `-T1`.
 
+`--long` works with `--gpu` and at least 2 threads : the CPU threads look for
+matches far back while the GPU finds the near ones. On 1 GB of real files at `-3`
+(RTX 3070, 4 threads), `--gpu --long` takes 1.4 s and gives 503 MB, `--long` on the
+CPU 2.5 s and 512 MB. As without `--gpu`, it needs as much memory as the window
+(128 MB, `--long=30` : 1 GB).
+
 The library parameter is `ZSTD_c_gpuMatchFinder` (experimental) : 0 = off,
 1 = on, N > 1 = on with N encoder threads.
 Without a GPU (no driver, `CUDA_VISIBLE_DEVICES=` empty) or when the GPU
@@ -327,7 +333,7 @@ knobs and measurements : `doc/gpu_poc_notes.md` (section G43).
 
 **POC limitations** (see `doc/gpu_poc_notes.md` and `doc/perf_results.md`) :
 match finding only (no GPU entropy coding, decompression, streaming API,
-dictionaries or LZDM); levels 1-5 only - the device kernels implement the
+dictionaries); levels 1-5 only - the device kernels implement the
 `fast`, `dfast` and `greedy` strategies, while level 6+ (`lazy`/`bt`) stays
 on the CPU; one GPU context per process. Speed depends on the data and the
 machine. On real files (RTX 3070, 4 threads), `--gpu -3` takes about a third less
