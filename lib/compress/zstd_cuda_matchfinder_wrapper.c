@@ -128,14 +128,14 @@ void ZSTD_gpuHostProfReport(void)
 /* ======================================================================== */
 
 /* Configure GPU parameters from CCtx params */
-void ZSTD_gpuMf_getParams(ZSTD_GpuCompressionParameters* gpuParams, const ZSTD_CCtx* zc)
+void ZSTD_gpuMf_getParams(ZSTD_GpuCompressionParameters* gpuParams, const ZSTD_compressionParameters* cParams)
 {
-    gpuParams->hashLog   = zc->appliedParams.cParams.hashLog;
-    gpuParams->chainLog  = zc->appliedParams.cParams.chainLog;
-    gpuParams->searchLog = zc->appliedParams.cParams.searchLog;
-    gpuParams->minMatch  = zc->appliedParams.cParams.minMatch;
-    gpuParams->strategy  = (unsigned) zc->appliedParams.cParams.strategy;
-    gpuParams->windowLog = zc->appliedParams.cParams.windowLog;
+    gpuParams->hashLog   = cParams->hashLog;
+    gpuParams->chainLog  = cParams->chainLog;
+    gpuParams->searchLog = cParams->searchLog;
+    gpuParams->minMatch  = cParams->minMatch;
+    gpuParams->strategy  = (unsigned) cParams->strategy;
+    gpuParams->windowLog = cParams->windowLog;
 }
 
 /**
@@ -152,7 +152,7 @@ size_t ZSTD_initGpuMatchFinderForCtx(ZSTD_CCtx* zc)
     ZSTD_GpuCompressionParameters gpuParams = {0};
 
     if (!zc) return ERROR(GPU_invalidParameter);
-    ZSTD_gpuMf_getParams(&gpuParams, zc);
+    ZSTD_gpuMf_getParams(&gpuParams, &zc->appliedParams.cParams);
 
     /* Create GPU match finder - delegate to .cu implementation */
     {

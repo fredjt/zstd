@@ -205,6 +205,7 @@ struct ZSTD_GpuMatchFinder_s {
     void*          d_seg;             /**< G54 : per-segment results of the greedy walk [B][GREEDY_WARPS] */
     unsigned*      d_blockMeta[ZSTD_GPU_DEPTH];    /**< per-block (absStart, size) [B][2], one slot per pipeline depth (G25/G26 : the next batch's meta H2D must not overwrite the one a live batch's kernels read) */
 
+    void* h_block;                      /**< G58 : page-locked memory behind the h_ buffers */
     unsigned char* h_staging[ZSTD_GPU_DEPTH];      /**< pinned H2D staging (one slot per pipeline depth) */
     unsigned*      h_nbSeq[ZSTD_GPU_DEPTH];        /**< pinned mirror of d_nbSeq */
     ZSTD_GpuSequence* h_seq[ZSTD_GPU_DEPTH];       /**< pinned mirror of d_seq (per slot) */
@@ -255,6 +256,7 @@ struct ZSTD_GpuMatchFinder_s {
     void* d_cand;
     void* d_nbCand;
     void* d_seg;
+    void* h_block;
     void* h_staging[ZSTD_GPU_DEPTH];
     void* h_nbSeq[ZSTD_GPU_DEPTH];
     void* h_seq[ZSTD_GPU_DEPTH];
@@ -321,8 +323,15 @@ void ZSTD_gpuHostProfPhase(unsigned phase, double t0, double t1);
  */
 size_t ZSTD_initGpuMatchFinderForCtx(ZSTD_CCtx* zc);
 
-/* The match finder parameters a context's applied parameters call for. */
-void ZSTD_gpuMf_getParams(ZSTD_GpuCompressionParameters* gpuParams, const ZSTD_CCtx* zc);
+/* The match finder parameters that compression parameters call for. */
+void ZSTD_gpuMf_getParams(ZSTD_GpuCompressionParameters* gpuParams, const ZSTD_compressionParameters* cParams);
+
+/* G58 : shut CUDA down for this process (cudaDeviceReset), which takes most of the time
+ * of a process's exit. Only for a process that uses CUDA for nothing else. All blocks
+ * must have been waited for. Their sequences stay readable (ZSTD_gpuChunk_mustBeDone)
+ * until ZSTD_gpuMf_freeAfterShutdown(), the only other call allowed afterwards. */
+void ZSTD_gpuMf_shutdownDevice(ZSTD_GpuMatchFinder* gpuMF);
+void ZSTD_gpuMf_freeAfterShutdown(ZSTD_GpuMatchFinder* gpuMF);
 
 /**
  * Reset the match finder to its full fresh state : window/table, the batch

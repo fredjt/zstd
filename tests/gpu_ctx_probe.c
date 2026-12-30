@@ -29,6 +29,10 @@
  *   buffer wraps all the time; in one piece, in pieces of random sizes, announced
  *   ahead (ZSTD_CCtx_setGpuNextInput) or not, after abandoned frames.
  *
+ * - Announced frames (ZSTD_CCtx_announceGpuFrame, G58) : with the right size or a
+ *   wrong one, and as the last on the GPU when they are not, so that CUDA is shut
+ *   down and started again.
+ *
  * Exit status : the number of bad frames. */
 
 #define ZSTD_STATIC_LINKING_ONLY
@@ -281,6 +285,30 @@ int main(void)
             fprintf(stderr, "long distance matching found too little : %u bytes, %u without\n", (unsigned)withLdm, (unsigned)plain);
             bad++;
         }
+    }
+
+    {   ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        size_t plain[2] = { 0, 0 };
+        for (i = 0; cctx && i < 12; i++) {
+            int const level = (i & 1) ? 3 : 1;
+            size_t cSize;
+            ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, 4);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
+            if (i >= 2) ZSTD_CCtx_announceGpuFrame(cctx, i % 5 == 4 ? 100000 + SRC_SIZE * (i % 2) * 9 : SRC_SIZE, i % 3 != 0);
+            if (i == 9) { ZSTD_freeCCtx(cctx); cctx = ZSTD_createCCtx(); continue; }   /* announced, never compressed */
+            cSize = ZSTD_compress2(cctx, dst, cap, src, SRC_SIZE);
+            if (ZSTD_isError(cSize) || !decodes(dst, cSize, src, SRC_SIZE, NULL, 0)) {
+                fprintf(stderr, "bad frame : announced, case %u\n", (unsigned)i);
+                bad++;
+            } else if (i < 2) {
+                plain[i] = cSize;
+            } else if (cSize != plain[i & 1]) {
+                fprintf(stderr, "announced frame differs, case %u : %u bytes, not %u\n", (unsigned)i, (unsigned)cSize, (unsigned)plain[i & 1]);
+                bad++;
+            }
+        }
+        ZSTD_freeCCtx(cctx);
     }
     free(src);
     free(dst);

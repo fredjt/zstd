@@ -1169,10 +1169,24 @@ size_t ZSTD_createGpuMatchFinder(
         {
             size_t const sbytes = (size_t)mf->B * ZSTD_GPU_BLOCKSIZE;
             size_t const qbytes = (size_t)mf->B * ZSTD_GPU_MAX_SEQS * sizeof(ZSTD_GpuSequence);
-            for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
-                if (cudaMallocHost(&mf->h_staging[b], sbytes) != cudaSuccess) goto fail;
-                if (cudaMallocHost(&mf->h_nbSeq[b], (size_t)mf->B * 4) != cudaSuccess) goto fail;
-                if (cudaMallocHost(&mf->h_seq[b], qbytes) != cudaSuccess) goto fail;
+            size_t const huge = (size_t)2 << 20;
+            size_t const total = (ZSTD_GPU_DEPTH * (sbytes + qbytes + 4096) + huge - 1) & ~(huge - 1);
+            /* G58 : one block, registered. Less than half the time of 9 calls of
+             * cudaMallocHost(), here and when it is released. It is touched first :
+             * that is what takes the time, and huge pages (if enabled) help. */
+            void* block = NULL;
+            if (posix_memalign(&block, huge, total) != 0) goto fail;
+            memset(block, 0, total);
+            if (cudaHostRegister(block, total, cudaHostRegisterDefault) != cudaSuccess) {
+                free(block);
+                goto fail;
+            }
+            mf->h_block = block;
+            {
+                unsigned char* p = (unsigned char*)block;
+                for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { mf->h_staging[b] = p; p += sbytes; }
+                for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { mf->h_nbSeq[b] = (unsigned*)p; p += 4096; }
+                for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) { mf->h_seq[b] = (ZSTD_GpuSequence*)p; p += qbytes; }
             }
         }
 
@@ -1290,10 +1304,9 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
         if (gpuMF->d_blockMeta[b]) cudaFree(gpuMF->d_blockMeta[b]);
     }
 
-    for (unsigned b = 0; b < ZSTD_GPU_DEPTH; b++) {
-        if (gpuMF->h_staging[b]) cudaFreeHost(gpuMF->h_staging[b]);
-        if (gpuMF->h_nbSeq[b]) cudaFreeHost(gpuMF->h_nbSeq[b]);
-        if (gpuMF->h_seq[b]) cudaFreeHost(gpuMF->h_seq[b]);
+    if (gpuMF->h_block) {
+        cudaHostUnregister(gpuMF->h_block);
+        free(gpuMF->h_block);
     }
     if (gpuMF->stream) cudaStreamDestroy(gpuMF->stream);
     if (gpuMF->copyStream) cudaStreamDestroy(gpuMF->copyStream);
@@ -1311,6 +1324,27 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
     free(gpuMF);
     if (g_gpuRefCount > 0) __atomic_fetch_sub(&g_gpuRefCount, 1, __ATOMIC_SEQ_CST);
     return 0;
+}
+
+/* G58 : see the header. Destroying the context releases everything in it. */
+void ZSTD_gpuMf_shutdownDevice(ZSTD_GpuMatchFinder* gpuMF)
+{
+    if (gpuMF == NULL) return;
+    if (gpuMF->remoteFd >= 0) return;
+    gpuProfReport(gpuMF);
+    ZSTD_gpuHostProfReport();
+    (void)cudaDeviceSynchronize();
+    if (gpuMF->h_block) (void)cudaHostUnregister(gpuMF->h_block);
+    (void)cudaDeviceReset();
+}
+
+void ZSTD_gpuMf_freeAfterShutdown(ZSTD_GpuMatchFinder* gpuMF)
+{
+    if (gpuMF == NULL) return;
+    if (gpuMF->remoteFd >= 0) { (void)ZSTD_freeGpuMatchFinder(gpuMF); return; }
+    free(gpuMF->h_block);
+    free(gpuMF);
+    if (g_gpuRefCount > 0) __atomic_fetch_sub(&g_gpuRefCount, 1, __ATOMIC_SEQ_CST);
 }
 
 /* Reset the match finder to its initial (empty) state, keeping the device

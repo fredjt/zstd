@@ -1507,6 +1507,22 @@ ZSTDLIB_API size_t ZSTD_CCtx_setGpuNextInput(ZSTD_CCtx* zc,
 }
 #endif
 
+/* ZSTD_CCtx_announceGpuFrame (GPU POC, G58)
+ * Optional, for callers that want the last bit of speed : announce the next frame,
+ * of @srcSize bytes, right after setting the parameters (ZSTD_c_gpuMatchFinder > 1).
+ * The device starts in the background, before the first input is there.
+ * @last : this is the last frame that this process compresses on the GPU, and it uses
+ * CUDA for nothing else. CUDA is then shut down (cudaDeviceReset) in the background
+ * as soon as the GPU is done, which hides most of the ~50 ms it takes at exit. The
+ * frame is the same with and without. Without effect in a build without CUDA. */
+#if defined(__cplusplus)
+extern "C" {
+#endif
+ZSTDLIB_API size_t ZSTD_CCtx_announceGpuFrame(ZSTD_CCtx* cctx, unsigned long long srcSize, int last);
+#if defined(__cplusplus)
+}
+#endif
+
 /* ZSTD_gpuRing_* (GPU POC, G43 phase 3d)
  * Memfd-backed feed-ring buffers for the persistent-GPU-server transport.
  * A caller that feeds compression from a ring of reusable buffers (the CLI's

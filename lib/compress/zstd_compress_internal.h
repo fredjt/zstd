@@ -553,6 +553,7 @@ struct ZSTD_CCtx_s {
     void* gpuMF;  /* ZSTD_GpuMatchFinder* - opaque handle */
     int gpuNoHistory;  /* the CPU match finder must not look at the data before the next block */
     int gpuHold;  /* G51 : this chunk's blocks belong to the CPU, even with a live gpuMF */
+    int gpuLast;  /* G58 : the next (1) or current (2) frame is the last one for the GPU */
     int gpuCpuJobs;  /* G51 : this frame may have CPU jobs (no dictionary, no LDM) */
     void* gpuEnc; /* ZSTD_GpuEncoder* (zstd_compress.c) - host encoder threads, kept across frames */
     /* G35b : primed next input for the GPU chunk pipeline's cross-chunk

@@ -277,7 +277,7 @@ zstd --gpu -19 input           # GPU mode, but level 19 uses the lazy2/bt
 as without `--gpu`, up to 4). The frame is the same for any count above 1.
 
 With more than one thread, the CPU compresses the start of each file (112 MB at
-levels 1-2, 64 MB at 3-4, 32 MB at 5) while the GPU starts up, and files up to
+levels 1-2, 56 MB at 3-4, 32 MB at 5) while the GPU starts up, and files up to
 1.5 times that size (2 times at levels 1-2) never use the GPU.
 `ZSTD_GPU_CPU_START=<MB>` changes the amount; 0 turns this off, as does `-T1`.
 
@@ -339,7 +339,7 @@ on the CPU; one GPU context per process. Speed depends on the data and the
 machine. On real files (RTX 3070, 4 threads), `--gpu -3` takes about a third less
 time than the CPU at 256 MB and less than half as long at 1 GB, for output of the
 same size (-0.9% to +0.1%). `-1` gives 1-4% smaller output than the CPU, and is
-faster on larger files (about 35% at 1 GB). See G51 to G56 in
+faster on larger files (about 35% at 1 GB). See G51 to G58 in
 `doc/perf_results.md`.
 
 ## Testing

@@ -3075,8 +3075,15 @@ int FIO_compressFilename(FIO_ctx_t* const fCtx, FIO_prefs_t* const prefs, const 
                          const char* srcFileName, const char* dictFileName,
                          int compressionLevel, ZSTD_compressionParameters comprParams)
 {
-    cRess_t ress = FIO_createCResources(prefs, dictFileName, UTIL_getFileSize(srcFileName), compressionLevel, comprParams);
-    int const result = FIO_compressFilename_srcFile(fCtx, prefs, &ress, dstFileName, srcFileName, compressionLevel);
+    U64 const srcFileSize = UTIL_getFileSize(srcFileName);
+    cRess_t ress = FIO_createCResources(prefs, dictFileName, srcFileSize, compressionLevel, comprParams);
+    int result;
+#ifdef ZSTD_CUDA
+    /* G58 : one file, so the GPU can start now, and shut down while it is finished. */
+    if (prefs->gpuEnabled && srcFileSize != UTIL_FILESIZE_UNKNOWN && ress.dict.dictBufferSize == 0)
+        ZSTD_CCtx_announceGpuFrame(ress.cctx, srcFileSize, 1);
+#endif
+    result = FIO_compressFilename_srcFile(fCtx, prefs, &ress, dstFileName, srcFileName, compressionLevel);
 
 #ifndef ZSTD_DISPLAY_LEVEL_DEFAULT
 # define ZSTD_DISPLAY_LEVEL_DEFAULT 2

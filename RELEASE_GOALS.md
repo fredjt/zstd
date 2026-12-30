@@ -1674,3 +1674,10 @@ sequences (the "hybrid" of G46). Smaller and faster than the CPU's `--long` on
 ordinary files. Numbers in `doc/perf_results.md` (G57). Next candidates : skipping
 the GPU for data that is nearly all long matches (`vers` : 0.31 s vs 0.12 s), and the
 matcher itself, which is now the limit with --long.
+
+## G58 (2026-12-30) : earlier start, shutdown in the background - DONE, positive
+
+25-40 ms less per run at 256 MB, on both cards, for the same output. Numbers in
+`doc/perf_results.md` (G58). What remains of the ends : ~160 ms of CUDA startup, hidden
+behind the CPU start, and ~25 ms of its shutdown. Next candidates : search and scatter
+on the 3060, and the long-distance matcher with --long.

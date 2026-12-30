@@ -965,3 +965,50 @@ address and undefined-behaviour sanitizers; 2061 edge cases per GPU, same frames
 all three; 168 injected GPU failures, half with --long, all valid; daemon == local.
 New : a build with random delays before every upload, kernel group and download gives
 the same frames as the normal one (54 command lines per GPU), and passes the probe.
+
+## G58 : both ends of a run - 25-40 ms less for each (2026-12-30)
+
+Of 381 ms for 256 MB (3070, -3), 23 passed before CUDA started to start, and 61
+after the last byte was written.
+
+- CUDA starts right after the parameters are set, not after the first 8 MB have been
+  read. The CLI announces its (single) file for that : ZSTD_CCtx_announceGpuFrame().
+- At exit nearly all of the time is CUDA shutting down. It now does so on another
+  thread (cudaDeviceReset), from the moment the GPU has delivered the last sequences :
+  they are encoded and written, and the rest is cleaned up, in the meantime. Only for
+  the last frame of a process, which the caller has to say.
+- The page-locked buffers are one block of registered memory instead of 9
+  allocations : 6 ms instead of 14, and less at the end.
+- With the GPU there earlier, it takes over at 56 MB instead of 64 at levels 3-4.
+
+CLI wall, 4 threads, runs interleaved, median of 7 (lib on the 3070), 5, or 2-3 (1 GB) :
+
+| | G57 | **G58** | CPU |
+|---|---|---|---|
+| 3070, lib -1 | 369 ms | **327 ms** | 352 ms |
+| 3070, lib -3 | 382 ms | **355 ms** | 583 ms |
+| 3070, lib -5 | 417 ms | **392 ms** | 901 ms |
+| 3070, share -1 | 382 ms | **349 ms** | 332 ms |
+| 3070, share -3 | 411 ms | **371 ms** | 584 ms |
+| 3070, lib -3 --long | 544 ms | **510 ms** | |
+| 3070, first 128 MB of lib, -3 | 300 ms | **283 ms** | 293 ms |
+| 3070, 1 GB -3 | 895 ms | **838 ms** | 2137 ms |
+| 3070, 1 GB -1 | 836 ms | 825 ms | |
+| 3060, lib -1 | 419 ms | **381 ms** | |
+| 3060, lib -3 | 500 ms | **464 ms** | |
+| 3060, 1 GB -3 | 1388 ms | **1349 ms** | |
+
+Tried and dropped : CPU jobs for the last 16-32 MB while CUDA shuts down, like at the
+start. Up to 17 ms faster still, but 0.8-1.4% larger output.
+
+Also fixed (library only) : a context reused at a higher level kept the match finder
+with the smaller tables of the level before. Valid frames, but in a test 9.6 MB instead
+of 5.6. It is now recreated for inputs over 1 MB whenever its parameters differ.
+
+Verified : frames without a CPU start byte-identical to G57; G5 120/120 on the 3070,
+3060 and 5070 Ti; context probe (new : announced frames, right and wrong, and CUDA
+started again after a shutdown), also under the thread, address and undefined-behaviour
+sanitizers; 2061 edge cases per GPU, same frames on all three; the build with random
+delays (G57) gives the same frames; 168 injected GPU failures, all valid; interrupting
+at 12 points from start to exit leaves no file; compute-sanitizer memcheck clean;
+daemon == local.
