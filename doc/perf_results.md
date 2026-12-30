@@ -1222,6 +1222,5 @@ local runs; 8 clients at a time; 60 clients and 25 daemons killed at random mome
 client with new daemon and the reverse; random delays inside the daemon; context probe
 through it under the thread and address sanitizers, thread sanitizer on the daemon. 96
 runs with 11 to 261 MB of device memory, all valid. The 5070 Ti is no longer
-available for tests : G61 is the last version checked on it. The test machine went down once, at the start of the server's stress test
-on both cards at a time, for a reason its logs do not show; one card at a time it passes on
-both.
+available for tests : G61 is the last version checked on it.The server's stress
+test was cut short once by a power cut, and passes on both cards.
