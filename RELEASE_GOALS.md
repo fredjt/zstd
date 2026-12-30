@@ -1611,3 +1611,11 @@ Each block is walked as 8 parallel segments. The GPU no longer limits real
 files; startup and the single-threaded host encoder do. Numbers in
 `doc/perf_results.md` (G49). Next candidates : encoding on several host
 threads, and the daemon's transport on real files.
+
+## G50 (2026-12-29) : multithreaded host encoder - DONE, positive
+
+The GPU context stays single (G8), its output is encoded by N threads. This
+delivers the speed goal of G16 without sharing the match finder between
+workers. `--gpu -3` passes the CPU's default (4 threads) on real files; `-1`
+does not. Numbers in `doc/perf_results.md` (G50). Next candidates : the output
+write on the driving thread, the ~0.17 s startup, and the ratio at -3.

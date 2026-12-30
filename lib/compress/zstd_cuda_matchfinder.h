@@ -480,6 +480,16 @@ int ZSTD_shouldUseGpu(ZSTD_CCtx const* zc);
  */
 size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, size_t srcSize);
 
+/**
+ * Fill @seqStore from the GPU sequences of the block @src, mapping offsets to
+ * repcodes : @prevRep is the history before the block, @nextRep receives the
+ * one after it. Thread-safe on distinct arguments (G50).
+ */
+void ZSTD_gpuConvertSequences(SeqStore_t* seqStore,
+                              const U32 prevRep[ZSTD_REP_NUM], U32 nextRep[ZSTD_REP_NUM],
+                              const ZSTD_GpuSequence* seqs, size_t nbSeq,
+                              const void* src, size_t srcSize);
+
 
 #ifdef __cplusplus
 }

@@ -1873,14 +1873,18 @@ static cRess_t FIO_createCResources(FIO_prefs_t* const prefs,
             DISPLAYLEVEL(2, "Warning: CUDA not available, falling back to CPU match finder\n");
         } else {
             DISPLAYLEVEL(3, "Using GPU-accelerated match finder\n");
-            CHECK( ZSTD_CCtx_setParameter(ress.cctx, ZSTD_c_gpuMatchFinder, 1) );
-            /* --gpu runs single-threaded for now : the POC allows at most one
-             * GPU match finder per process (G8 contract), while the CLI would
-             * otherwise run with a worker thread (nbWorkers=1) whose context
-             * fails the single claim and compresses its share of the input on
-             * the CPU behind a spurious warning. Multithreaded --gpu is G16. */
+            /* The POC allows at most one GPU match finder per process (G8
+             * contract), so the regular workers (nbWorkers) stay off : their
+             * contexts would fail the single claim and compress on the CPU
+             * behind a spurious warning. G50 : one context drives the GPU, and
+             * the requested threads encode its output. */
             CHECK( ZSTD_CCtx_setParameter(ress.cctx, ZSTD_c_nbWorkers, 0) );
-            DISPLAYLEVEL(2, "Note : --gpu compression is single-threaded for now (multithreaded GPU support is planned)\n");
+            {
+                int const encThreads = (prefs->nbWorkers < 1) ? 1
+                                     : (prefs->nbWorkers > 64) ? 64 : prefs->nbWorkers;
+                CHECK( ZSTD_CCtx_setParameter(ress.cctx, ZSTD_c_gpuMatchFinder, encThreads) );
+                DISPLAYLEVEL(3, "Note : --gpu encodes with %d thread(s)\n", encThreads);
+            }
             /* G44 : the GPU gates accept fast/dfast/greedy with fixed 128 KB
              * blocks and no targetCBlockSize (the block splitter is not a CLI
              * option). Combinations outside that run on the CPU match finder

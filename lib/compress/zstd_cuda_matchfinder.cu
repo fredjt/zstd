@@ -86,7 +86,7 @@
 /* G49 : the greedy splits each frame block into one segment per warp and
  * parses the segments in parallel, so the walk's dependent-load chain is
  * ZSTD_GPU_GREEDY_WARPS times shorter. */
-#define ZSTD_GPU_GREEDY_THREADS 256u
+#define ZSTD_GPU_GREEDY_THREADS 512u
 #define ZSTD_GPU_GREEDY_WARPS   (ZSTD_GPU_GREEDY_THREADS / 32u)
 #define ZSTD_GPU_GREEDY_SEG     (ZSTD_GPU_BLOCKSIZE / ZSTD_GPU_GREEDY_WARPS)   /* bytes per segment */
 #define ZSTD_GPU_GREEDY_SEGSEQS (ZSTD_GPU_MAX_SEQS / ZSTD_GPU_GREEDY_WARPS)    /* sequences per segment, max */

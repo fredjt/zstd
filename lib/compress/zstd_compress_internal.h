@@ -453,7 +453,7 @@ struct ZSTD_CCtx_params_s {
     ZSTD_ParamSwitch_e searchForExternalRepcodes;
 
     /* GPU-accelerated match finder */
-    int gpuMatchFinder;  /* 0: disabled, 1: enabled */
+    int gpuMatchFinder;  /* 0: disabled, 1: enabled, N>1: enabled, N host encoder threads (G50) */
 };  /* typedef'd to ZSTD_CCtx_params within "zstd.h" */
 
 #define COMPRESS_SEQUENCES_WORKSPACE_SIZE (sizeof(unsigned) * (MaxSeq + 2))
@@ -551,6 +551,7 @@ struct ZSTD_CCtx_s {
 
     /* GPU-accelerated match finder */
     void* gpuMF;  /* ZSTD_GpuMatchFinder* - opaque handle */
+    void* gpuEnc; /* ZSTD_GpuEncoder* (zstd_compress.c) - host encoder threads, kept across frames */
     /* G35b : primed next input for the GPU chunk pipeline's cross-chunk
      * look-ahead (ZSTD_CCtx_setGpuNextInput) ; copied to the match finder at
      * each frame chunk begin. All NULL : priming disabled (default). */

@@ -290,6 +290,22 @@ if [ "$GPU" = "1" ]; then
         rt "big_dict" 3 "$WORKDIR/big_dict"
     fi
 
+    # multithreaded host encoder (G50) : more than one 8 MB feed chunk, plus a
+    # partial last block; the frame must not depend on the number of threads
+    gen mt_a 9437184 dictlike
+    gen mt_b 1000003 random
+    cat "$WORKDIR/mt_a" "$WORKDIR/mt_b" "$WORKDIR/mt_a" > "$WORKDIR/mt_in"
+    for l in 1 3; do
+        rt "mt_T1_$l" $l "$WORKDIR/mt_in" -T1
+        rt "mt_T2_$l" $l "$WORKDIR/mt_in" -T2
+        rt "mt_T4_$l" $l "$WORKDIR/mt_in" -T4
+        if cmp -s "$WORKDIR/mt_T2_$l.zst" "$WORKDIR/mt_T4_$l.zst"; then
+            pass=$((pass + 1)); note "G50 lvl $l : same frame with 2 and 4 encoder threads"
+        else
+            failcase "G50 lvl $l : the frame depends on the number of encoder threads"
+        fi
+    done
+
     # stdin streaming vs file
     rt_stdin "stdin_blk" 3 "$WORKDIR/sz_131072"
     rt_stdin "stdin_rep" 1 "$WORKDIR/ct_repeated"

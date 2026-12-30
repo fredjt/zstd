@@ -562,3 +562,43 @@ G5 50/50 on the 3070, 3060 and 5070 Ti; 141 edge-case inputs/levels (including
 sizes and runs around the segment boundaries) x chunk and sync paths
 round-trip through two decoders, frames identical on all three GPUs;
 daemon == local.
+
+## G50 : multithreaded host encoder - -3 passes the CPU's default (2026-12-29)
+
+After G49 the single-threaded host encoder was the limit. The thread that
+drives the GPU now only fetches sequences and groups blocks into jobs of 2;
+worker threads (`-T#`, or `ZSTD_c_gpuMatchFinder` = N) encode them, and the
+results are appended in order. Like in zstdmt, a job starts without the
+previous block's tables and offsets, so jobs are independent.
+
+CLI wall on the 3070 (2 x Xeon E5-4669 v4), 256 MB inputs (see G48), median
+of 5 :
+
+| arm | lib -1 | lib -3 | share -1 | share -3 |
+|---|---|---|---|---|
+| G49 | 0.74 s | 0.76 s | 0.64 s | 0.70 s |
+| G50, -T1 | 0.72 s | 0.78 s | 0.63 s | 0.68 s |
+| **G50, -T4 (default)** | **0.49 s** | **0.54 s** | **0.46 s** | **0.50 s** |
+| G50, -T4, daemon | 0.56 s | 0.58 s | 0.50 s | 0.53 s |
+| CPU, -T4 (default) | 0.34 s | 0.59 s | 0.34 s | 0.56 s |
+| CPU, -T8 | 0.25 s | 0.37 s | 0.27 s | 0.37 s |
+
+Size vs the CPU -T4 : +2.3%, +7.3%, +0.7%, +1.0%.
+
+- An nsys trace showed the GPU running dry at every 8 MB chunk : the driving
+  thread writes the output (1-3 ms) and checksummed the next chunk (~1.3 ms).
+  The checksum is now a worker job. The write is still on that thread.
+- With the encoder out of the way the greedy matters again : 16 segments of
+  8 KB instead of 8 of 16 KB (+0.03% size).
+- Job size : 1, 2 and 4 blocks are equal within noise, 8 and up are slower
+  (longer wait at the end of a chunk). No measurable size cost.
+- Pipeline depth 4 : no gain; 5 : slower (more pinned memory to set up).
+- More threads than 4 do not help : the GPU, its startup (~0.17 s) and the
+  chunk boundaries are the limit.
+- `ZSTD_GPU_HOSTPROF` only covers the single-threaded path : use -T1.
+
+Verified : G5 58/58 on the 3070, 3060 and 5070 Ti (new : -T1/-T2/-T4 cells);
+144 edge cases with -T1/2/3/8, chunk and sync paths, identical frames for any
+thread count above 1 and on all three GPUs; daemon == local; a GPU error
+injected at 9 different blocks with -T1 and -T4 leaves a valid frame; no
+ThreadSanitizer reports.

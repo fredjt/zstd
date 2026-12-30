@@ -273,7 +273,11 @@ zstd --gpu -19 input           # GPU mode, but level 19 uses the lazy2/bt
                                # (see limitations)
 ```
 
-The library parameter is `ZSTD_c_gpuMatchFinder` (experimental, 0/1).
+`-T#` sets the number of CPU threads that encode the GPU's matches (default :
+as without `--gpu`, up to 4). The frame is the same for any count above 1.
+
+The library parameter is `ZSTD_c_gpuMatchFinder` (experimental) : 0 = off,
+1 = on, N > 1 = on with N encoder threads.
 Without a GPU (no driver, `CUDA_VISIBLE_DEVICES=` empty) or when the GPU
 match finder fails to initialize, `--gpu` prints a one-time warning on
 stderr and compresses on the CPU; the output is always a valid zstd frame.
@@ -320,14 +324,10 @@ knobs and measurements : `doc/gpu_poc_notes.md` (section G43).
 match finding only (no GPU entropy coding, decompression, streaming API,
 dictionaries or LZDM); levels 1-5 only - the device kernels implement the
 `fast`, `dfast` and `greedy` strategies, while level 6+ (`lazy`/`bt`) stays
-on the CPU; one GPU context per process and no multi-threaded GPU usage
-(`--gpu` forces single-threaded compression) - the persistent GPU server
-above moves the context into a shared daemon, lifting both constraints for
-clients. Speed is data-dependent : the
-GPU wins on incompressible data (where the CPU's per-position hash lookup
-is the cost) and loses on highly repetitive data (where the CPU finds one
-trivially long match per block); see the results table in
-`doc/perf_results.md`.
+on the CPU; one GPU context per process. Speed depends on the data and the
+machine. On 256 MB of real files (RTX 3070, 4 threads), `--gpu -3` takes about
+10% less time than the CPU for 1-7% larger output, while `-1`, and the CPU with
+8 threads, are faster without the GPU. See G50 in `doc/perf_results.md`.
 
 ## Testing
 

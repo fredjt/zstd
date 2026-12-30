@@ -198,6 +198,44 @@ void ZSTD_gpuMatchFinder_setPrime(ZSTD_GpuMatchFinder* gpuMF,
     gpuMF->primeLoaded = primeLoaded;
 }
 
+/* Fill @seqStore from one block's GPU sequences. Touches nothing but its
+ * arguments, so the encoder threads (G50) can run it concurrently. */
+void ZSTD_gpuConvertSequences(SeqStore_t* seqStore,
+                              const U32 prevRep[ZSTD_REP_NUM], U32 nextRep[ZSTD_REP_NUM],
+                              const ZSTD_GpuSequence* seqs, size_t nbSeq,
+                              const void* src, size_t srcSize)
+{
+    const BYTE* const srcB = (const BYTE*) src;
+    size_t prevEnd = 0;
+    size_t i;
+
+    /* Each sequence owns the literals before its match (litLength = position -
+     * previousEnd), and the block's tail is one last literal run. */
+    ZSTD_resetSeqStore(seqStore);
+
+    /* G48 : track the repeat offsets exactly like the decoder. This must also
+     * happen for a block without matches : the entropy stage swaps nextCBlock
+     * in for every compressed block, so leaving nextRep unset would hand stale
+     * offsets to the following block. */
+    ZSTD_memcpy(nextRep, prevRep, ZSTD_REP_NUM * sizeof(U32));
+
+    for (i = 0; i < nbSeq; i++) {
+        size_t const pos = seqs[i].position;
+        size_t const litLength = pos - prevEnd;
+        U32 const ll0 = (litLength == 0);
+        /* The GPU stores the raw offset (distance). */
+        U32 const offBase = ZSTD_finalizeOffBase_gpu(seqs[i].offset, nextRep, ll0);
+        ZSTD_updateRep(nextRep, offBase, ll0);
+        /* G49 : the CPU match finders' own store : copies the (mostly short)
+         * literal runs 16 bytes at a time, and handles the lengths that do
+         * not fit in 16 bits. */
+        ZSTD_storeSeq(seqStore, litLength, srcB + prevEnd, srcB + srcSize,
+                      offBase, seqs[i].matchLength);
+        prevEnd = pos + seqs[i].matchLength;
+    }
+    ZSTD_storeLastLiterals_gpu(seqStore, srcB + prevEnd, srcSize - prevEnd);
+}
+
 size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSize)
 {
     ZSTD_GpuMatchFinder* gpuMF = (ZSTD_GpuMatchFinder*) zc->gpuMF;
@@ -209,7 +247,6 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
     double ht1;
     size_t nbSeq;
     unsigned rep[ZSTD_REP_NUM];
-    size_t i;
 
     if (!zc || !src) return ERROR(GPU_invalidParameter);
 
@@ -261,54 +298,9 @@ size_t ZSTD_buildSeqStore_gpu(ZSTD_CCtx* zc, void const* src, const size_t srcSi
     ht1 = gpuHostProfOn() ? gpuHostNowW() : 0;   /* G20 */
     if (gpuHostProfOn()) g_hp[1] += ht1 - ht0;
 
-    /* Convert (position, offset, matchLength) to SeqDef format and write to
-     * the sequence store. Each sequence owns the literals before its match
-     * (litLength = position - previousEnd), and the block's tail is one last
-     * literal run. */
-    ZSTD_resetSeqStore(&zc->seqStore);
-
-    /* G48 : track the repeat offsets exactly like the decoder. This must come
-     * before the no-match return : the entropy stage swaps nextCBlock in for
-     * every compressed block, so leaving nextCBlock->rep unset there would
-     * hand stale offsets to the following block. */
-    ZSTD_memcpy(zc->blockState.nextCBlock->rep, zc->blockState.prevCBlock->rep,
-                sizeof(zc->blockState.nextCBlock->rep));
-
-    /* Handle the no-match case: store all data as literals. */
-    if (nbSeq == 0)
-    {
-        ZSTD_storeLastLiterals_gpu(&zc->seqStore, (const BYTE*) src, srcSize);
-        gpuHostProfEnd(ht0, ht1);
-        free(seqs);
-        return ZSTDbss_compress;
-    }
-
-    {
-        size_t prevEnd = 0;
-        const BYTE* const srcB = (const BYTE*) src;
-        U32* const nextRep = zc->blockState.nextCBlock->rep;
-        for (i = 0; i < nbSeq; i++)
-        {
-            size_t const pos = seqs[i].position;
-            size_t const litLength = pos - prevEnd;
-            U32 const ll0 = (litLength == 0);
-            /* The GPU stores the raw offset (distance). */
-            U32 const offBase = ZSTD_finalizeOffBase_gpu(seqs[i].offset, nextRep, ll0);
-            ZSTD_updateRep(nextRep, offBase, ll0);
-            /* G49 : the CPU match finders' own store : copies the (mostly
-             * short) literal runs 16 bytes at a time, and handles the lengths
-             * that do not fit in 16 bits. */
-            ZSTD_storeSeq(&zc->seqStore, litLength, srcB + prevEnd, srcB + srcSize,
-                          offBase, seqs[i].matchLength);
-            prevEnd = pos + seqs[i].matchLength;
-        }
-        /* Trailing literals. */
-        {
-            size_t const lastLLSize = srcSize - prevEnd;
-            ZSTD_storeLastLiterals_gpu(&zc->seqStore, srcB + prevEnd, lastLLSize);
-        }
-    }
-
+    ZSTD_gpuConvertSequences(&zc->seqStore,
+                             zc->blockState.prevCBlock->rep, zc->blockState.nextCBlock->rep,
+                             seqs, nbSeq, src, srcSize);
     gpuHostProfEnd(ht0, ht1);
 
     free(seqs);

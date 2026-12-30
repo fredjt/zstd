@@ -32,6 +32,8 @@
 #include "zstd_compress_superblock.h"
 #include  "../common/bits.h"      /* ZSTD_highbit32, ZSTD_rotateRight_U64 */
 #ifdef ZSTD_CUDA
+#include "../common/pool.h"       /* G50 : host encoder threads */
+#include "../common/threading.h"
 #include "zstd_cuda_matchfinder.h"
 #include "zstd_gpu_mf_remote.h"   /* G43 phase 2b : remote (daemon-hosted) match finder gate */
 /* One --gpu fallback warning per process, shared by every warn site : the
@@ -41,6 +43,10 @@ static int g_gpuMfWarned = 0;
 /* G44 : one-time "LZDM has no GPU path" notice, same one-per-process budget
  * style as g_gpuMfWarned above. */
 static int g_gpuLdmWarned = 0;
+#ifdef ZSTD_MULTITHREAD
+/* G50 : multithreaded host encoder for the GPU chunk pipeline (see below). */
+static void ZSTD_gpuEnc_free(void* gpuEnc);
+#endif
 #endif
 
 /* ***************************************************************
@@ -207,6 +213,10 @@ static void ZSTD_freeCCtxContent(ZSTD_CCtx* cctx)
         ZSTD_freeGpuMatchFinder((ZSTD_GpuMatchFinder*) cctx->gpuMF);
         cctx->gpuMF = NULL;
     }
+#ifdef ZSTD_MULTITHREAD
+    ZSTD_gpuEnc_free(cctx->gpuEnc);
+    cctx->gpuEnc = NULL;
+#endif
 #endif
     ZSTD_clearAllDicts(cctx);
     ZSTD_cwksp_free(&cctx->workspace, cctx->customMem);
@@ -674,7 +684,7 @@ ZSTD_bounds ZSTD_cParam_getBounds(ZSTD_cParameter param)
 
     case ZSTD_c_gpuMatchFinder:
         bounds.lowerBound = 0;
-        bounds.upperBound = 1;
+        bounds.upperBound = 64;   /* host encoder threads (G50) */
         return bounds;
 
     default:
@@ -1066,8 +1076,9 @@ size_t ZSTD_CCtxParams_setParameter(ZSTD_CCtx_params* CCtxParams,
         return CCtxParams->searchForExternalRepcodes;
 
     case ZSTD_c_gpuMatchFinder:
-        CCtxParams->gpuMatchFinder = (value != 0);
-        return CCtxParams->gpuMatchFinder;
+        BOUNDCHECK(ZSTD_c_gpuMatchFinder, value);
+        CCtxParams->gpuMatchFinder = value;
+        return (size_t)CCtxParams->gpuMatchFinder;
 
     default: RETURN_ERROR(parameter_unsupported, "unknown parameter");
     }
@@ -3396,6 +3407,25 @@ void ZSTD_gpuMf_primeDictForFrame(ZSTD_CCtx* zc)
 }
 
 static int ZSTD_gpuRuntimeFailed = 0;
+
+/* The GPU path failed at runtime (e.g. the binary carries no kernel image for
+ * this GPU's architecture). Warn once and drop the GPU match finder : the CPU
+ * match finder takes this block and all following ones, so the frame stays
+ * valid and compressed. The match finder must not be asked again after an
+ * error : its block counter has moved on, and it would return the sequences of
+ * a later block. */
+static void ZSTD_gpuRuntimeFallback(ZSTD_CCtx* zc, size_t err)
+{
+    static int gpuRuntimeWarned = 0;
+    if (!gpuRuntimeWarned) {
+        fprintf(stderr, "zstd: GPU match finding failed (%s); falling back to the CPU match finder.\n",
+                ZSTD_getErrorName(err));
+        gpuRuntimeWarned = 1;
+    }
+    ZSTD_freeGpuMatchFinder((ZSTD_GpuMatchFinder*)zc->gpuMF);
+    zc->gpuMF = NULL;
+    ZSTD_gpuRuntimeFailed = 1;
+}
 #endif
 
 static size_t ZSTD_buildSeqStore(ZSTD_CCtx* zc, const void* src, size_t srcSize)
@@ -3427,21 +3457,7 @@ static size_t ZSTD_buildSeqStore(ZSTD_CCtx* zc, const void* src, size_t srcSize)
         size_t const gpuNbSeq =
             (ZSTD_gpuMf_primeDictForFrame(zc), ZSTD_buildSeqStore_gpu(zc, src, srcSize));
         if (!ZSTD_isError(gpuNbSeq)) return gpuNbSeq;
-        /* The GPU path failed at runtime (e.g. the binary carries no kernel
-         * image for this GPU's architecture). Warn once, drop the GPU match
-         * finder, and fall back to the CPU match finder for this block and
-         * all following blocks : the frame must stay valid and compressed. */
-        {
-            static int gpuRuntimeWarned = 0;
-            if (!gpuRuntimeWarned) {
-                fprintf(stderr, "zstd: GPU match finding failed (%s); falling back to the CPU match finder.\n",
-                        ZSTD_getErrorName(gpuNbSeq));
-                gpuRuntimeWarned = 1;
-            }
-            ZSTD_freeGpuMatchFinder((ZSTD_GpuMatchFinder*)zc->gpuMF);
-            zc->gpuMF = NULL;
-            ZSTD_gpuRuntimeFailed = 1;
-        }
+        ZSTD_gpuRuntimeFallback(zc, gpuNbSeq);
     }
 #endif
     /* Assert that we have correctly flushed the ctx params into the ms's copy */
@@ -4792,6 +4808,324 @@ size_t ZSTD_CCtx_setGpuNextInput(ZSTD_CCtx* zc,
     return 0;
 }
 
+#if defined(ZSTD_CUDA) && defined(ZSTD_MULTITHREAD)
+/* ======================================================================== */
+/* G50 : multithreaded host encoder for the GPU chunk pipeline               */
+/* ======================================================================== */
+/* One GPU context feeds one thread (the caller), which fetches each block's
+ * sequences in order and groups ZSTD_GPU_ENC_JOB_BLOCKS blocks into a job. A
+ * worker turns the job into finished blocks (seqStore, entropy stage, block
+ * headers) in the job's own buffer; the caller appends them in order.
+ *
+ * Blocks depend on their predecessor through the repeat offsets and the
+ * entropy tables. As in zstdmt, a job starts without either (no table to
+ * repeat, unknown offsets), except a chunk's first job, which continues from
+ * the CCtx. The last job's state goes back to the CCtx, so the next chunk - or
+ * the CPU match finder, if the GPU fails - carries on from a valid state.
+ * The job layout does not depend on the number of threads, nor does the
+ * output. Small jobs keep the wait at the end of a chunk short, and cost
+ * almost no ratio : 128 KB blocks rarely reuse the previous block's tables. */
+#ifndef ZSTD_GPU_ENC_JOB_BLOCKS
+#  define ZSTD_GPU_ENC_JOB_BLOCKS 2
+#endif
+#define ZSTD_GPU_ENC_MAX_NBSEQ (ZSTD_BLOCKSIZE_MAX / 4)
+
+struct ZSTD_GpuEncoder_s;
+typedef struct {
+    struct ZSTD_GpuEncoder_s* enc;
+    /* input, written by the caller before the job is posted */
+    const ZSTD_CCtx_params* params;
+    const BYTE* src;
+    size_t srcSize;
+    unsigned nbBlocks;
+    int firstBlockOfFrame;
+    int lastJobOfFrame;
+    size_t nbSeq[ZSTD_GPU_ENC_JOB_BLOCKS];
+    ZSTD_GpuSequence* seqs;      /* [JOB_BLOCKS][MAX_NBSEQ] */
+    /* worker state */
+    ZSTD_blockState_t bs;        /* only prevCBlock / nextCBlock are used */
+    ZSTD_compressedBlockState_t cblocks[2];
+    SeqStore_t seqStore;
+    void* wksp;
+    /* output */
+    BYTE* dst;
+    size_t dstCapacity;
+    size_t cSize;                /* or an error code */
+    int done;                    /* protected by enc->mutex */
+} ZSTD_GpuEncJob;
+
+typedef struct ZSTD_GpuEncoder_s {
+    unsigned nbThreads;
+    unsigned nbJobs;             /* ring size */
+    int bmi2;
+    int syncInit;                /* mutex and cond are initialized */
+    /* frame checksum of the current chunk, run as a job of its own */
+    XXH64_state_t* xxhState;
+    const void* xxhSrc;
+    size_t xxhSize;
+    int xxhDone;                 /* protected by mutex */
+    POOL_ctx* pool;
+    ZSTD_GpuEncJob* jobs;
+    ZSTD_pthread_mutex_t mutex;
+    ZSTD_pthread_cond_t cond;
+} ZSTD_GpuEncoder;
+
+static void ZSTD_gpuEnc_free(void* gpuEnc)
+{
+    ZSTD_GpuEncoder* const enc = (ZSTD_GpuEncoder*)gpuEnc;
+    unsigned u;
+    if (enc == NULL) return;
+    POOL_free(enc->pool);   /* joins the threads */
+    if (enc->jobs) {
+        for (u = 0; u < enc->nbJobs; u++) {
+            ZSTD_GpuEncJob* const job = &enc->jobs[u];
+            free(job->seqs);
+            free(job->seqStore.sequencesStart);
+            free(job->seqStore.litStart);
+            free(job->seqStore.llCode);
+            free(job->wksp);
+            free(job->dst);
+        }
+        free(enc->jobs);
+    }
+    if (enc->syncInit) {
+        ZSTD_pthread_mutex_destroy(&enc->mutex);
+        ZSTD_pthread_cond_destroy(&enc->cond);
+    }
+    free(enc);
+}
+
+static ZSTD_GpuEncoder* ZSTD_gpuEnc_create(unsigned nbThreads)
+{
+    ZSTD_GpuEncoder* const enc = (ZSTD_GpuEncoder*)calloc(1, sizeof(*enc));
+    unsigned u;
+    if (enc == NULL) return NULL;
+    enc->nbThreads = nbThreads;
+    enc->nbJobs = nbThreads + 2;   /* one being filled, one waiting to be flushed */
+    if (ZSTD_pthread_mutex_init(&enc->mutex, NULL)) { free(enc); return NULL; }
+    if (ZSTD_pthread_cond_init(&enc->cond, NULL)) {
+        ZSTD_pthread_mutex_destroy(&enc->mutex);
+        free(enc);
+        return NULL;
+    }
+    enc->syncInit = 1;
+    enc->jobs = (ZSTD_GpuEncJob*)calloc(enc->nbJobs, sizeof(*enc->jobs));
+    if (enc->jobs == NULL) goto _failed;
+    for (u = 0; u < enc->nbJobs; u++) {
+        ZSTD_GpuEncJob* const job = &enc->jobs[u];
+        SeqStore_t* const ss = &job->seqStore;
+        job->enc = enc;
+        job->seqs = (ZSTD_GpuSequence*)malloc(
+                (size_t)ZSTD_GPU_ENC_JOB_BLOCKS * ZSTD_GPU_ENC_MAX_NBSEQ * sizeof(ZSTD_GpuSequence));
+        ss->sequencesStart = (SeqDef*)malloc(ZSTD_GPU_ENC_MAX_NBSEQ * sizeof(SeqDef));
+        ss->litStart = (BYTE*)malloc(ZSTD_BLOCKSIZE_MAX + WILDCOPY_OVERLENGTH);
+        ss->llCode = (BYTE*)malloc(3 * ZSTD_GPU_ENC_MAX_NBSEQ);
+        job->wksp = malloc(TMP_WORKSPACE_SIZE);
+        job->dstCapacity = ZSTD_compressBound((size_t)ZSTD_GPU_ENC_JOB_BLOCKS * ZSTD_BLOCKSIZE_MAX);
+        job->dst = (BYTE*)malloc(job->dstCapacity);
+        if (!job->seqs || !ss->sequencesStart || !ss->litStart || !ss->llCode || !job->wksp || !job->dst)
+            goto _failed;
+        ss->mlCode = ss->llCode + ZSTD_GPU_ENC_MAX_NBSEQ;
+        ss->ofCode = ss->mlCode + ZSTD_GPU_ENC_MAX_NBSEQ;
+        ss->maxNbSeq = ZSTD_GPU_ENC_MAX_NBSEQ;
+        ss->maxNbLit = ZSTD_BLOCKSIZE_MAX;
+    }
+    enc->pool = POOL_create(nbThreads, enc->nbJobs + 1);   /* + the checksum */
+    if (enc->pool == NULL) goto _failed;
+    return enc;
+_failed:
+    ZSTD_gpuEnc_free(enc);
+    return NULL;
+}
+
+/* The encoding half of ZSTD_compressBlock_internal(), on the job's own state.
+ * Writes the block with its header; returns its size, or an error code. */
+static size_t ZSTD_gpuEnc_encodeBlock(ZSTD_GpuEncJob* job, unsigned blockNb,
+                                      BYTE* dst, size_t dstCapacity,
+                                      const BYTE* src, size_t srcSize, U32 lastBlock)
+{
+    const U32 rleMaxLength = 25;   /* same estimate as ZSTD_compressBlock_internal() */
+    ZSTD_blockState_t* const bs = &job->bs;
+    size_t cSize;
+    RETURN_ERROR_IF(dstCapacity < ZSTD_blockHeaderSize + MIN_CBLOCK_SIZE + 1, dstSize_tooSmall, "");
+    ZSTD_gpuConvertSequences(&job->seqStore, bs->prevCBlock->rep, bs->nextCBlock->rep,
+                             job->seqs + (size_t)blockNb * ZSTD_GPU_ENC_MAX_NBSEQ, job->nbSeq[blockNb],
+                             src, srcSize);
+    cSize = ZSTD_entropyCompressSeqStore(&job->seqStore,
+                &bs->prevCBlock->entropy, &bs->nextCBlock->entropy,
+                job->params,
+                dst + ZSTD_blockHeaderSize, dstCapacity - ZSTD_blockHeaderSize,
+                srcSize,
+                job->wksp, TMP_WORKSPACE_SIZE, job->enc->bmi2);
+    FORWARD_IF_ERROR(cSize, "ZSTD_entropyCompressSeqStore failed");
+    if (!(job->firstBlockOfFrame && blockNb == 0)   /* no RLE there : see ZSTD_compressBlock_internal() */
+        && cSize < rleMaxLength && ZSTD_isRLE(src, srcSize)) {
+        cSize = 1;
+        dst[ZSTD_blockHeaderSize] = src[0];
+    }
+    if (cSize > 1) ZSTD_blockState_confirmRepcodesAndEntropyTables(bs);
+    if (bs->prevCBlock->entropy.fse.offcode_repeatMode == FSE_repeat_valid)
+        bs->prevCBlock->entropy.fse.offcode_repeatMode = FSE_repeat_check;
+
+    if (cSize == 0) return ZSTD_noCompressBlock(dst, dstCapacity, src, srcSize, lastBlock);
+    MEM_writeLE24(dst, cSize == 1 ?
+                  lastBlock + (((U32)bt_rle)<<1) + (U32)(srcSize << 3) :
+                  lastBlock + (((U32)bt_compressed)<<1) + (U32)(cSize << 3));
+    return cSize + ZSTD_blockHeaderSize;
+}
+
+/* POOL_function */
+static void ZSTD_gpuEnc_runJob(void* opaque)
+{
+    ZSTD_GpuEncJob* const job = (ZSTD_GpuEncJob*)opaque;
+    size_t written = 0;
+    unsigned b;
+    for (b = 0; b < job->nbBlocks; b++) {
+        size_t const start = (size_t)b * ZSTD_BLOCKSIZE_MAX;
+        size_t const blockSize = MIN(job->srcSize - start, ZSTD_BLOCKSIZE_MAX);
+        U32 const lastBlock = job->lastJobOfFrame && (b + 1 == job->nbBlocks);
+        size_t const cSize = ZSTD_gpuEnc_encodeBlock(job, b,
+                                job->dst + written, job->dstCapacity - written,
+                                job->src + start, blockSize, lastBlock);
+        if (ZSTD_isError(cSize)) { written = cSize; break; }
+        written += cSize;
+    }
+    ZSTD_pthread_mutex_lock(&job->enc->mutex);
+    job->cSize = written;
+    job->done = 1;
+    ZSTD_pthread_cond_signal(&job->enc->cond);   /* only the caller waits */
+    ZSTD_pthread_mutex_unlock(&job->enc->mutex);
+}
+
+/* POOL_function */
+static void ZSTD_gpuEnc_runChecksum(void* opaque)
+{
+    ZSTD_GpuEncoder* const enc = (ZSTD_GpuEncoder*)opaque;
+    XXH64_update(enc->xxhState, enc->xxhSrc, enc->xxhSize);
+    ZSTD_pthread_mutex_lock(&enc->mutex);
+    enc->xxhDone = 1;
+    ZSTD_pthread_cond_signal(&enc->cond);
+    ZSTD_pthread_mutex_unlock(&enc->mutex);
+}
+
+/* Compress the blocks of [src, src + srcSize) with the encoder threads.
+ * @return : bytes written to @dst, or an error code.
+ * *consumed : input covered by the output. Less than @srcSize when the threads
+ *   cannot be created (0) or when the GPU fails (the match finder is dropped
+ *   then) : the caller compresses the rest on the regular path.
+ * *checksumPending : when set, the frame checksum of the whole chunk is
+ *   computed here too, and the flag cleared. */
+static size_t ZSTD_gpuEnc_compressChunk(ZSTD_CCtx* cctx,
+                                        BYTE* dst, size_t dstCapacity,
+                                        const BYTE* src, size_t srcSize,
+                                        U32 lastFrameChunk, size_t* consumed,
+                                        int* checksumPending)
+{
+    unsigned const nbThreads = (unsigned)cctx->appliedParams.gpuMatchFinder;
+    U32 const maxDist = (U32)1 << cctx->appliedParams.cParams.windowLog;
+    ZSTD_MatchState_t* const ms = &cctx->blockState.matchState;
+    ZSTD_GpuEncoder* enc = (ZSTD_GpuEncoder*)cctx->gpuEnc;
+    size_t written = 0, pos = 0, err = 0;
+    unsigned posted = 0, flushed = 0;
+    int gpuFailed = 0;
+
+    *consumed = 0;
+    if (enc && enc->nbThreads != nbThreads) {
+        ZSTD_gpuEnc_free(enc);
+        cctx->gpuEnc = enc = NULL;
+    }
+    if (enc == NULL) {
+        cctx->gpuEnc = enc = ZSTD_gpuEnc_create(nbThreads);
+        if (enc == NULL) return 0;
+    }
+    enc->bmi2 = ZSTD_CCtx_get_bmi2(cctx);
+
+    /* The checksum would otherwise hold up the GPU's feed at every chunk. */
+    enc->xxhDone = 1;
+    if (*checksumPending) {
+        enc->xxhState = &cctx->xxhState;
+        enc->xxhSrc = src;
+        enc->xxhSize = srcSize;
+        enc->xxhDone = 0;
+        *checksumPending = 0;
+        POOL_add(enc->pool, ZSTD_gpuEnc_runChecksum, enc);
+    }
+
+    for (;;) {
+        int const morePosts = (pos < srcSize) && !gpuFailed && !err;
+        if (!morePosts && flushed == posted) break;
+
+        /* Flush the oldest job when the ring is full or nothing is left to post.
+         * After an error, keep waiting : the workers still use our buffers. */
+        if (!morePosts || posted - flushed == enc->nbJobs) {
+            ZSTD_GpuEncJob* const job = &enc->jobs[flushed % enc->nbJobs];
+            ZSTD_pthread_mutex_lock(&enc->mutex);
+            while (!job->done) ZSTD_pthread_cond_wait(&enc->cond, &enc->mutex);
+            ZSTD_pthread_mutex_unlock(&enc->mutex);
+            flushed++;
+            if (err) continue;
+            if (ZSTD_isError(job->cSize)) { err = job->cSize; continue; }
+            if (job->cSize > dstCapacity - written) { err = ERROR(dstSize_tooSmall); continue; }
+            ZSTD_memcpy(dst + written, job->dst, job->cSize);
+            written += job->cSize;
+            *consumed += job->srcSize;
+            if (flushed == posted && !morePosts)   /* the last job : hand its state back */
+                ZSTD_memcpy(cctx->blockState.prevCBlock, job->bs.prevCBlock, sizeof(*job->bs.prevCBlock));
+            continue;
+        }
+
+        /* Fill the next job with the GPU's sequences, and post it. */
+        {
+            ZSTD_GpuEncJob* const job = &enc->jobs[posted % enc->nbJobs];
+            job->params = &cctx->appliedParams;
+            job->src = src + pos;
+            job->srcSize = 0;
+            job->nbBlocks = 0;
+            job->firstBlockOfFrame = (posted == 0) && cctx->isFirstBlock;
+            job->done = 0;
+            job->bs.prevCBlock = &job->cblocks[0];
+            job->bs.nextCBlock = &job->cblocks[1];
+            if (posted == 0) {
+                ZSTD_memcpy(job->bs.prevCBlock, cctx->blockState.prevCBlock, sizeof(*job->bs.prevCBlock));
+            } else {
+                ZSTD_reset_compressedBlockState(job->bs.prevCBlock);
+                ZSTD_memset(job->bs.prevCBlock->rep, 0, sizeof(job->bs.prevCBlock->rep));   /* unknown */
+            }
+            while (job->nbBlocks < ZSTD_GPU_ENC_JOB_BLOCKS && pos < srcSize) {
+                size_t const blockSize = MIN(srcSize - pos, ZSTD_BLOCKSIZE_MAX);
+                const BYTE* const ip = src + pos;
+                size_t const nbSeq = ZSTD_gpuChunk_processBlock((ZSTD_GpuMatchFinder*)cctx->gpuMF,
+                                        job->seqs + (size_t)job->nbBlocks * ZSTD_GPU_ENC_MAX_NBSEQ,
+                                        ZSTD_GPU_ENC_MAX_NBSEQ);
+                if (ZSTD_isError(nbSeq)) {
+                    ZSTD_gpuRuntimeFallback(cctx, nbSeq);
+                    gpuFailed = 1;
+                    break;
+                }
+                /* Same window upkeep as the regular block loop. */
+                ZSTD_overflowCorrectIfNeeded(ms, &cctx->workspace, &cctx->appliedParams, ip, ip + blockSize);
+                ZSTD_checkDictValidity(&ms->window, ip + blockSize, maxDist, &ms->loadedDictEnd, &ms->dictMatchState);
+                ZSTD_window_enforceMaxDist(&ms->window, ip, maxDist, &ms->loadedDictEnd, &ms->dictMatchState);
+                if (ms->nextToUpdate < ms->window.lowLimit) ms->nextToUpdate = ms->window.lowLimit;
+                job->nbSeq[job->nbBlocks++] = nbSeq;
+                job->srcSize += blockSize;
+                pos += blockSize;
+            }
+            if (job->nbBlocks == 0) continue;   /* GPU failure on a job's first block */
+            job->lastJobOfFrame = lastFrameChunk && (pos == srcSize);
+            posted++;
+            POOL_add(enc->pool, ZSTD_gpuEnc_runJob, job);
+        }
+    }
+    ZSTD_pthread_mutex_lock(&enc->mutex);
+    while (!enc->xxhDone) ZSTD_pthread_cond_wait(&enc->cond, &enc->mutex);
+    ZSTD_pthread_mutex_unlock(&enc->mutex);
+    if (err) return err;
+    if (*consumed) cctx->isFirstBlock = 0;
+    return written;
+}
+#endif   /* ZSTD_CUDA && ZSTD_MULTITHREAD */
+
 /*! ZSTD_compress_frameChunk() :
 *   Compress a chunk of data into one or multiple blocks.
 *   All blocks will be terminated, all input will be consumed.
@@ -4813,6 +5147,7 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
      * warning from the make build's DEBUGFLAGS would otherwise fire on the
      * mid-function declaration, fatally under -Werror. */
     int gpuChunk = 0;
+    int checksumPending = cctx->appliedParams.fParams.checksumFlag && srcSize;
 #endif
     BYTE* const ostart = (BYTE*)dst;
     BYTE* op = ostart;
@@ -4822,8 +5157,10 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
     assert(cctx->appliedParams.cParams.windowLog <= ZSTD_WINDOWLOG_MAX);
 
     DEBUGLOG(5, "ZSTD_compress_frameChunk (srcSize=%u, blockSizeMax=%u)", (unsigned)srcSize, (unsigned)blockSizeMax);
+#ifndef ZSTD_CUDA   /* else : below, once the encoding path is known */
     if (cctx->appliedParams.fParams.checksumFlag && srcSize)
         XXH64_update(&cctx->xxhState, src, srcSize);
+#endif
 
     /* G19 : host-side chunk pipeline. The GPU match finder stages a look-ahead
      * of blocks (up to 2*B) so the GPU batch pipeline runs ahead of the host
@@ -4881,6 +5218,28 @@ static size_t ZSTD_compress_frameChunk(ZSTD_CCtx* cctx,
     } else if (cctx->gpuMF) {
         ((ZSTD_GpuMatchFinder*)cctx->gpuMF)->chunkMode = 0;
     }
+#ifdef ZSTD_MULTITHREAD
+    /* G50 : hand the encoding to the host threads. An input of one job at most
+     * has nothing to parallelize. Whatever is left (thread creation or GPU
+     * failure) goes through the regular loop below. */
+    if (gpuChunk
+     && cctx->appliedParams.gpuMatchFinder > 1
+     && ((ZSTD_GpuMatchFinder*)cctx->gpuMF)->chunkMode
+     && !cctx->seqCollector.collectSequences
+     && remaining > (size_t)ZSTD_GPU_ENC_JOB_BLOCKS * ZSTD_BLOCKSIZE_MAX) {
+        size_t consumed = 0;
+        size_t const cSize = ZSTD_gpuEnc_compressChunk(cctx, op, dstCapacity, ip, remaining,
+                                                       lastFrameChunk, &consumed, &checksumPending);
+        FORWARD_IF_ERROR(cSize, "multithreaded GPU chunk encoding failed");
+        ip += consumed;
+        remaining -= consumed;
+        op += cSize;
+        dstCapacity -= cSize;
+        savings += (S64)consumed - (S64)cSize;
+    }
+#endif
+    if (checksumPending)
+        XXH64_update(&cctx->xxhState, src, srcSize);
 #endif
 
     while (remaining) {
