@@ -1708,5 +1708,6 @@ what this design allows. The search's scattered stores are still the 3060's larg
 With the daemon running, 256 MB take ~0.18 s at levels 1-5, about half of before and of
 a run without it. Its frames are now those of a local run with ZSTD_GPU_CPU_START=0.
 Fixes minutes-long runs at -T1 with little device memory. Numbers in
-`doc/perf_results.md` (G62). To do : the checks on the 5070 Ti. Next candidates : clients reading their input straight into the shared
-buffers (one copy less), and starting the daemon on demand.
+`doc/perf_results.md` (G62). Tested on the 3070 and 3060 only, from now on. Next
+candidates : clients reading their input straight into the shared buffers (one copy
+less), and starting the daemon on demand.
