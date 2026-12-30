@@ -1696,3 +1696,9 @@ Up to 7% less wall time on the 3070, nothing on the 3060 (GPU-bound), same size.
 hangs and crashes after Ctrl-C, and corrupt frames when the announced input does not come
 (library only). Numbers in `doc/perf_results.md` (G60). Next candidates : the same pauses
 between the CPU start's chunks, search and scatter for the 3060, and entropy coding.
+
+## G61 (2026-12-30) : the search updates the table - DONE, positive
+
+2-5% less wall time on the 3060, up to 7% on the 3070, same frames. Numbers in
+`doc/perf_results.md` (G61), with five ideas that did not work : the kernels are close to
+what this design allows. The search's scattered stores are still the 3060's largest cost.

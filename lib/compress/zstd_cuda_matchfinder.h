@@ -191,14 +191,13 @@ struct ZSTD_GpuMatchFinder_s {
      * is gone. Per-buffer capacity is unchanged by the G26 deepening (the
      * shift logic bounds usage at windowSize + 2*B*BLOCKSIZE at any depth). */
     unsigned*      d_table;           /**< persistent fingerprint -> latest pos+1 */
-    unsigned*      d_keyA;            /**< radix ping-pong pair (G27). One of them ends up with the row array,
-                                       *   grouped by hash, each row in position order (which one depends on
-                                       *   the number of passes; the driver tracks it in sortedRow). G55 :
-                                       *   (upper hash bits << ZSTD_GPU_POSBITS) | index in the batch.
-                                       *   d_keyA is then the greedy's scratch space. */
+    unsigned*      d_tableNew;        /**< G61 : the next batch's, written by the search; they are swapped after it */
+    unsigned*      d_hash;            /**< the hashes in position order (gpuFillHist), the sort's input. The passes then go
+                                       *   back and forth between it and d_keyB (G61), and one of them ends up with the
+                                       *   rows, grouped by hash, each in position order; the driver tracks which one in
+                                       *   sortedRow. G55 : (upper hash bits << ZSTD_GPU_POSBITS) | index in the batch.
+                                       *   d_hash is then the greedy's scratch space. */
     unsigned*      d_keyB;
-    unsigned*      d_hash;            /**< hashes : in position order (gpuFillHist, for the sort), then in row order
-                                       *   (gpuSearch, for gpuInsert) */
     /* d_blockHist/d_blockStartLocal are the radix's per-CUDA-block digit scratch
      * [nBlocksMax][maxBins], d_groupTotal/d_groupPrefix the per-group scans,
      * d_digitTotal/d_digitStart the digit scans. */
@@ -235,7 +234,7 @@ struct ZSTD_GpuMatchFinder_s {
     /* G17 per-phase profiling (ZSTD_GPU_PROFILE=1). Eight phases :
      * 0 H2D, 1 fillHist, 2 radix, 3 slot (G28 fused recordSlot into the
      * last radix pass, so phase 3 records nothing and prints 0), 4 search,
-     * 5 insert, 6 greedy, 7 D2H. Times accumulate in ms. The events are per
+     * 5 insert (idem, in the search since G61), 6 greedy, 7 D2H. Times accumulate in ms. The events are per
      * slot (G20.0 double-buffered, G26 per depth slot) : with the chunk
      * pipeline the next batch is submitted before the previous batch's
      * events are read, so a single set would be overwritten. At most
@@ -254,7 +253,6 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned    profMask[ZSTD_GPU_DEPTH];
 #else
     void* d_window[ZSTD_GPU_DEPTH];
-    void* d_keyA;
     void* d_keyB;
     void* d_hash;
     void* d_blockHist;

@@ -26,8 +26,8 @@
  *                    order) -> stable LSD radix over the hash bits (rows
  *                    grouped, each row in position order - G27) -> search
  *                    (the best of the closest in-batch row predecessors and
- *                    the pre-batch table entry - G54) -> greedy -> insert
- *                    (atomicMax table update for the next batch).
+ *                    the pre-batch table entry - G54; it also updates
+ *                    the table for the next batch - G61) -> greedy.
  *                    The radix is stable and its input is position-ordered,
  *                    so the rows - and the compressed output - are
  *                    deterministic across runs (G27).
@@ -90,7 +90,7 @@
  * the same factor, which is most of the radix's ScanL1 cost; the key
  * scatter traffic is unchanged. The sort RESULT is bit-identical : the
  * fat block's rank simply counts its whole 1024-position span, and the
- * scans prefix over the coarser partition. search/insert keep the 1:1
+ * scans prefix over the coarser partition. the search keeps the 1:1
  * grid (they are not histogram-bound). */
 #define ZSTD_GPU_RADIX_E        8u
 #define ZSTD_GPU_RADIX_POS      (ZSTD_GPU_THREADS * ZSTD_GPU_RADIX_E)  /* 1024 */
@@ -213,6 +213,19 @@ __device__ void gpuBatchLocate(const unsigned* d_blockMeta, unsigned B, unsigned
     }
 }
 
+/* G61 : the same, for positions in increasing order (in the search, where they are not,
+ * it is no faster). Normally all blocks before this one are full. */
+__device__ __forceinline__ void gpuBatchLocateFast(const unsigned* d_blockMeta, unsigned B, unsigned t,
+                                                   unsigned& i, unsigned& a, unsigned& pib)
+{
+    i = t / (ZSTD_GPU_BLOCKSIZE - 7u);
+    if (i >= B) i = B - 1u;
+    pib = t - i * (ZSTD_GPU_BLOCKSIZE - 7u);
+    a = d_blockMeta[i*2] + pib;
+    if (d_blockMeta[i*2] - d_blockMeta[0] == i * ZSTD_GPU_BLOCKSIZE && pib + 7u < d_blockMeta[i*2 + 1]) return;
+    gpuBatchLocate(d_blockMeta, B, t, i, a, pib);
+}
+
 /* ======================================================================== */
 /* Kernels                                                                   */
 /* ======================================================================== */
@@ -221,7 +234,7 @@ __device__ void gpuBatchLocate(const unsigned* d_blockMeta, unsigned B, unsigned
  * the radix needs no row starts). One thread per valid position : computes
  * the fingerprint once and writes it to d_hash, in position order (thread t
  * writes d_hash[t]) - the stable radix's position-ordered input, and the
- * insert's cache. */
+ * insert's cache (until G61). */
 __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned winBase,
                             const unsigned* __restrict__ d_blockMeta, unsigned B,
                             unsigned hashLog, unsigned mls,
@@ -259,7 +272,7 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
         unsigned const t = tFirst + s * blockDim.x;
         if (t < totalPos) {
             unsigned i, a, pib;
-            gpuBatchLocate(s_meta, B, t, i, a, pib);
+            gpuBatchLocateFast(s_meta, B, t, i, a, pib);
             unsigned const h = gpuHash(d_window + (a - winBase), hashLog, mls);
             d_hash[t] = h;
             /* G29 : digit 0 of the hash is its low passBits[0] bits - counted
@@ -326,11 +339,10 @@ __global__ void gpuFillHist(const unsigned char* __restrict__ d_window, unsigned
 /*   4. G55 : no permutations any more (G31 : each pass recorded its own, for  */
 /*      the search to find a position's row). The search runs in row order.    */
 /*                                                                          */
-/* The ping-pong is seeded so d_hash is never a scatter target (the         */
-/* insert reads it) ; which of d_keyA/d_keyB holds the sorted rows depends   */
-/* on the pass-count parity and is tracked dynamically (sortedRow = cur).    */
-/* Batches never overlap on the compute stream, so reusing d_keyA/d_keyB     */
-/* across batches is safe.                                                   */
+/* The passes go back and forth between d_hash and d_keyB (G61 : nothing      */
+/* needs the hashes after the first one); which of them holds the sorted     */
+/* rows depends on the number of passes (sortedRow = cur). Batches never     */
+/* overlap on the compute stream, so both can be reused.                     */
 /* ======================================================================== */
 
 /* Per-CUDA-block histogram of the current digit (G30 : digitBits bits,
@@ -399,12 +411,20 @@ __global__ void gpuRadixScanL2(const unsigned* __restrict__ d_groupTotal,
     unsigned total = 0;
     for (unsigned g = 0; g < nGroups; g++) total += d_groupTotal[g * bins + d];
     d_digitTotal[d] = total;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        d_digitStart[0] = 0;
-        for (unsigned i = 1; i < bins; i++) d_digitStart[i] = d_digitStart[i-1] + d_digitTotal[i-1];
+    {   /* G61 : exclusive prefix, by rows of 32 digits */
+        __shared__ unsigned s_row[ZSTD_GPU_MAX_BINS / 32u];
+        unsigned const lane = d & 31u, row = d >> 5;
+        unsigned sum = total;
+        for (unsigned o = 1u; o < 32u; o *= 2u) {
+            unsigned const up = __shfl_up_sync(0xFFFFFFFFu, sum, o);
+            if (lane >= o) sum += up;
+        }
+        if (lane == 31u || d == bins - 1u) s_row[row] = sum;
+        __syncthreads();
+        sum -= total;
+        for (unsigned q = 0; q < row; q++) sum += s_row[q];
+        d_digitStart[d] = sum;
     }
-    __syncthreads();
     {
         /* Prefix over the per-group totals for this digit : group g starts at
          * the sum of the digit's counts in all earlier groups. */
@@ -610,23 +630,27 @@ __global__ void gpuRadixScatter(const K* __restrict__ d_keys,
  *
  * Result : d_cand[block][position in block] = offset and measured lengths (see
  * ZSTD_GPU_CAND_FWD), 0 without a candidate; the number of candidates per block,
- * reduced per CUDA block (G18.4); and the hashes in row order, for the insert. */
+ * reduced per CUDA block (G18.4).
+ *
+ * G61 : it also updates the table for the next batch, with the last element of each row :
+ * one plain store per distinct hash, at increasing addresses. That was a kernel of its
+ * own (gpuInsert), which had to read the rows and their hashes again. */
 __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned winBase,
                           const unsigned* __restrict__ d_blockMeta,
                           unsigned hashLog, unsigned mls,
                           const unsigned* __restrict__ d_sorted,
                           const unsigned* __restrict__ d_table,
+                          unsigned* __restrict__ d_tableNew,
                           unsigned B, unsigned windowSize,
                           unsigned totalPos,
-                          unsigned* __restrict__ d_hash,
                           unsigned* __restrict__ d_cand,
                           unsigned* __restrict__ d_nbCand)
 {
     __shared__ unsigned s_count[ZSTD_GPU_MAX_BATCH];
     __shared__ unsigned s_meta[ZSTD_GPU_MAX_BATCH * 2];
-    __shared__ unsigned s_hash[ZSTD_GPU_THREADS + ZSTD_GPU_TRIES];
-    __shared__ unsigned s_abs[ZSTD_GPU_THREADS + ZSTD_GPU_TRIES];
-    __shared__ unsigned long long s_data[4][ZSTD_GPU_THREADS + ZSTD_GPU_TRIES];
+    __shared__ unsigned s_hash[ZSTD_GPU_THREADS + ZSTD_GPU_TRIES + 1u];
+    __shared__ unsigned s_abs[ZSTD_GPU_THREADS + ZSTD_GPU_TRIES + 1u];
+    __shared__ unsigned long long s_data[4][ZSTD_GPU_THREADS + ZSTD_GPU_TRIES + 1u];
     unsigned const e = threadIdx.x + ZSTD_GPU_TRIES;
     if (threadIdx.x < B) s_count[threadIdx.x] = 0;
     for (unsigned k = threadIdx.x; k < B * 2u; k += blockDim.x) s_meta[k] = d_blockMeta[k];
@@ -635,10 +659,13 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
     int const first = (int)(blockIdx.x * blockDim.x);
     int const active = (unsigned)first + threadIdx.x < totalPos;
     for (int pass = 0; pass < 2; pass++) {
-        /* pass 0 : this thread's row element; 1 : the few before the block's first */
-        int const j = pass ? first - (int)ZSTD_GPU_TRIES + (int)threadIdx.x : first + (int)threadIdx.x;
-        unsigned const slot = pass ? threadIdx.x : e;
-        if (pass && threadIdx.x >= ZSTD_GPU_TRIES) break;
+        /* pass 0 : this thread's row element; 1 : the few before the block's first, and the
+         * one after its last */
+        int const after = pass && threadIdx.x == ZSTD_GPU_TRIES;
+        int const j = after ? first + (int)ZSTD_GPU_THREADS
+                    : pass ? first - (int)ZSTD_GPU_TRIES + (int)threadIdx.x : first + (int)threadIdx.x;
+        unsigned const slot = after ? ZSTD_GPU_THREADS + ZSTD_GPU_TRIES : pass ? threadIdx.x : e;
+        if (pass && threadIdx.x > ZSTD_GPU_TRIES) break;
         if (j < 0 || j >= (int)totalPos) { s_hash[slot] = 0xFFFFFFFFu; continue; }
         unsigned bi, a, bp;
         gpuBatchLocate(s_meta, B, d_sorted[j] & ((1u << ZSTD_GPU_POSBITS) - 1u), bi, a, bp);
@@ -663,8 +690,10 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
     int isCand = 0;
     if (active) {
         unsigned const h = s_hash[e];
-        d_hash[(unsigned)first + threadIdx.x] = h;
         unsigned const a = s_abs[e];
+        /* The latest position of each row, for the next batch. Not in d_table, which other
+         * CUDA blocks are still reading. */
+        if (s_hash[e + 1] != h) d_tableNew[h] = a + 1u;   /* 0 : empty */
         unsigned long long const u = s_data[1][e];
         const unsigned char* const ap = d_window + (a - winBase);
         unsigned qc = 0, fwd = 0, back = 0, from = 0;
@@ -722,25 +751,6 @@ __global__ void gpuSearch(const unsigned char* __restrict__ d_window, unsigned w
     for (unsigned k = threadIdx.x; k < B; k += blockDim.x) {
         if (s_count[k]) atomicAdd(&d_nbCand[k], s_count[k]);
     }
-}
-
-/* Insert: update the persistent table with the batch's positions (the latest
- * position per fingerprint), for the next batch's search. G56 : in row order, only
- * the last element of each row counts, so there is one plain store per distinct
- * hash, at increasing addresses (it was an atomicMax per position). */
-__global__ void gpuInsert(unsigned totalPos,
-                          const unsigned* __restrict__ d_blockMeta, unsigned B,
-                          const unsigned* __restrict__ d_sorted,
-                          const unsigned* __restrict__ d_hash,   /* in row order, from the search */
-                          unsigned* __restrict__ d_table)
-{
-    unsigned const j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= totalPos) return;
-    unsigned const h = d_hash[j];
-    if (j + 1 < totalPos && d_hash[j + 1] == h) return;
-    unsigned i, a, pib;
-    gpuBatchLocate(d_blockMeta, B, d_sorted[j] & ((1u << ZSTD_GPU_POSBITS) - 1u), i, a, pib);
-    d_table[h] = a + 1u;   /* 0 : empty */
 }
 
 /* ======================================================================== */
@@ -1092,8 +1102,7 @@ size_t ZSTD_estimateGpuMatchFinderMemory(
         unsigned const B = 16;   /* default batch size (informational) */
         size_t bytes = 0;
         bytes += (size_t)ZSTD_GPU_DEPTH * (ZSTD_GPU_WINDOW_MAX + (size_t)2 * B * ZSTD_GPU_BLOCKSIZE); /* ring window, one buffer per pipeline slot (G26) */
-        bytes += (size_t)(1u << hashLog) * 4;                              /* table */
-        bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 4;                       /* keyA (row array) */
+        bytes += (size_t)(1u << hashLog) * 4 * 2;                          /* table (x2, G61) */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 4;                       /* hash */
         bytes += (size_t)B * ZSTD_GPU_BLOCKSIZE * 4;                       /* keyB (radix ping-pong, G27) */
         {
@@ -1187,14 +1196,14 @@ size_t ZSTD_createGpuMatchFinder(
                 if (cudaMalloc(&mf->d_window[b], wbuf) != cudaSuccess) goto fail;
         }
         if (cudaMalloc(&mf->d_table, (size_t)(1u << mf->hashLog) * 4) != cudaSuccess) goto fail;
+        if (cudaMalloc(&mf->d_tableNew, (size_t)(1u << mf->hashLog) * 4) != cudaSuccess) goto fail;
         if (cudaMemset(mf->d_table, 0, (size_t)(1u << mf->hashLog) * 4) != cudaSuccess) goto fail;
         {
-            /* G27/G30 radix buffers. d_keyA/d_keyB are the ping-pong pair;
+            /* G27/G30 radix buffers. d_hash/d_keyB are the ping-pong pair;
              * which holds the sorted rows depends on the pass-count parity
              * (tracked by the driver). The scan scratch is sized for the
              * largest batch (mf->nBlocksMax CUDA blocks, maxBins-wide rows). */
             size_t const npos = (size_t)mf->B * ZSTD_GPU_BLOCKSIZE;   /* max valid positions per batch */
-            if (cudaMalloc(&mf->d_keyA, npos * 4) != cudaSuccess) goto fail;
             if (cudaMalloc(&mf->d_keyB, npos * 4) != cudaSuccess) goto fail;
             if (cudaMalloc(&mf->d_hash, npos * 4) != cudaSuccess) goto fail;
             {
@@ -1304,7 +1313,7 @@ static void gpuProfReport(const ZSTD_GpuMatchFinder* mf)
     if (!mf->profile || mf->phaseCount == 0) return;
     static const char* const names[8] = {
         "H2D", "fillHist", "radix", "slot(fused)",
-        "search", "insert", "greedy", "D2H"};
+        "search", "ins(fused)", "greedy", "D2H"};
     double total = 0;
     for (int p = 0; p < 8; p++) total += mf->phaseMs[p];
     fprintf(stderr, "[ZSTD_GPU_PROFILE] per batch of %u blocks (avg over %u batches)\n",
@@ -1340,7 +1349,7 @@ size_t ZSTD_freeGpuMatchFinder(ZSTD_GpuMatchFinder* gpuMF)
         if (gpuMF->d_window[b]) cudaFree(gpuMF->d_window[b]);
     }
     if (gpuMF->d_table) cudaFree(gpuMF->d_table);
-    if (gpuMF->d_keyA) cudaFree(gpuMF->d_keyA);
+    if (gpuMF->d_tableNew) cudaFree(gpuMF->d_tableNew);
     if (gpuMF->d_keyB) cudaFree(gpuMF->d_keyB);
     if (gpuMF->d_hash) cudaFree(gpuMF->d_hash);
     if (gpuMF->d_blockHist) cudaFree(gpuMF->d_blockHist);
@@ -1590,7 +1599,7 @@ int ZSTD_gpuBatch_addBlock(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t s
 
 /* Submit the current batch to the GPU (asynchronous). Issues:
  *   copy stream  : [window memmove] + H2D append
- *   compute      : fillHist -> radix -> search -> insert -> greedy -> nbSeq D2H
+ *   compute      : fillHist -> radix -> search -> greedy -> nbSeq D2H
  *   d2h stream   : the sequences (in waitBlock)
  * The batch state is reset so the next batch can be staged. */
 /* G17 per-phase profiling helpers (no-ops unless ZSTD_GPU_PROFILE).
@@ -1743,7 +1752,7 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
             unsigned grid = (totalPos + ZSTD_GPU_THREADS - 1) / ZSTD_GPU_THREADS;
             if (grid == 0) grid = 1;
             /* G36 : the radix pipeline runs on the FAT grid (ZSTD_GPU_RADIX_E
-             * positions per CUDA block); search/insert keep the 1:1 grid. */
+             * positions per CUDA block); the search keeps the 1:1 grid. */
             unsigned gridR = (totalPos + ZSTD_GPU_RADIX_POS - 1) / ZSTD_GPU_RADIX_POS;
             if (gridR == 0) gridR = 1;
             /* G27 : deterministic row construction. fillHist writes
@@ -1805,15 +1814,9 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                         (unsigned*)gpuMF->d_digitStart, (unsigned*)gpuMF->d_groupPrefix,
                         (unsigned*)gpuMF->d_blockStartLocal, (unsigned*)gpuMF->d_blockHist, nxt, pass ? 0u : gpuMF->passBits[0]);
                     bitOffset = pass ? bitOffset + gpuMF->passBits[pass] : ZSTD_GPU_POSBITS;
-                    /* Swap - but never recycle d_hash as a scatter target
-                     * (the insert reads it) : after the first pass the
-                     * ping-pong alternates d_keyB <-> d_keyA; which one holds
-                     * the sorted rows depends on the pass-count parity and is
-                     * tracked by sortedRow = cur below. */
                     unsigned* const prev = cur;
                     cur = nxt;
-                    nxt = (prev == (unsigned*)gpuMF->d_hash)
-                        ? (unsigned*)gpuMF->d_keyA : prev;
+                    nxt = prev;
                 }
                 sortedRow = cur;
             }
@@ -1825,31 +1828,21 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
             if (cudaMemsetAsync(gpuMF->d_nbCand, 0, (size_t)count * 4, gpuMF->stream) != cudaSuccess)
                 return ERROR(GPU_cudaMemcpyFailed);
 
+            /* G61 : the search updates a copy of the table. */
+            if (cudaMemcpyAsync(gpuMF->d_tableNew, gpuMF->d_table, (size_t)(1u << gpuMF->hashLog) * 4,
+                                cudaMemcpyDeviceToDevice, gpuMF->stream) != cudaSuccess)
+                return ERROR(GPU_cudaMemcpyFailed);
             gpuProfRec(gpuMF, buf, 8, gpuMF->stream);
             gpuSearch<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
                 (unsigned char*)gpuMF->d_window[buf], gpuMF->winBase,
                 (unsigned*)gpuMF->d_blockMeta[buf],
                 gpuMF->hashLog, gpuMF->mls,
                 sortedRow,
-                (unsigned*)gpuMF->d_table,
+                (unsigned*)gpuMF->d_table, (unsigned*)gpuMF->d_tableNew,
                 count, gpuMF->windowSize, totalPos,
-                (unsigned*)gpuMF->d_hash,
                 (unsigned*)gpuMF->d_cand, (unsigned*)gpuMF->d_nbCand);
             gpuProfRec(gpuMF, buf, 9, gpuMF->stream);   /* search end */
-
-            /* G56 : back on the compute stream. On a stream of its own (G38) it made
-             * a hardware queue wait for the greedy, and the next batch's upload
-             * behind it in the same queue. After the search, which needs the table
-             * as it was before the batch, and before the greedy, whose scratch space
-             * (d_keyA) may be where the sorted rows are. */
-            gpuProfRec(gpuMF, buf, 10, gpuMF->stream);
-            gpuInsert<<<grid, ZSTD_GPU_THREADS, 0, gpuMF->stream>>>(
-                totalPos,
-                (unsigned*)gpuMF->d_blockMeta[buf], count,
-                sortedRow,
-                (unsigned*)gpuMF->d_hash,
-                (unsigned*)gpuMF->d_table);
-            gpuProfRec(gpuMF, buf, 11, gpuMF->stream);
+            {   unsigned* const t = gpuMF->d_table; gpuMF->d_table = gpuMF->d_tableNew; gpuMF->d_tableNew = t; }
 
             gpuProfRec(gpuMF, buf, 12, gpuMF->stream);
             gpuGreedyWalk<<<count * ZSTD_GPU_GREEDY_WARPS, 32, 0, gpuMF->stream>>>(
@@ -1857,10 +1850,10 @@ size_t ZSTD_gpuBatch_submit(ZSTD_GpuMatchFinder* gpuMF)
                 (unsigned*)gpuMF->d_blockMeta[buf], count,
                 (unsigned*)gpuMF->d_cand,
                 (unsigned*)gpuMF->d_nbCand,
-                (ZSTD_GpuSequence*)gpuMF->d_keyA,
+                (ZSTD_GpuSequence*)gpuMF->d_hash,
                 (GpuGreedySeg*)gpuMF->d_seg);
             gpuGreedyStitch<<<count, ZSTD_GPU_GREEDY_THREADS, 0, gpuMF->stream>>>(count,
-                (ZSTD_GpuSequence*)gpuMF->d_keyA,
+                (ZSTD_GpuSequence*)gpuMF->d_hash,
                 (GpuGreedySeg*)gpuMF->d_seg,
                 (ZSTD_GpuSequence*)gpuMF->d_seq[buf],
                 (unsigned*)gpuMF->d_nbSeq[buf]);
@@ -2041,7 +2034,7 @@ static size_t gpuChunk_submitBatch(ZSTD_GpuMatchFinder* gpuMF)
  * the same way.
  *
  * The dict batch's own sequences are computed by submit and discarded (the
- * host never calls waitBlock for that batchIdx); only its table insert
+ * host never calls waitBlock for that batchIdx); only its table update
  * matters. dictLoaded makes this idempotent per frame : the chunk pipeline
  * calls the hook once per frame chunk, and both resets clear the flag.
  *

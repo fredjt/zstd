@@ -1120,3 +1120,45 @@ and without a dictionary; contexts reset or freed at that point), also under the
 address and undefined-behaviour sanitizers; the build with random delays gives the same
 frames; 168 injected GPU failures, all valid; memcheck clean; daemon == local; builds
 without CUDA and for all architectures, make check.
+
+## G61 : the search updates the table - 2-5% less on the 3060 (2026-12-30)
+
+- The table for the next batch was updated by a kernel of its own, which read the rows
+  and their hashes again (~24 MB of traffic per batch, with the hashes' store). The
+  search knows all of it. It writes to a copy of the table, as other CUDA blocks still
+  read the old one. 43 ms less per GB on the 3060 (-3), 28 on the 3070, and one buffer
+  of 8 MB less.
+- The scan's prefix over the digits is parallel (13 -> 4 ms), and the hash kernel finds
+  a position's block with a division instead of a loop.
+
+CLI wall, 4 threads, runs interleaved, output to memory, median of 7. The frames are the
+same as G60's, byte for byte.
+
+| | G60 | **G61** | CPU |
+|---|---|---|---|
+| 3060, lib -1 | 372 ms | **364 ms** | |
+| 3060, lib -3 | 428 ms | **411 ms** | |
+| 3060, lib -5 | 484 ms | **470 ms** | |
+| 3060, share -3 | 423 ms | **415 ms** | |
+| 3060, 1 GB -1 | 981 ms | **945 ms** | |
+| 3060, 1 GB -3 | 1129 ms | **1074 ms** | |
+| 3060, 1 GB -5 | 1236 ms | **1184 ms** | |
+| 3070, lib -1 | 304 ms | 304 ms | 335 ms |
+| 3070, lib -3 | 323 ms | 319 ms | 581 ms |
+| 3070, share -1 | 334 ms | 334 ms | 331 ms |
+| 3070, 1 GB -1 | 694 ms | 699 ms | 1168 ms |
+| 3070, 1 GB -3 | 772 ms | **717 ms** | 2077 ms |
+| 3070, 1 GB -5 | 810 ms | **785 ms** | 3314 ms |
+
+Tried and dropped :
+- The search's 40 bytes per position in 3 loads instead of 5 : no difference.
+- Hashes computed again in the first scatter instead of stored : slower.
+- Batches of 1 MB : the search is 20% faster on the 3060 (its scattered stores then fit
+  the L2 cache better), but the greedy loses as much, having half the segments to work
+  on at once, and the output is 0.2% larger.
+- One candidate per two positions (atomicMax), for the same reason : slower on the 3060,
+  and 0.2-0.6% larger.
+- The greedy on a stream of its own, next to the next batch's sort : no gain, the two
+  mostly take turns.
+
+Verified : as G60. The sort unit test has the layout of the largest real batch now.

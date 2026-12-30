@@ -218,7 +218,8 @@ int main(void)
     fails += run_case(131069, 17, 1);
     fails += run_case(131069, 18, 1);   /* G30 : two 9-bit passes {9,9} */
     fails += run_case(131069, 19, 1);   /* G55 : a wider first pass {8,6,5} */
-    fails += run_case(2097152, 20, 16);  /* the largest batch, all 32 key bits */
+    fails += run_case(16 * (ZSTD_GPU_BLOCKSIZE - 7), 20, 16);  /* the largest batch (full blocks), all 32 key bits */
+    fails += run_case(15 * (ZSTD_GPU_BLOCKSIZE - 7) + 4321, 17, 16);   /* idem, less than full */
     fails += run_case(131069, 14, 3);      /* multi frame-block layout */
     fails += run_case(4095, 20, 2);
     fails += run_case(1000000, 14, 5);     /* >1024 CUDA blocks : multi-group scans */
