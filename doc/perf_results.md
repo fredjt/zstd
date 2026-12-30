@@ -696,3 +696,56 @@ Verified : frames byte-identical to G51; G5 93/93 on the 3070, 3060 and 5070 Ti;
 1000 edge cases per GPU; 126 injected GPU failures, now also at batch submission,
 all valid; address, undefined-behaviour and thread sanitizers clean;
 daemon == local.
+
+## G53 : match lengths measured by the search, greedy 3x faster (2026-12-30)
+
+After G52 the GPU was the limit (90-99% busy), and `gpuGreedy` its largest
+kernel on the 3070. Its walk is sequential within a segment, and went to memory
+several times per match : the candidate, then both sides of the match.
+
+- The search already loads the head of each candidate. It now measures the match
+  there, up to 24 bytes forward and 8 backward, and packs both lengths into the
+  candidate word (21 bits of offset, 5 + 4 of length). The greedy only goes back
+  to the data for matches that reach a limit.
+- The greedy loads the candidates of 128 positions at once, and takes all the
+  matches in them from registers.
+- 8-byte reads use two aligned loads. A `memcpy` from a byte pointer has to
+  assume no alignment.
+- Encoder threads read the sequences from the pinned transfer buffer instead of a
+  copy, which took the driving thread ~0.1 ms per job. A buffer is refilled only
+  after the jobs reading it are done.
+
+GPU time for 256 MB (lib), ms, before the last item :
+
+| | 3070 -1 | 3070 -3 | 3060 -1 | 3060 -3 |
+|---|---|---|---|---|
+| greedy | 76 -> 27 | 89 -> 31 | 74 -> 28 | 90 -> 33 |
+| search | 25 -> 24 | 38 -> 38 | 71 -> 70 | 128 -> 127 |
+| all kernels | 176 -> 125 | 212 -> 154 | 295 -> 249 | 401 -> 342 |
+
+CLI wall, default 4 threads unless noted, runs interleaved, median of 3 (3070 at
+256 MB, 4 threads : of 5) :
+
+| | G52 | **G53** | CPU |
+|---|---|---|---|
+| 3070, 1 GB -1 | 0.91 s | **0.82 s** | 1.31 s |
+| 3070, 1 GB -3 | 1.10 s | **0.95 s** | 2.19 s |
+| 3070, 1 GB -1, -T8 | 0.92 s | **0.83 s** | 0.92 s |
+| 3070, 1 GB -3, -T8 | 1.07 s | **0.95 s** | 1.44 s |
+| 3060, 1 GB -1 | 1.33 s | **1.20 s** | |
+| 3060, 1 GB -3 | 1.79 s | **1.62 s** | |
+| 3070, lib -1 | 0.40 s | **0.37 s** | |
+| 3070, lib -3 | 0.41 s | 0.41 s | |
+| 3070, lib -5 | 0.48 s | **0.44 s** | |
+| 3060, lib -3 | 0.58 s | **0.53 s** | |
+| 3070, lib -3, -T1 | 0.82 s | **0.76 s** | |
+
+On the 3070 the host is the limit again : the encoder threads with -T4, the
+driving thread with -T8. On the 3060 it is still the GPU (scatter and search,
+~75% of its time, both random memory access).
+
+Verified : frames byte-identical to G52; G5 93/93 on the 3070, 3060 and 5070 Ti
+(new : input in pieces of random sizes, 1, 4 and 16 threads); 1000 edge cases per
+GPU; 30 runs with 2 to 64 threads, one frame per level; 126 injected GPU
+failures, all valid; address, undefined-behaviour and thread sanitizers clean;
+daemon == local.

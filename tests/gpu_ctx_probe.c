@@ -17,6 +17,10 @@
  * - Some frames are abandoned right after they started the match finder in the
  *   background; the next frame has to cope, with or without a dictionary.
  *
+ * - Input streamed in pieces of random sizes makes GPU batches of all sizes :
+ *   the encoder threads read the sequences straight from the GPU's transfer
+ *   buffers, which are reused a few batches later (G53).
+ *
  * Exit status : the number of bad frames. */
 
 #define ZSTD_STATIC_LINKING_ONLY
@@ -53,6 +57,28 @@ static int decodes(const void* c, size_t cSize, const char* src, size_t srcSize,
     ZSTD_freeDCtx(dctx);
     free(out);
     return ok;
+}
+
+/* Compress @src in pieces of up to @maxPiece bytes. */
+static size_t compressPieces(ZSTD_CCtx* cctx, char* dst, size_t cap,
+                             const char* src, size_t srcSize, size_t maxPiece)
+{
+    size_t pos = 0, out = 0;
+    for (;;) {
+        size_t const left = srcSize - pos;
+        size_t const want = 1 + (((size_t)rand() << 12) ^ (size_t)rand()) % maxPiece;
+        int const last = want >= left;
+        ZSTD_inBuffer in;
+        ZSTD_outBuffer o;
+        size_t r;
+        in.src = src + pos; in.size = last ? left : want; in.pos = 0;
+        o.dst = dst + out; o.size = cap - out; o.pos = 0;
+        r = ZSTD_compressStream2(cctx, &o, &in, last ? ZSTD_e_end : ZSTD_e_continue);
+        if (ZSTD_isError(r)) return r;
+        pos += in.pos;
+        out += o.pos;
+        if (last && r == 0) return out;
+    }
 }
 
 int main(void)
@@ -96,6 +122,24 @@ int main(void)
                 || !decodes(dst, cSize, src, srcSize, useDict ? src + 5000 : NULL, 300000)) {
                 fprintf(stderr, "bad frame : threads %d, level %d, frame %u%s\n",
                         threads, levels[i], (unsigned)i, useDict ? ", dictionary" : "");
+                bad++;
+            }
+        }
+        ZSTD_freeCCtx(cctx);
+    }
+
+    for (threads = 1; threads <= 16; threads *= 4) {
+        static const size_t maxPiece[] = { 300000, 1500000, 5000000 };
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        if (!cctx) return 100;
+        for (i = 0; i < 6; i++) {
+            size_t cSize;
+            ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, threads);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 1 + (int)(i & 3));
+            cSize = compressPieces(cctx, dst, cap, src, SRC_SIZE, maxPiece[i % 3]);
+            if (ZSTD_isError(cSize) || !decodes(dst, cSize, src, SRC_SIZE, NULL, 0)) {
+                fprintf(stderr, "bad frame : threads %d, pieces up to %u\n", threads, (unsigned)maxPiece[i % 3]);
                 bad++;
             }
         }

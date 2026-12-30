@@ -155,6 +155,8 @@ struct ZSTD_GpuMatchFinder_s {
     unsigned    histBatchIdx[ZSTD_GPU_DEPTH]; /**< batchIdx of the last ZSTD_GPU_DEPTH submitted batches */
     unsigned    histStart[ZSTD_GPU_DEPTH];    /**< global index of the first block in the last ZSTD_GPU_DEPTH submitted batches */
     unsigned    histCount[ZSTD_GPU_DEPTH];    /**< number of blocks in the last ZSTD_GPU_DEPTH submitted batches */
+    unsigned    seqEnd[ZSTD_GPU_DEPTH];     /**< G53 : h_seq[slot] holds sequences of blocks before this global index */
+    const ZSTD_GpuSequence* blockSeqs;      /**< G53 : the last waited block's sequences, in h_seq */
     unsigned    inFlight;            /**< submitted batches not yet fully consumed (<= ZSTD_GPU_DEPTH: the G26 pipeline) */
     int         chunkMode;           /**< 1 if the frame chunk loop drives the chunk pipeline */
     /* G35b : primed next input - the buffer the producer (the CLI feed
@@ -462,6 +464,13 @@ size_t ZSTD_gpuChunk_feed(ZSTD_GpuMatchFinder* gpuMF);
  */
 size_t ZSTD_gpuChunk_processBlock(ZSTD_GpuMatchFinder* gpuMF, ZSTD_GpuSequence* dst,
                                   size_t dstCapacity);
+
+/* G53 : sequences without a copy (local match finders). With dst == NULL,
+ * ZSTD_gpuChunk_processBlock() leaves them in the pinned buffer, at blockSeqs.
+ * The buffers are reused : before each call, the sequences of every block below
+ * the global index ZSTD_gpuChunk_mustBeDone() returns must no longer be in use.
+ * All of them are gone once the match finder is freed. */
+unsigned ZSTD_gpuChunk_mustBeDone(const ZSTD_GpuMatchFinder* gpuMF);
 
 /**
  * Perform GPU-accelerated match finding for a single block (synchronous).

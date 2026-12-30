@@ -332,8 +332,8 @@ dictionaries or LZDM); levels 1-5 only - the device kernels implement the
 on the CPU; one GPU context per process. Speed depends on the data and the
 machine. On real files (RTX 3070, 4 threads), `--gpu -3` takes about 30% less
 time than the CPU at 256 MB and half as long at 1 GB, for 1-7% larger output.
-`-1` only gains on larger files (27% at 1 GB). With 8 threads the CPU is faster
-at 256 MB, and slower at 1 GB. See G51 and G52 in `doc/perf_results.md`.
+`-1` only gains on larger files (37% at 1 GB). With 8 threads the CPU is faster
+at 256 MB, and slower at 1 GB. See G51 to G53 in `doc/perf_results.md`.
 
 ## Testing
 

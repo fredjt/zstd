@@ -1635,3 +1635,10 @@ driving thread, and the ratio at -3.
 pays ~0.03 s more startup. Frames unchanged. Numbers in `doc/perf_results.md`
 (G52). Next candidates : `gpuGreedy` and the radix scatter (~70% of the GPU
 time), sequence encoding on the host (~20% of the CPU time), and the ratio at -3.
+
+## G53 (2026-12-30) : match lengths from the search, zero-copy sequences - DONE, positive
+
+`gpuGreedy` 3x faster, ~10-14% less wall time at 1 GB on both cards. Frames
+unchanged. Numbers in `doc/perf_results.md` (G53). Next candidates : 4-byte keys
+in the second radix pass (3060), the driving thread's staging and output copies
+(3070), and spending the 3070's idle GPU time on a better ratio at -3.
