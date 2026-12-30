@@ -1493,8 +1493,10 @@ ZSTDLIB_API size_t ZSTD_sizeof_DDict(const ZSTD_DDict* ddict);
  * are stable, and `*loadedFlag` holds their number. The library loads both
  * flags with acquire semantics and never reads past *loadedFlag bytes. Pass
  * `nextSrc == NULL` to disable the priming (the default). The caller must
- * keep the buffer and both flags alive until the next ZSTD_compressStream2()
- * call has returned. Requires a CUDA build to have any effect ; defined
+ * keep the buffer and both flags alive, and the bytes unchanged, until the next
+ * ZSTD_compressStream2() call has returned, or the context has been reset or freed :
+ * its compression may already be running (G60). That next call should pass this very
+ * buffer, with *loadedFlag bytes; if not, the GPU loses its history. Requires a CUDA build to have any effect ; defined
  * unconditionally. */
 #if defined(__cplusplus)
 extern "C" {

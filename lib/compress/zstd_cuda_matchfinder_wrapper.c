@@ -42,17 +42,6 @@ static void ZSTD_storeLastLiterals_gpu(SeqStore_t* seqStorePtr, const BYTE* anch
     seqStorePtr->lit += lastLLSize;
 }
 
-/* Same as ZSTD_finalizeOffBase (static in zstd_compress.c) : the repcode for
- * @rawOffset when it is one of the repeat offsets, the plain offBase if not. */
-static U32 ZSTD_finalizeOffBase_gpu(U32 rawOffset, const U32 rep[ZSTD_REP_NUM], U32 ll0)
-{
-    if (!ll0 && rawOffset == rep[0]) return REPCODE1_TO_OFFBASE;
-    if (rawOffset == rep[1]) return REPCODE_TO_OFFBASE(2 - ll0);
-    if (rawOffset == rep[2]) return REPCODE_TO_OFFBASE(3 - ll0);
-    if (ll0 && rawOffset == rep[0] - 1) return REPCODE3_TO_OFFBASE;
-    return OFFSET_TO_OFFBASE(rawOffset);
-}
-
 /* ======================================================================== */
 /* G20 host-side profiling (ZSTD_GPU_HOSTPROF=1)                            */
 /* ======================================================================== */
@@ -217,33 +206,67 @@ void ZSTD_gpuConvertSequences(SeqStore_t* seqStore,
                               const void* src, size_t srcSize)
 {
     const BYTE* const srcB = (const BYTE*) src;
+    /* up to there, literals can be copied 16 bytes at a time, as in ZSTD_storeSeq() */
+    size_t const fastEnd = srcSize > WILDCOPY_OVERLENGTH ? srcSize - WILDCOPY_OVERLENGTH : 0;
+    /* G48 : track the repeat offsets exactly like the decoder. This must also
+     * happen for a block without matches : the entropy stage swaps nextCBlock
+     * in for every compressed block, so leaving nextRep unset would hand stale
+     * offsets to the following block. */
+    U32 rep0 = prevRep[0], rep1 = prevRep[1], rep2 = prevRep[2];
+    BYTE* lit;
+    SeqDef* seq;
     size_t prevEnd = 0;
     size_t i;
 
     /* Each sequence owns the literals before its match (litLength = position -
      * previousEnd), and the block's tail is one last literal run. */
     ZSTD_resetSeqStore(seqStore);
-
-    /* G48 : track the repeat offsets exactly like the decoder. This must also
-     * happen for a block without matches : the entropy stage swaps nextCBlock
-     * in for every compressed block, so leaving nextRep unset would hand stale
-     * offsets to the following block. */
-    ZSTD_memcpy(nextRep, prevRep, ZSTD_REP_NUM * sizeof(U32));
+    lit = seqStore->lit;
+    seq = seqStore->sequences;
 
     for (i = 0; i < nbSeq; i++) {
         size_t const pos = seqs[i].position;
         size_t const litLength = pos - prevEnd;
+        size_t const matchLength = seqs[i].matchLength;
+        U32 const off = seqs[i].offset;   /* the raw offset (distance) */
         U32 const ll0 = (litLength == 0);
-        /* The GPU stores the raw offset (distance). */
-        U32 const offBase = ZSTD_finalizeOffBase_gpu(seqs[i].offset, nextRep, ll0);
-        ZSTD_updateRep(nextRep, offBase, ll0);
-        /* G49 : the CPU match finders' own store : copies the (mostly short)
-         * literal runs 16 bytes at a time, and handles the lengths that do
-         * not fit in 16 bits. */
-        ZSTD_storeSeq(seqStore, litLength, srcB + prevEnd, srcB + srcSize,
-                      offBase, seqs[i].matchLength);
-        prevEnd = pos + seqs[i].matchLength;
+        /* G60 : ZSTD_finalizeOffBase() and ZSTD_updateRep() in one, without branches :
+         * which offset repeats is close to random. Note that the last offset ends up in
+         * rep[0] in every case. An unknown repeat offset (0) never matches. */
+        U32 const is0 = (off == rep0) & (ll0 ^ 1);
+        U32 const is1 = (off == rep1);
+        U32 const next1 = is0 ? rep1 : rep0;
+        U32 const next2 = (is0 | is1) ? rep2 : rep1;
+        U32 offBase = OFFSET_TO_OFFBASE(off);
+        offBase = (ll0 & (off == rep0 - 1)) ? REPCODE3_TO_OFFBASE : offBase;
+        offBase = (off == rep2) ? REPCODE_TO_OFFBASE(3 - ll0) : offBase;
+        offBase = is1 ? REPCODE_TO_OFFBASE(2 - ll0) : offBase;
+        offBase = is0 ? REPCODE1_TO_OFFBASE : offBase;
+        rep0 = off;
+        rep1 = next1;
+        rep2 = next2;
+        if (LIKELY((litLength <= 16) & (matchLength <= 0xFFFF) & (pos <= fastEnd))) {
+            ZSTD_copy16(lit, srcB + prevEnd);
+            lit += litLength;
+            seq->offBase = offBase;
+            seq->litLength = (U16)litLength;
+            seq->mlBase = (U16)(matchLength - MINMATCH);
+            seq++;
+        } else {   /* long runs, and lengths that do not fit in 16 bits */
+            seqStore->lit = lit;
+            seqStore->sequences = seq;
+            ZSTD_storeSeq(seqStore, litLength, srcB + prevEnd, srcB + srcSize,
+                          offBase, matchLength);
+            lit = seqStore->lit;
+            seq = seqStore->sequences;
+        }
+        prevEnd = pos + matchLength;
     }
+    seqStore->lit = lit;
+    seqStore->sequences = seq;
+    nextRep[0] = rep0;
+    nextRep[1] = rep1;
+    nextRep[2] = rep2;
     ZSTD_storeLastLiterals_gpu(seqStore, srcB + prevEnd, srcSize - prevEnd);
 }
 

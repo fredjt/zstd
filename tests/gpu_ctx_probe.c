@@ -37,6 +37,10 @@
  *   them, some, replaced within a frame, and freed after an abandoned one. The
  *   frames must be the same as without.
  *
+ * - Announced input that does not come (G60) : other data, in pieces, more or less
+ *   than announced, or with too little room for the output, when the GPU and the
+ *   encoder threads have started with it; contexts reset, or freed, at that point.
+ *
  * Exit status : the number of bad frames. */
 
 #define ZSTD_STATIC_LINKING_ONLY
@@ -166,6 +170,49 @@ static size_t compressAnnounced(ZSTD_CCtx* cctx, char* dst, size_t cap,
     free(buf[0]);
     free(buf[1]);
     return ZSTD_isError(r) ? r : out;
+}
+
+/* Announce something, then compress something else. @how : see below. */
+static size_t compressMisannounced(ZSTD_CCtx* cctx, char* dst, size_t cap,
+                                   const char* src, size_t srcSize, size_t chunk, int how)
+{
+    char* const buf = (char*)malloc(chunk);
+    int const ready = 1;
+    size_t loaded = 0, pos = 0, out = 0, r;
+    if (!buf) exit(100);
+    for (;;) {
+        size_t const size = srcSize - pos < chunk ? srcSize - pos : chunk;
+        size_t const nextSize = srcSize - pos - size < chunk ? srcSize - pos - size : chunk;
+        const char* next = src + pos + size;
+        size_t done = 0;
+        loaded = nextSize;
+        if (how == 0) { memset(buf, 0, chunk); next = buf; }                  /* garbage, elsewhere */
+        if (how == 1) { memcpy(buf, next, nextSize); next = buf; }            /* the right data, elsewhere */
+        if (how == 2) loaded = nextSize / 2;                                  /* only a part */
+        if (how == 3 && srcSize - pos - size > chunk + 100000) loaded = chunk + 100000;   /* more */
+        if (nextSize) ZSTD_CCtx_setGpuNextInput(cctx, next, loaded, &ready, &loaded);
+        else ZSTD_CCtx_setGpuNextInput(cctx, NULL, 0, NULL, NULL);
+        do {
+            size_t const piece = how == 4 && pos ? 1 + rnd(1500000) : size;   /* the right data, in pieces */
+            ZSTD_inBuffer in;
+            ZSTD_outBuffer o;
+            in.src = src + pos + done; in.size = piece < size - done ? piece : size - done; in.pos = 0;
+            o.dst = dst + out; o.pos = 0;
+            o.size = how == 5 && pos ? 70000 : cap - out;                     /* little room */
+            if (o.size > cap - out) o.size = cap - out;
+            r = ZSTD_compressStream2(cctx, &o, &in, pos + done + in.size == srcSize ? ZSTD_e_end : ZSTD_e_continue);
+            if (ZSTD_isError(r)) { free(buf); return r; }
+            done += in.pos;
+            out += o.pos;
+        } while (done < size || (pos + size == srcSize && r));
+        pos += size;
+        if (pos == srcSize) break;
+        if (how >= 6 && pos > srcSize / 2) break;                             /* abandoned */
+    }
+    if (how == 6) ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only);
+    if (how == 7) ZSTD_freeCCtx(cctx);
+    free(buf);
+    return out;
 }
 
 static size_t rnd(size_t n) { return (((size_t)rand() << 12) ^ (size_t)rand()) % n; }
@@ -355,6 +402,33 @@ int main(void)
         }
         ZSTD_freeCCtx(cctx);
         free(ref);
+    }
+
+    {   static const int hows[] = { 0, 1, 2, 3, 4, 5, 6, 1, 7, 0, 6, 5, 4 };
+        ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        size_t const dictSize = 300000;
+        size_t c;
+        for (c = 0; c < 4; c++) for (i = 0; i < sizeof(hows) / sizeof(hows[0]); i++) {
+            const char* const dict = (c & 1) ? src : NULL;
+            char* const copy = (char*)malloc(SRC_SIZE);   /* to notice reads after it is gone */
+            size_t cSize;
+            if (!cctx || !copy) exit(100);
+            memcpy(copy, src, SRC_SIZE);
+            ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, (c & 2) ? 1 : 4);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, (i & 1) ? 1 : 3);
+            if (dict) ZSTD_CCtx_loadDictionary(cctx, dict, dictSize);
+            cSize = compressMisannounced(cctx, dst, cap, copy, SRC_SIZE, i % 3 ? (size_t)4 << 20 : 3333333, hows[i]);
+            memset(copy, 0x77, SRC_SIZE);
+            free(copy);
+            if (hows[i] == 7) cctx = ZSTD_createCCtx();
+            if (hows[i] >= 6) continue;
+            if (ZSTD_isError(cSize) || !decodes(dst, cSize, src, SRC_SIZE, dict, dict ? dictSize : 0)) {
+                fprintf(stderr, "bad frame : misannounced, case %u.%u\n", (unsigned)c, (unsigned)i);
+                bad++;
+            }
+        }
+        ZSTD_freeCCtx(cctx);
     }
     free(src);
     free(dst);

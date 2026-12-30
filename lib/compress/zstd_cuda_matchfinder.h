@@ -173,6 +173,8 @@ struct ZSTD_GpuMatchFinder_s {
     size_t      primeCap;
     const int*  primeReady;
     const size_t* primeLoaded;
+    const void* aheadSrc;               /**< G60 : what the look-ahead has staged of the next chunk is from there ... */
+    size_t      aheadSize;              /**< ... assuming a chunk of this size */
     /* G59 : the caller's input buffers, page-locked : their blocks are uploaded from
      * where they are, instead of from a copy in h_staging. */
     const void* inBuf[ZSTD_GPU_MAX_INBUFS];
@@ -353,6 +355,9 @@ void ZSTD_gpuMf_freeAfterShutdown(ZSTD_GpuMatchFinder* gpuMF);
  * freshly created one and frames stay bit-identical to the local path's.
  */
 size_t ZSTD_gpuMatchFinder_reset(ZSTD_GpuMatchFinder* gpuMF);
+
+/* G60 : is this chunk the one that the look-ahead has begun with (if it has) ? */
+int ZSTD_gpuChunk_isExpected(const ZSTD_GpuMatchFinder* gpuMF, const void* src, size_t srcSize);
 
 /* G59 : page-lock the buffers that the input will be in (ZSTD_CCtx_setGpuInputBuffers),
  * instead of those given before. Does nothing if they are the same. */

@@ -1689,3 +1689,10 @@ Fixes corrupt frames after a frame abandoned with its next input announced (libr
 only). Numbers in `doc/perf_results.md` (G59). The 3070 now waits for the encoder
 threads. Next candidates : those running dry at the end of each 8 MB chunk (~100 ms per
 GB), ~45 ms of CUDA shutdown at the end, and entropy coding.
+
+## G60 (2026-12-30) : no pause between chunks, faster conversion - DONE, positive
+
+Up to 7% less wall time on the 3070, nothing on the 3060 (GPU-bound), same size. Fixes
+hangs and crashes after Ctrl-C, and corrupt frames when the announced input does not come
+(library only). Numbers in `doc/perf_results.md` (G60). Next candidates : the same pauses
+between the CPU start's chunks, search and scatter for the 3060, and entropy coding.

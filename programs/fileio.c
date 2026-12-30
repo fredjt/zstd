@@ -760,7 +760,13 @@ static void INThandler(int sig)
         (void)UTIL_removeInDir(g_artefactDir, g_artefact);
     }
     DISPLAY("\n");
+#ifdef ZSTD_CUDA
+    /* G60 : exit() would run CUDA's cleanup next to the threads that use it, which
+     * crashes now and then. */
+    _exit(2);
+#else
     exit(2);
+#endif
 }
 /* addHandler() :
  * On Ctrl-C, remove `dstFileName` in its parent `dir` (-1 if unbound).

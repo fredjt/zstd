@@ -2073,11 +2073,24 @@ size_t ZSTD_gpuMatchFinder_loadDict(ZSTD_GpuMatchFinder* gpuMF, const void* dict
     return 0;
 }
 
+int ZSTD_gpuChunk_isExpected(const ZSTD_GpuMatchFinder* gpuMF, const void* src, size_t srcSize)
+{
+    return gpuMF->curBatchStart + gpuMF->batchCount <= gpuMF->chunkEndBlock   /* it has not */
+        || (src == gpuMF->aheadSrc && srcSize == gpuMF->aheadSize);
+}
+
 size_t ZSTD_gpuChunk_begin(ZSTD_GpuMatchFinder* gpuMF, void const* src, size_t srcSize)
 {
     if (!gpuMF || !src) return ERROR(GPU_invalidParameter);
     /* G43 phase 2b : hand the chunk to the daemon's chunk pipeline. */
     if (gpuMF->remoteFd >= 0) return ZSTD_gpuMfRemote_chunkBegin(gpuMF, src, srcSize);
+    /* G60 : blocks of this chunk are staged already, but not from what it turned out to
+     * be. Start afresh : without history, nor the dictionary, which is not just before. */
+    if (!ZSTD_gpuChunk_isExpected(gpuMF, src, srcSize)) {
+        size_t const err = ZSTD_resetGpuMatchFinder(gpuMF);
+        if (ZSTD_isError(err)) return err;
+        gpuMF->dictLoaded = 1;
+    }
     {
         unsigned const stagedUpTo = gpuMF->curBatchStart + gpuMF->batchCount;
         unsigned const firstBlock = (stagedUpTo > gpuMF->chunkEndBlock)
@@ -2119,6 +2132,8 @@ static size_t gpuChunk_stageLookahead(ZSTD_GpuMatchFinder* gpuMF, unsigned globa
                 size_t loaded = __atomic_load_n(gpuMF->primeLoaded, __ATOMIC_ACQUIRE);
                 if (loaded > gpuMF->primeCap) loaded = gpuMF->primeCap;
                 primeBlocks = (unsigned)((loaded + ZSTD_GPU_BLOCKSIZE - 1) / ZSTD_GPU_BLOCKSIZE);
+                gpuMF->aheadSrc = gpuMF->primeSrc;
+                gpuMF->aheadSize = loaded;
             }
         }
         if (primeBlocks != 0) {

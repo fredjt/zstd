@@ -1073,3 +1073,50 @@ frame, freed after an abandoned one : same bytes as without), also under the thr
 address and undefined-behaviour sanitizers; the build with random delays gives the same
 frames; 168 injected GPU failures, all valid; interrupting leaves no file; memcheck
 clean; daemon == local; builds without CUDA and for all architectures, make check.
+
+## G60 : no pause between chunks, faster conversion - up to 7% less on the 3070 (2026-12-30)
+
+After G59 the 3070 waits for the host. Of ~100 ms per GB during which it had nothing to
+do (-3, 4 threads), about half were at the end of the CLI's 8 MB chunks, where the
+encoder threads run out of work until the last one is done. Most of the rest was the
+output : in incompressible parts, writing the file (1.5 GB/s) is the limit.
+
+- While a chunk's last jobs run, those of the next one start, if it has been announced
+  (ZSTD_CCtx_setGpuNextInput) and is there. The next call places their output. Its last
+  job waits for that call, which tells whether it ends the frame. A chunk's first job no
+  longer continues from the one before, so the output does not depend on timing : at
+  most 119 bytes more for 256 MB.
+- GPU sequences are converted without branches : which offset repeats is close to
+  random. Half the time, same result.
+
+CLI wall, runs interleaved, output to memory, median of 11 (256 MB, 3070) or 7 :
+
+| | G59 | **G60** | CPU |
+|---|---|---|---|
+| 3070, lib -1 | 316 ms | **299 ms** | 330 ms |
+| 3070, lib -3 | 346 ms | **330 ms** | 566 ms |
+| 3070, lib -5 | 370 ms | 364 ms | 883 ms |
+| 3070, share -1 | 337 ms | 337 ms | 337 ms |
+| 3070, share -3 | 363 ms | **350 ms** | 585 ms |
+| 3070, lib -3 --long | 507 ms | 495 ms | |
+| 3070, 1 GB -1 | 752 ms | **700 ms** | 1197 ms |
+| 3070, 1 GB -3 | 802 ms | **754 ms** | 2047 ms |
+| 3070, 1 GB -5 | 826 ms | **799 ms** | 3283 ms |
+| 3070, 1 GB -1 -T8 | 736 ms | 701 ms | |
+| 3070, 1 GB -3 -T8 | 801 ms | 761 ms | |
+| 3060, 1 GB -3 | 1116 ms | 1119 ms | |
+
+The 3060 is the limit itself, and gains nothing.
+
+Also fixed, both older than this :
+- Ctrl-C with --gpu : 0.3-0.6% of the runs crashed, or hung for good, because exit() ran
+  CUDA's cleanup next to the threads that use it. Now _exit() : 0 of 2700.
+- Library only : after announcing one input and passing another, the frame was corrupt,
+  or the process crashed. What was announced is now dropped, along with the GPU's history.
+
+Verified : G5 120/120 on the 3070, 3060 and 5070 Ti; 2061 edge cases per GPU, same frames
+on all three; context probe (new : announced input that does not come, in 6 ways, with
+and without a dictionary; contexts reset or freed at that point), also under the thread,
+address and undefined-behaviour sanitizers; the build with random delays gives the same
+frames; 168 injected GPU failures, all valid; memcheck clean; daemon == local; builds
+without CUDA and for all architectures, make check.
