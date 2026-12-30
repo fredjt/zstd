@@ -816,7 +816,7 @@ table and up to 3 candidates, nearly all at random.
   100 on the 3060 at -1.)
 - Sort keys are 4 bytes instead of 8 : the first pass sorts on the low hash bits,
   which are then dropped, and packs the rest with the position. The permutations
-  and the cached 8-byte (position, hash) words are gone, ~100 MB less device
+  and the cached 8-byte (position, hash) words are gone, 64 MB less device
   memory. hashLog is capped at 20 on the GPU.
 
 With the same candidates as G54 the frames are byte-identical. GPU time for 256 MB
