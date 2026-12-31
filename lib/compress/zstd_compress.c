@@ -1467,6 +1467,11 @@ static void ZSTD_CCtx_endFrame(ZSTD_CCtx* cctx)
     cctx->streamStage = zcss_init;
     cctx->pledgedSrcSizePlusOne = 0;
     cctx->stableIn_notConsumed = 0;  /* input pending in an abandoned frame */
+#if defined(ZSTD_CUDA) && defined(ZSTD_MULTITHREAD)
+    /* G71 : jobs for more of this frame, that has not come : its buffer may be freed now. */
+    if (cctx->gpuMF == NULL || ((const ZSTD_GpuMatchFinder*)cctx->gpuMF)->nbStarted == 0)
+        ZSTD_gpuEnc_dropEarly(cctx->gpuEnc);
+#endif
     ZSTD_CCtx_setGpuNextInput(cctx, NULL, 0, NULL, NULL);
 }
 
@@ -6803,9 +6808,10 @@ size_t ZSTD_CCtx_announceGpuSeries(ZSTD_CCtx* cctx, unsigned long long totalSize
 #if defined(ZSTD_CUDA) && defined(ZSTD_MULTITHREAD)
     {   ZSTD_compressionParameters cParams;
         U64 cpuStart;
-        if (cctx->gpuSeriesTotal && ZSTD_gpuEnc_announcedParams(cctx, largestSize, &cParams)
+        if (cctx->gpuSeriesTotal && largestSize > ZSTD_GPU_MIN_FRAME   /* else none of them is for the GPU */
+         && ZSTD_gpuEnc_announcedParams(cctx, largestSize, &cParams)
          && ZSTD_gpuEnc_plan(cctx, cParams.strategy, 0, 0, &cpuStart)
-         && (cpuStart == 0 ? largestSize > ZSTD_GPU_MIN_FRAME : cctx->gpuSeriesTotal > cpuStart))
+         && (cpuStart == 0 || cctx->gpuSeriesTotal > cpuStart))
             ZSTD_gpuEnc_startInit(cctx, ZSTD_gpuEnc_getFor(cctx, (unsigned)cctx->requestedParams.gpuMatchFinder), &cParams);
     }
 #else

@@ -202,6 +202,14 @@ static void* FIO_allocLarge(size_t size)
     return malloc(size);
 }
 
+#ifdef FIO_GPU_FEED_PREFETCH
+/* G71 : EXM_THROW() on one of the writer threads. exit() is for the main thread only : it would
+ * run CUDA's cleanup next to the threads that use it. */
+static __thread int g_onWriterThread = 0;
+__attribute__((noreturn)) static void FIO_exit(int code);
+#define exit(code) FIO_exit(code)
+#endif
+
 static unsigned FIO_sparseWrite(FILE* file,
                                 const void* buffer, size_t bufferSize,
                                 const FIO_prefs_t* const prefs,
@@ -487,6 +495,7 @@ typedef struct {
     int      nextName;        /* the reader's : the next file to open */
     int      fd;              /* idem : the open one, -1 : none */
     U64      left;            /* idem : of its bytes */
+    int      skipTo;          /* G71 : files before this one are not wanted any more (atomic) */
     long long opened;         /* last chunk index whose file is known, -1 : none. This and
                                * the next four are protected by mx. */
     int      file[FIO_PF_MAXCHUNK];   /* the file it belongs to */
@@ -523,6 +532,7 @@ static int FIO_FeedPrefetcher_nextFile(FIO_FeedPrefetcher* pf, stat_t* st)
 {
     while (pf->nextName < pf->nbNames) {
         int const n = pf->nextName++;
+        if (n < __atomic_load_n(&pf->skipTo, __ATOMIC_ACQUIRE)) continue;
         if (!strcmp(pf->names[n], stdinmark)) continue;
         if (stat(pf->names[n], st) != 0 || !S_ISREG(st->st_mode) || (U64)st->st_size <= FIO_GPU_SERIES_MIN) continue;
         pf->fd = open(pf->names[n], O_RDONLY | O_NONBLOCK | O_CLOEXEC);   /* it may be a FIFO by now */
@@ -578,7 +588,7 @@ static int FIO_FeedPrefetcher_fillFromFiles(FIO_FeedPrefetcher* pf, long long c,
     int const prev = (int)((c + pf->nbSlots - 1) % pf->nbSlots);
     int const first = pf->fd < 0;
     size_t want, n = 0;
-    int stop;
+    int skip;
     stat_t st;
     int file = -1;
     if (first) {
@@ -600,15 +610,27 @@ static int FIO_FeedPrefetcher_fillFromFiles(FIO_FeedPrefetcher* pf, long long c,
     pf->opened = c;
     pthread_cond_signal(&(pf->cvReady));
     /* Chunk seq-1 is in use, those before are not. */
-    while (pf->fillPos == 0 && pf->lastIn[pf->fillBuf] >= 0 && pf->lastIn[pf->fillBuf] >= pf->seq - 1 && !pf->stop)
+    file = pf->file[i];
+    for (;;) {
+        skip = file < __atomic_load_n(&pf->skipTo, __ATOMIC_ACQUIRE);
+        if (skip || pf->stop || pf->fillPos != 0) break;
+        if (pf->lastIn[pf->fillBuf] < 0 || pf->lastIn[pf->fillBuf] < pf->seq - 1) break;
         pthread_cond_wait(&(pf->cvKick), &(pf->mx));
-    pf->lastIn[pf->fillBuf] = c;
-    pf->fillPos = MIN(pf->cap, (pf->fillPos + want + 4095) & ~(size_t)4095);
-    stop = pf->stop;
+    }
+    if (!skip) {
+        pf->lastIn[pf->fillBuf] = c;
+        pf->fillPos = MIN(pf->cap, (pf->fillPos + want + 4095) & ~(size_t)4095);
+    }
+    if (pf->stop) {
+        pthread_mutex_unlock(&(pf->mx));
+        return 0;
+    }
     pthread_mutex_unlock(&(pf->mx));
-    if (stop) return 0;
-    while (n < want) {
-        ssize_t const got = read(pf->fd, pf->at[i] + n, want - n);
+    /* If it is not wanted any more : an empty chunk, which nobody looks at, and no more of them.
+     * (The buffer may still be in use then, and has not been taken.) */
+    while (n < want && !skip) {
+        ssize_t const got = read(pf->fd, pf->at[i] + n, MIN(want - n, (size_t)(1 MB)));
+        skip = file < __atomic_load_n(&pf->skipTo, __ATOMIC_ACQUIRE);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) break;   /* the file has become shorter, or an error : see FIO_FeedPrefetcher_next() */
         n += (size_t)got;
@@ -755,7 +777,12 @@ static int FIO_FeedPrefetcher_start(FIO_FeedPrefetcher* pf, FILE* src, const cha
     for (j = 0; j < FIO_PF_MAXBUF; j++) pf->lastIn[j] = -1;
     pf->doneSeq = -1;
     {   void* bufs[FIO_PF_MAXBUF];
-        if (ZSTD_CCtx_borrowGpuInputBuffers(cctx, bufs, (unsigned)d, cap)) {
+        int hashLog = 0;
+        /* G71 : while they are lent, no other match finder can be created. Several files of
+         * different sizes may need that with a hashLog of the user's : it is limited by each
+         * file's window. The levels' own are not. */
+        if (names != NULL) (void)ZSTD_CCtx_getParameter(cctx, ZSTD_c_hashLog, &hashLog);
+        if (hashLog == 0 && ZSTD_CCtx_borrowGpuInputBuffers(cctx, bufs, (unsigned)d, cap)) {
             pf->lender = cctx;
             for (j = 0; j < d; j++) pf->buf[j] = (U8*)bufs[j];
     }   }
@@ -798,6 +825,8 @@ static int FIO_FeedPrefetcher_openFile(FIO_FeedPrefetcher* pf, int file, FILE* s
     int found = 0;
     int const valid = fstat(fileno(src), &st) == 0;
     pthread_mutex_lock(&(pf->mx));
+    __atomic_store_n(&pf->skipTo, file, __ATOMIC_RELEASE);
+    pthread_cond_signal(&(pf->cvKick));
     for (;;) {
         int i;
         while (pf->doneSeq < pf->seq && !pf->eof) pthread_cond_wait(&(pf->cvReady), &(pf->mx));
@@ -809,6 +838,7 @@ static int FIO_FeedPrefetcher_openFile(FIO_FeedPrefetcher* pf, int file, FILE* s
             found = valid && st.st_dev == then->st_dev && st.st_ino == then->st_ino && st.st_size == then->st_size
                  && FIO_sameTimes(&st, then);
             if (found) break;
+            __atomic_store_n(&pf->skipTo, file + 1, __ATOMIC_RELEASE);   /* not this one either */
         }
         /* The library may have started with it, and still be reading. */
         pthread_mutex_unlock(&(pf->mx));
@@ -941,6 +971,7 @@ typedef struct {
 static void* FIO_GpuWriter_thread(void* arg)
 {
     FIO_GpuWriter* const w = (FIO_GpuWriter*)arg;
+    g_onWriterThread = 1;
     pthread_mutex_lock(&w->mx);
     for (;;) {
         unsigned i;
@@ -1038,6 +1069,31 @@ static sigset_t g_savedMask;
 static struct sigaction g_savedAction;
 static void INThandler(int sig);
 
+/* Remove all outputs that are not complete, and let no other be created : the program ends.
+ * Not for the thread that is creating one. */
+static void FIO_removeUnfinished(void)
+{
+    int n;
+    const char* artefact;
+    __atomic_store_n(&g_interrupted, 1, __ATOMIC_SEQ_CST);
+    for (n = 0; n < 2000 && __atomic_load_n(&g_creating, __ATOMIC_SEQ_CST); n++) {
+        struct timespec const ms = { 0, 1000000 };
+        nanosleep(&ms, NULL);
+    }
+    artefact = __atomic_exchange_n(&g_artefact, NULL, __ATOMIC_SEQ_CST);
+    if (artefact) (void)UTIL_removeInDir(g_artefactDir, artefact);
+    for (n = 0; n < FIO_NB_LATE; n++)
+        if (__atomic_exchange_n(&g_late[n].unfinished, 0, __ATOMIC_ACQ_REL))
+            (void)UTIL_removeInDir(g_late[n].dir, g_late[n].name);
+}
+
+static void FIO_exit(int code)
+{
+    if (!g_onWriterThread) (exit)(code);
+    FIO_removeUnfinished();   /* also those of the files after this one, created already */
+    _exit(code);
+}
+
 static void FIO_waitForEnd(void)
 {
     for (;;) pause();   /* the handler ends the program */
@@ -1077,19 +1133,7 @@ static void INThandler(int sig)
     signal(sig, SIG_IGN);  /* this invocation generates a buggy warning in Visual Studio */
 #endif
 #ifdef FIO_GPU_FEED_PREFETCH
-    {   int n;
-        const char* artefact;
-        __atomic_store_n(&g_interrupted, 1, __ATOMIC_SEQ_CST);
-        for (n = 0; n < 2000 && __atomic_load_n(&g_creating, __ATOMIC_SEQ_CST); n++) {
-            struct timespec const ms = { 0, 1000000 };
-            nanosleep(&ms, NULL);
-        }
-        artefact = __atomic_exchange_n(&g_artefact, NULL, __ATOMIC_SEQ_CST);
-        if (artefact) (void)UTIL_removeInDir(g_artefactDir, artefact);
-        for (n = 0; n < FIO_NB_LATE; n++)
-            if (__atomic_exchange_n(&g_late[n].unfinished, 0, __ATOMIC_ACQ_REL))
-                (void)UTIL_removeInDir(g_late[n].dir, g_late[n].name);
-    }
+    FIO_removeUnfinished();
 #else
     if (g_artefact) {
         (void)UTIL_removeInDir(g_artefactDir, g_artefact);
@@ -1733,7 +1777,9 @@ FIO_openDstFile(FIO_ctx_t* fCtx, FIO_prefs_t* const prefs, int dir,
                             : O_WRONLY|O_TRUNC;
         int fd;
         FILE* f = NULL;
-        FIO_beginCreate();   /* the caller ends it */
+        /* The caller ends it. Not for what exists and is no file : opening a FIFO waits for its
+         * reader, and Ctrl-C must work then. */
+        if (!dstIsSpecial) FIO_beginCreate();
         fd = UTIL_openInDir(dir, dstFileName, openflags, (mode_t)mode);
         if (fd != -1 && dstIsSpecial && UTIL_isFdRegularFile(fd)) {
             /* replaced by a regular file since it was checked : don't write into it */
@@ -2263,6 +2309,7 @@ static int FIO_LateWriter_complete(FIO_LateFile* f, const U8* buf, unsigned n)
 static void* FIO_LateWriter_thread(void* arg)
 {
     FIO_LateWriter* const w = (FIO_LateWriter*)arg;
+    g_onWriterThread = 1;
     pthread_mutex_lock(&w->mx);
     for (;;) {
         unsigned n;
@@ -2290,10 +2337,11 @@ static void FIO_LateWriter_wait(FIO_LateWriter* w, unsigned nb)
     pthread_mutex_unlock(&w->mx);
 }
 
-/* An error in a later file : those before it are still to be completed. */
+/* An error in a later file : those before it are still to be completed. If that fails too, the
+ * writer ends the program at once (FIO_exit), so this does not wait forever. */
 static void FIO_LateWriter_atExit(void)
 {
-    if (g_lateWriter != NULL && !pthread_equal(pthread_self(), g_lateWriter->th))
+    if (g_lateWriter != NULL && !g_onWriterThread)
         FIO_LateWriter_wait(g_lateWriter, 0);
 }
 
@@ -2352,15 +2400,15 @@ static void FIO_LateWriter_commit(FIO_LateWriter* w, const char* dstName, const 
     pthread_mutex_unlock(&w->mx);
 }
 
-/* Before @srcName is opened : if it is a file that is still being written, or that is still to
- * be removed, wait for that. */
-static void FIO_LateWriter_waitForFile(FIO_LateWriter* w, const char* srcName)
+/* Before the source or the output @name is opened : if it is a file that is still being written,
+ * or that is still to be removed, wait for that. */
+static void FIO_LateWriter_waitForFile(FIO_LateWriter* w, const char* name)
 {
     stat_t st;
     UTIL_fileIdentity_t id;
     unsigned u;
-    if (!w->on || w->filled == 0 || !UTIL_stat(srcName, &st)) return;
-    id = UTIL_getFileIdentity(srcName, &st);
+    if (!w->on || w->filled == 0 || !UTIL_stat(name, &st)) return;
+    id = UTIL_getFileIdentity(name, &st);
     for (u = 0; u < FIO_NB_LATE && u < w->filled; u++) {   /* maybe completed already */
         const FIO_LateFile* const f = &w->file[u];
         if (UTIL_isSameFileIdentity(&f->dstIdentity, &id) || UTIL_isSameFileIdentity(&f->srcIdentity, &id)) {
@@ -4023,6 +4071,7 @@ int FIO_compressMultipleFilenames(FIO_ctx_t* const fCtx,
             }
 #ifdef FIO_GPU_FEED_PREFETCH
             FIO_LateWriter_waitForFile(&ress.late, srcFileName);
+            FIO_LateWriter_waitForFile(&ress.late, dstFileName);
 #endif
             if (gpuSeries) FIO_announceGpuFile(&ress, fCtx, inFileNamesTable);
             status = FIO_compressFilename_srcFile(fCtx, prefs, &ress, dstFileName, srcFileName, compressionLevel);

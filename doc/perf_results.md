@@ -1553,3 +1553,28 @@ median of 5 (hard disk : 2), ms :
 - Input in memory : as G69. Frames do not depend on it.
 
 Verified on the 3070 and 3060 : the checks of G69, against G69 (same frames).
+
+## G71 : review of G66 to G70 (2026-12-30)
+
+No new speed. The code for several files was read again as a whole. Each of these was
+reproduced with G70 (except where noted), and is gone :
+
+- Ctrl-C did nothing while an output FIFO waited for its reader : the signal was blocked while
+  any output was opened. Now only while a file is created.
+- Files that are skipped (--exclude-compressed, output not to be overwritten) were read
+  completely first, however large. The reader now leaves such a file at once.
+- A write error left the outputs of the next files behind, empty (30 of 30). All unfinished
+  outputs are removed, also the one with the error.
+- It also ended the program from the writer thread with CUDA in use, which may crash (not seen
+  in 40 runs). Writer threads now end it without CUDA's cleanup.
+- A second error, of another file, at the same time : zstd waited forever (6 of 13 runs with a
+  slowed writer).
+- Library : ZSTD_CCtx_setGpuNextInput(), then the end of the frame instead of that input : jobs
+  could still read the buffer when the caller was allowed to free it (address sanitizer).
+- CUDA was started for a series of files that are all too small for the GPU.
+- With the server and a hashLog of the user's that not all files allow (windowLog=25,
+  hashLog=24, files of 2 and 60 MB), the CPU did the rest.
+- `zstd --rm x.zst x` : x was refused if x.zst had not been removed yet.
+
+Verified on the 3070 and 3060 : the checks of G70, against G70 (same frames), and a test for
+each of the above.

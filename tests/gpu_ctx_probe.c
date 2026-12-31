@@ -51,6 +51,8 @@
  * - Next frame (ZSTD_CCtx_setGpuNextFrame, G67) : the GPU starts a frame while the one
  *   before is finished. It then comes as announced, or from elsewhere, or with another size
  *   or level, or after a reset, or its input is ready late; the frame after it too (G68). Always the same frames as without.
+ * - Next input that never comes (G71) : the frame ends with an empty call instead, and the
+ *   buffer is freed right after it, as zstd.h allows. For the sanitizers.
  *
  * Exit status : the number of bad frames. */
 
@@ -587,6 +589,42 @@ int main(void)
         ZSTD_freeCCtx(cctx);
         free(text);
         free(copy);
+    }
+
+    {   ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        size_t const size = (size_t)3 << 20;
+        int round;
+        if (!cctx) exit(100);
+        for (round = 0; round < 24; round++) {
+            char* const next = (char*)malloc(size);
+            static int ready;
+            static size_t loaded;
+            ZSTD_inBuffer ib;
+            ZSTD_outBuffer o;
+            size_t r;
+            if (!next) exit(100);
+            memcpy(next, src + 12345, size);
+            ready = 1;
+            loaded = size;
+            ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_gpuMatchFinder, 2 + round % 3);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 1 + round % 5);
+            ZSTD_CCtx_setGpuNextInput(cctx, next, size, &ready, &loaded);
+            ib.src = src; ib.size = size; ib.pos = 0;
+            o.dst = dst; o.size = cap; o.pos = 0;
+            r = ZSTD_compressStream2(cctx, &o, &ib, ZSTD_e_continue);
+            if (!ZSTD_isError(r)) {
+                ib.size = ib.pos = 0;
+                r = ZSTD_compressStream2(cctx, &o, &ib, ZSTD_e_end);
+            }
+            memset(next, 0, size);
+            free(next);
+            if (ZSTD_isError(r) || !decodes(dst, o.pos, src, size, NULL, 0)) {
+                fprintf(stderr, "bad frame : next input that never comes, round %d\n", round);
+                bad++;
+            }
+        }
+        ZSTD_freeCCtx(cctx);
     }
 
     /* how : 0, 1 : complete frame; 2 : abandoned half-way; 3 : never started;

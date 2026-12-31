@@ -1768,3 +1768,8 @@ many uncached files.
 
 Many small files that are not in memory : up to 38% less time on an SSD, 33% on a hard disk.
 Numbers in `doc/perf_results.md` (G70).
+
+## G71 (2026-12-30) : review of G66 to G70 - DONE
+
+Nine problems found by reading, all in the code for several files, and fixed. See
+`doc/perf_results.md` (G71).
