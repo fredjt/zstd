@@ -1461,3 +1461,42 @@ is 0.2% smaller, the rest is the same. One file per command : as G67.
 
 Verified on the 3070 and 3060 : the checks of G67, against G67 plus the last item (same
 frames); context probe (new : the second frame after the current one, also wrong or late).
+
+## G69 : small output files are written on another thread (2026-12-30)
+
+Of the ~0.9 ms per file of 1 MB that G68 left, the main thread spent 0.3 writing and closing
+the output, with the GPU and the encoder threads waiting for the next file. In a series, a
+file of up to 8 MB now goes to a writer thread as a whole : content, metadata, close, --rm.
+The main thread still opens it (with the questions and refusals that go with it). Up to 3
+files are pending. Larger files keep their own writer (G51); not for a single output
+(-c, -o). ZSTD_GPU_WRITER=0 turns it off.
+
+- Ctrl-C removes all unfinished outputs. The handler and the writer take a file's flag
+  atomically : either it is removed, or it is complete and only then --rm removes the source.
+- Older gaps, found by interrupting ~1500 runs of G65, G68 and this : ~1 in 100 left an
+  output behind, empty (the signal came between creating a file and telling the handler) or
+  cut (large files : it was told to forget the file before the close had written the last
+  buffer). No source was lost. Both are closed, for decompression too : the signal waits
+  while a file is created, and a file is known to the handler until it is closed.
+- An input that is a pending output, or its source, is waited for ("zstd a a.zst").
+- If a later file ends the program, those before it are completed (atexit).
+- A file that cannot be closed properly counts as failed at the end, as before.
+
+CLI wall, -3 -T4, /usr/lib as files, output to memory, median of 2 :
+
+| | G68 | **G69** | G68, server | **G69, server** |
+|---|---|---|---|---|
+| 3070, 256 x 1 MB | 509 ms | **446 ms** | 248 ms | **182 ms** |
+| 3070, 64 x 4 MB | 379 ms | **340 ms** | 202 ms | **153 ms** |
+| 3060, 256 x 1 MB | 507 ms | **479 ms** | 272 ms | **238 ms** |
+| 3060, 64 x 4 MB | 427 ms | 407 ms | 242 ms | 236 ms |
+
+Files of 16 and 64 MB, and one file per command : as G68. (G68's 16 x 16 MB on the 3060
+without a server looked 5% slower than G67's. 17 alternating rounds : 421 and 422 ms.)
+
+Verified on the 3070 and 3060 : the checks of G68, against G68 (same frames); new, with and
+without a server : metadata, inputs that are outputs, a file given twice, write errors, a
+later file that ends the program, a read-only directory, and Ctrl-C at random times (2632
+runs on both cards, 811 of decompression : no partial output, no file lost); random delays in
+the writer. The scripts now
+also report tests that have not given a result.

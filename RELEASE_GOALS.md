@@ -1753,3 +1753,9 @@ has two files queued, the reader is further ahead, idle encoder threads take the
 jobs, and the CPU start is counted in thread time. Numbers in `doc/perf_results.md` (G68).
 Next candidate : creating and writing the output takes 0.4 of the ~0.9 ms per file, on the
 main thread.
+
+## G69 (2026-12-30) : small output files are written on another thread - DONE, positive
+
+With the server, 256 files of 1 MB : 0.18 s instead of 0.25 (3070). Ctrl-C no longer leaves an
+incomplete output now and then, which it did before too. Numbers in `doc/perf_results.md`
+(G69).

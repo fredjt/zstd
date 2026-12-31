@@ -982,15 +982,81 @@ static void FIO_GpuWriter_stop(FIO_GpuWriter* w)
 **************************************/
 static const char* g_artefact = NULL;
 static int g_artefactDir = -1;
+#ifdef FIO_GPU_FEED_PREFETCH
+/* G69 : files that another thread is still writing (FIO_LateWriter). Whoever takes back
+ * `unfinished` decides : the handler removes the file, or the thread has completed it, and
+ * may remove its source. */
+#define FIO_NB_LATE 3   /* FIO_GW_NBBUF : same buffers */
+static struct { int unfinished; int dir; const char* name; } g_late[FIO_NB_LATE];
+
+/* The handler may run on any thread while this one goes on. So g_artefact is also taken
+ * by an exchange, and a file is either being created, or known to the handler :
+ * - g_creating : from just before it is created until addHandler(). The handler waits for that
+ *   (it runs on another thread then : this one has blocked the signal).
+ * - g_interrupted : the handler has started, no new file any more. */
+static int g_creating = 0;
+static int g_interrupted = 0;
+static sigset_t g_savedMask;
+static struct sigaction g_savedAction;
+static void INThandler(int sig);
+
+static void FIO_waitForEnd(void)
+{
+    for (;;) pause();   /* the handler ends the program */
+}
+
+static void FIO_beginCreate(void)
+{
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &set, &g_savedMask);
+    sigaction(SIGINT, NULL, &g_savedAction);
+    __atomic_store_n(&g_creating, 1, __ATOMIC_SEQ_CST);
+    signal(SIGINT, INThandler);
+    if (__atomic_load_n(&g_interrupted, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&g_creating, 0, __ATOMIC_SEQ_CST);
+        FIO_waitForEnd();
+    }
+}
+
+/* After addHandler(), or if there is nothing to add. Does nothing without FIO_beginCreate(). */
+static void FIO_endCreate(void)
+{
+    if (!g_creating) return;
+    if (g_artefact == NULL) sigaction(SIGINT, &g_savedAction, NULL);
+    __atomic_store_n(&g_creating, 0, __ATOMIC_SEQ_CST);
+    pthread_sigmask(SIG_SETMASK, &g_savedMask, NULL);
+}
+#else
+#  define FIO_beginCreate() ((void)0)
+#  define FIO_endCreate() ((void)0)
+#endif
 static void INThandler(int sig)
 {
     assert(sig==SIGINT); (void)sig;
 #if !defined(_MSC_VER)
     signal(sig, SIG_IGN);  /* this invocation generates a buggy warning in Visual Studio */
 #endif
+#ifdef FIO_GPU_FEED_PREFETCH
+    {   int n;
+        const char* artefact;
+        __atomic_store_n(&g_interrupted, 1, __ATOMIC_SEQ_CST);
+        for (n = 0; n < 2000 && __atomic_load_n(&g_creating, __ATOMIC_SEQ_CST); n++) {
+            struct timespec const ms = { 0, 1000000 };
+            nanosleep(&ms, NULL);
+        }
+        artefact = __atomic_exchange_n(&g_artefact, NULL, __ATOMIC_SEQ_CST);
+        if (artefact) (void)UTIL_removeInDir(g_artefactDir, artefact);
+        for (n = 0; n < FIO_NB_LATE; n++)
+            if (__atomic_exchange_n(&g_late[n].unfinished, 0, __ATOMIC_ACQ_REL))
+                (void)UTIL_removeInDir(g_late[n].dir, g_late[n].name);
+    }
+#else
     if (g_artefact) {
         (void)UTIL_removeInDir(g_artefactDir, g_artefact);
     }
+#endif
     DISPLAY("\n");
 #ifdef ZSTD_CUDA
     /* G60 : exit() would run CUDA's cleanup next to the threads that use it, which
@@ -1007,7 +1073,11 @@ static void addHandler(int dir, char const* dstFileName, const stat_t* dstFileSt
 {
     if (dstFileStat != NULL && UTIL_isRegularFileStat(dstFileStat)) {
         g_artefactDir = dir;
+#ifdef FIO_GPU_FEED_PREFETCH
+        __atomic_store_n(&g_artefact, dstFileName, __ATOMIC_SEQ_CST);
+#else
         g_artefact = dstFileName;
+#endif
         signal(SIGINT, INThandler);
     } else {
         g_artefact = NULL;
@@ -1017,8 +1087,16 @@ static void addHandler(int dir, char const* dstFileName, const stat_t* dstFileSt
 /* Idempotent */
 static void clearHandler(void)
 {
+#ifdef FIO_GPU_FEED_PREFETCH
+    int late = 0, n;
+    int const artefact = __atomic_exchange_n(&g_artefact, NULL, __ATOMIC_SEQ_CST) != NULL;
+    if (__atomic_load_n(&g_interrupted, __ATOMIC_SEQ_CST)) FIO_waitForEnd();   /* it may be removing the file */
+    for (n = 0; n < FIO_NB_LATE; n++) late |= __atomic_load_n(&g_late[n].unfinished, __ATOMIC_ACQUIRE);
+    if (artefact && !late) signal(SIGINT, SIG_DFL);
+#else
     if (g_artefact) signal(SIGINT, SIG_DFL);
     g_artefact = NULL;
+#endif
     g_artefactDir = -1;
 }
 
@@ -1615,8 +1693,10 @@ FIO_openDstFile(FIO_ctx_t* fCtx, FIO_prefs_t* const prefs, int dir,
         const int openflags = !dstExists ? O_WRONLY|O_CREAT|O_EXCL
                             : dstIsSpecial ? O_WRONLY
                             : O_WRONLY|O_TRUNC;
-        int fd = UTIL_openInDir(dir, dstFileName, openflags, (mode_t)mode);
+        int fd;
         FILE* f = NULL;
+        FIO_beginCreate();   /* the caller ends it */
+        fd = UTIL_openInDir(dir, dstFileName, openflags, (mode_t)mode);
         if (fd != -1 && dstIsSpecial && UTIL_isFdRegularFile(fd)) {
             /* replaced by a regular file since it was checked : don't write into it */
             close(fd);
@@ -2079,6 +2159,202 @@ static ZSTD_outBuffer setOutBuffer(void* buf, size_t s, size_t pos)
 /* **********************************************************************
  *  Compression
  ************************************************************************/
+#ifdef FIO_GPU_FEED_PREFETCH
+/* *************************************
+*  FIO_LateWriter : write and close the small files of a series on another thread (G69)
+***************************************/
+/* The next file is compressed meanwhile. A file's frame is in one buffer then. Everything
+ * that follows it is done in the same order as FIO_compressFilename_dstFile() and
+ * FIO_compressFilename_srcFile() do it : metadata, close, --rm. An error while writing ends
+ * the program, as it does there. */
+typedef struct {
+    FIO_SyncCompressIO io;      /* only the output's side */
+    FIO_prefs_t prefs;          /* the caller's change from file to file */
+    size_t   size;
+    int      transferStat;
+    stat_t   srcStat;
+    int      dstStatValid;
+    UTIL_fileIdentity_t dstIdentity;
+    UTIL_fileIdentity_t srcIdentity;
+    int      dstDir;
+    int      srcDir;
+    char*    dstName;
+    char*    srcName;
+    int      removeSrc;
+} FIO_LateFile;
+
+typedef struct {
+    int      on;
+    U8*      buf[FIO_NB_LATE];
+    FIO_LateFile file[FIO_NB_LATE];
+    unsigned filled;            /* files handed over so far */
+    unsigned written;           /* files completed so far */
+    unsigned nbFailed;
+    int      stop;
+    pthread_t th;
+    pthread_mutex_t mx;
+    pthread_cond_t  cv;         /* both directions, like FIO_GpuWriter's */
+} FIO_LateWriter;
+
+static FIO_LateWriter* g_lateWriter = NULL;   /* for FIO_LateWriter_atExit() */
+
+static int FIO_LateWriter_complete(FIO_LateFile* f, const U8* buf, unsigned n)
+{
+    int const fd = fileno(f->io.dstFile);
+    int failed = 0;
+    FIO_SyncCompressIO_commitOut(&f->io, buf, f->size);
+    if (f->transferStat) UTIL_setFDStat(fd, f->dstName, &f->srcStat);
+    if (FIO_SyncCompressIO_closeDst(&f->io)) {
+        DISPLAYLEVEL(1, "zstd: %s: %s \n", f->dstName, strerror(errno));
+        failed = 1;
+    }
+    if (f->transferStat) UTIL_utimeInDir(f->dstDir, f->dstName, &f->srcStat);
+    if (!__atomic_exchange_n(&g_late[n].unfinished, 0, __ATOMIC_ACQ_REL))
+        FIO_waitForEnd();   /* interrupted : it has been removed, or is about to be */
+    if (failed) {
+        if (f->dstStatValid) FIO_removeFile(f->dstDir, f->dstName, &f->dstIdentity);
+    } else if (f->removeSrc) {
+        if (FIO_removeFile(f->srcDir, f->srcName, &f->srcIdentity))
+            EXM_THROW(1, "zstd: %s: %s", f->srcName, strerror(errno));
+    }
+    UTIL_closeParentDir(f->dstDir, f->srcDir);
+    UTIL_closeParentDir(f->srcDir, -1);
+    return failed;
+}
+
+static void* FIO_LateWriter_thread(void* arg)
+{
+    FIO_LateWriter* const w = (FIO_LateWriter*)arg;
+    pthread_mutex_lock(&w->mx);
+    for (;;) {
+        unsigned n;
+        int failed;
+        while (w->written == w->filled && !w->stop) pthread_cond_wait(&w->cv, &w->mx);
+        if (w->written == w->filled) break;
+        n = w->written % FIO_NB_LATE;
+        pthread_mutex_unlock(&w->mx);
+        failed = FIO_LateWriter_complete(&w->file[n], w->buf[n], n);
+        pthread_mutex_lock(&w->mx);
+        w->nbFailed += failed;
+        w->written++;
+        pthread_cond_signal(&w->cv);
+    }
+    pthread_mutex_unlock(&w->mx);
+    return NULL;
+}
+
+/* Wait until at most @nb files are left to write. */
+static void FIO_LateWriter_wait(FIO_LateWriter* w, unsigned nb)
+{
+    if (!w->on) return;
+    pthread_mutex_lock(&w->mx);
+    while (w->filled - w->written > nb) pthread_cond_wait(&w->cv, &w->mx);
+    pthread_mutex_unlock(&w->mx);
+}
+
+/* An error in a later file : those before it are still to be completed. */
+static void FIO_LateWriter_atExit(void)
+{
+    if (g_lateWriter != NULL && !pthread_equal(pthread_self(), g_lateWriter->th))
+        FIO_LateWriter_wait(g_lateWriter, 0);
+}
+
+/* If it cannot be, the files are written as usual. */
+static void FIO_LateWriter_start(FIO_LateWriter* w, FIO_SyncCompressIO* io, FIO_GpuBuffers* own)
+{
+    static int registered = 0;
+    int j;
+    assert(FIO_NB_LATE == FIO_GW_NBBUF);
+    w->buf[0] = io->outBuffer;
+    for (j = 1; j < FIO_NB_LATE; j++) {
+        if (own->out[j] == NULL) own->out[j] = (U8*)FIO_allocLarge(io->outCapacity);
+        w->buf[j] = own->out[j];
+        if (w->buf[j] == NULL) return;
+    }
+    if (!registered && atexit(FIO_LateWriter_atExit) != 0) return;
+    registered = 1;
+    if (pthread_mutex_init(&w->mx, NULL) != 0) return;
+    if (pthread_cond_init(&w->cv, NULL) != 0) {
+        pthread_mutex_destroy(&w->mx);
+        return;
+    }
+    if (pthread_create(&w->th, NULL, FIO_LateWriter_thread, w) != 0) {
+        pthread_cond_destroy(&w->cv);
+        pthread_mutex_destroy(&w->mx);
+        return;
+    }
+    w->on = 1;
+    g_lateWriter = w;
+}
+
+/* The buffer for the next file. */
+static U8* FIO_LateWriter_buffer(FIO_LateWriter* w)
+{
+    FIO_LateWriter_wait(w, FIO_NB_LATE - 1);
+    return w->buf[w->filled % FIO_NB_LATE];   /* only this thread changes `filled` */
+}
+
+/* The file whose parts have been set in file[filled]. The names are copied. */
+static void FIO_LateWriter_commit(FIO_LateWriter* w, const char* dstName, const char* srcName)
+{
+    unsigned const n = w->filled % FIO_NB_LATE;
+    FIO_LateFile* const f = &w->file[n];
+    free(f->dstName);
+    free(f->srcName);
+    f->dstName = strdup(dstName);
+    f->srcName = strdup(srcName);
+    if (f->dstName == NULL || f->srcName == NULL) EXM_THROW(30, "allocation error : not enough memory");
+    g_late[n].dir = f->dstDir;
+    g_late[n].name = f->dstName;
+    __atomic_store_n(&g_late[n].unfinished, f->dstStatValid, __ATOMIC_RELEASE);
+    clearHandler();   /* from here on, g_late[] tells the handler about it */
+    pthread_mutex_lock(&w->mx);
+    w->filled++;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mx);
+}
+
+/* Before @srcName is opened : if it is a file that is still being written, or that is still to
+ * be removed, wait for that. */
+static void FIO_LateWriter_waitForFile(FIO_LateWriter* w, const char* srcName)
+{
+    stat_t st;
+    UTIL_fileIdentity_t id;
+    unsigned u;
+    if (!w->on || w->filled == 0 || !UTIL_stat(srcName, &st)) return;
+    id = UTIL_getFileIdentity(srcName, &st);
+    for (u = 0; u < FIO_NB_LATE && u < w->filled; u++) {   /* maybe completed already */
+        const FIO_LateFile* const f = &w->file[u];
+        if (UTIL_isSameFileIdentity(&f->dstIdentity, &id) || UTIL_isSameFileIdentity(&f->srcIdentity, &id)) {
+            FIO_LateWriter_wait(w, 0);
+            return;
+    }   }
+}
+
+/* Complete all files. @return : how many of them have failed. */
+static unsigned FIO_LateWriter_stop(FIO_LateWriter* w)
+{
+    int j;
+    if (!w->on) return 0;
+    pthread_mutex_lock(&w->mx);
+    w->stop = 1;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mx);
+    pthread_join(w->th, NULL);
+    g_lateWriter = NULL;
+    w->on = 0;
+    if (w->filled) signal(SIGINT, SIG_DFL);   /* clearHandler() may have left it, for these files */
+    pthread_cond_destroy(&w->cv);
+    pthread_mutex_destroy(&w->mx);
+    for (j = 0; j < FIO_NB_LATE; j++) {
+        free(w->file[j].dstName);
+        free(w->file[j].srcName);
+        w->file[j].dstName = w->file[j].srcName = NULL;
+    }
+    return w->nbFailed;
+}
+#endif /* FIO_GPU_FEED_PREFETCH */
+
 typedef struct {
     FIO_Dict_t dict;
     const char* dictFileName;
@@ -2088,6 +2364,10 @@ typedef struct {
 #ifdef FIO_GPU_FEED_PREFETCH
     FIO_GpuBuffers gpuBufs;
     FIO_FeedPrefetcher series;   /* G67 : reads several files ahead, if series.thStarted */
+    FIO_LateWriter late;         /* G69 : writes small ones, if late.on */
+    int lateFrame;               /* the current file's frame is in its buffer, of ... */
+    size_t lateSize;             /* ... this size, not written yet */
+    int lateFile;                /* and it is to complete the file */
 #endif
 } cRess_t;
 
@@ -2280,6 +2560,7 @@ static void FIO_freeCResources(cRess_t* const ress)
     FIO_SyncCompressIO_destroy(&ress->io);
 #ifdef FIO_GPU_FEED_PREFETCH
     ZSTD_CCtx_reset(ress->cctx, ZSTD_reset_session_only);   /* it may have started another file */
+    (void)FIO_LateWriter_stop(&ress->late);
     FIO_FeedPrefetcher_stop(&ress->series);
     ZSTD_CCtx_setGpuInputBuffers(ress->cctx, NULL, 0, 0);
     FIO_GpuBuffers_free(&ress->gpuBufs);
@@ -2583,6 +2864,7 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
     int primeOn = 0;   /* G35b : hand the filling buffer to the GPU look-ahead */
     FIO_GpuWriter gw;
     int gwOn = 0;      /* G51 : write on another thread */
+    int lateOn = 0;    /* G69 : idem, all of the file at once */
 #endif
 
     /* stats */
@@ -2635,6 +2917,11 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
      * feed chunk (nothing to overlap) ; ZSTD_GPU_FEED_PREFETCH=0 forces the
      * old synchronous path. */
     memset(&ownPf, 0, sizeof(ownPf));
+    ress->lateFrame = 0;
+    if (ress->late.on) {
+        lateOn = fileSize != UTIL_FILESIZE_UNKNOWN && fileSize <= (U64)syncIO->inCapacity;
+        if (!lateOn) FIO_LateWriter_wait(&ress->late, 0);   /* its buffers are needed below */
+    }
     if (prefs->gpuEnabled) {
         const char* const pfEnv = getenv("ZSTD_GPU_FEED_PREFETCH");
         int const pfEnvOff = (pfEnv != NULL) && (strcmp(pfEnv, "0") == 0);
@@ -2732,7 +3019,7 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
 
             size_t const oldIPos = inBuff.pos;
 #ifdef FIO_GPU_FEED_PREFETCH
-            ZSTD_outBuffer outBuff = setOutBuffer( gwOn ? FIO_GpuWriter_buffer(&gw) : syncIO->outBuffer, syncIO->outCapacity, 0 );
+            ZSTD_outBuffer outBuff = setOutBuffer( gwOn ? FIO_GpuWriter_buffer(&gw) : lateOn ? FIO_LateWriter_buffer(&ress->late) : syncIO->outBuffer, syncIO->outCapacity, 0 );
 #else
             ZSTD_outBuffer outBuff = setOutBuffer( syncIO->outBuffer, syncIO->outCapacity, 0 );
 #endif
@@ -2754,9 +3041,12 @@ FIO_compressZstdFrame(FIO_ctx_t* const fCtx,
             if (outBuff.pos) {
 #ifdef FIO_GPU_FEED_PREFETCH
                 if (gwOn) FIO_GpuWriter_commit(&gw, outBuff.pos);
-                else
+                else if (lateOn && compressedfilesize == 0 && directive == ZSTD_e_end && stillToFlush == 0) {
+                    ress->lateFrame = 1;   /* the whole frame : see FIO_compressFilename_dstFile() */
+                    ress->lateSize = outBuff.pos;
+                } else
 #endif
-                FIO_SyncCompressIO_commitOut(syncIO, syncIO->outBuffer, outBuff.pos);
+                FIO_SyncCompressIO_commitOut(syncIO, outBuff.dst, outBuff.pos);
                 compressedfilesize += outBuff.pos;
             }
 
@@ -3049,7 +3339,7 @@ static int FIO_compressFilename_dstFile(FIO_ctx_t* const fCtx,
         DISPLAYLEVEL(6, "FIO_compressFilename_dstFile: opening dst: %s \n", dstFileName);
         {
             FILE *dstFile = FIO_openDstFile(fCtx, prefs, dstDir, srcFileName, openedSrcStat, dstFileName, dstFileInitialPermissions);
-            if (dstFile==NULL) return 1;
+            if (dstFile==NULL) { FIO_endCreate(); return 1; }
             dstFd = fileno(dstFile);
             /* identity of the file just created : on failure, remove only that one */
             if (strcmp(dstFileName, stdoutmark))
@@ -3060,13 +3350,34 @@ static int FIO_compressFilename_dstFile(FIO_ctx_t* const fCtx,
         }
         /* Must only be added after FIO_openDstFile() succeeds. */
         addHandler(dstDir, dstFileName, dstFileStatValid ? &dstFileStat : NULL);
+        FIO_endCreate();
     }
 
     result = FIO_compressFilename_internal(fCtx, prefs, ress, dstFileName, srcFileName, fileSize, compressionLevel);
 
-    if (closeDstFile) {
-        clearHandler();
+#ifdef FIO_GPU_FEED_PREFETCH
+    if (ress->lateFrame) {
+        FIO_LateWriter* const w = &ress->late;
+        ress->lateFrame = 0;
+        if (closeDstFile && result == 0 && dstFileStatValid && UTIL_isRegularFileStat(&dstFileStat)) {
+            FIO_LateFile* const f = &w->file[w->filled % FIO_NB_LATE];
+            f->prefs = *prefs;
+            f->io = ress->io;
+            f->io.prefs = &f->prefs;
+            f->size = ress->lateSize;
+            f->transferStat = transferStat;
+            f->srcStat = *srcFileStat;
+            f->dstStatValid = dstFileStatValid;
+            f->dstIdentity = dstIdentity;
+            ress->io.dstFile = NULL;
+            ress->lateFile = 1;   /* the caller adds the rest */
+            return 0;
+        }
+        FIO_SyncCompressIO_commitOut(&ress->io, FIO_LateWriter_buffer(w), ress->lateSize);
+    }
+#endif
 
+    if (closeDstFile) {
         if (transferStat) {
             UTIL_setFDStat(dstFd, dstFileName, srcFileStat);
         }
@@ -3080,6 +3391,8 @@ static int FIO_compressFilename_dstFile(FIO_ctx_t* const fCtx,
         if (transferStat) {
             UTIL_utimeInDir(dstDir, dstFileName, srcFileStat);
         }
+
+        clearHandler();   /* not before : what is still buffered is written by the close */
 
         if ( (result != 0)
           && strcmp(dstFileName, stdoutmark)
@@ -3275,6 +3588,23 @@ FIO_compressFilename_srcFile(FIO_ctx_t* const fCtx,
             dstFileName, srcFileName,
             &srcFileStat, compressionLevel);
     FIO_SyncCompressIO_clearSrc(&ress->io);
+
+#ifdef FIO_GPU_FEED_PREFETCH
+    if (ress->lateFile) {
+        FIO_LateFile* const f = &ress->late.file[ress->late.filled % FIO_NB_LATE];
+        ress->lateFile = 0;
+        if (srcFile != NULL && fclose(srcFile)) {
+            DISPLAYLEVEL(1, "zstd: %s: %s \n", srcFileName, strerror(errno));
+            result = 1;
+        }
+        f->removeSrc = prefs->removeSrcFile && result == 0 && strcmp(srcFileName, stdinmark);
+        f->srcIdentity = srcIdentity;
+        f->dstDir = dstDir;
+        f->srcDir = srcDir;
+        FIO_LateWriter_commit(&ress->late, dstFileName, srcFileName);
+        return result;
+    }
+#endif
 
     if (srcFile != NULL && fclose(srcFile)) {
         DISPLAYLEVEL(1, "zstd: %s: %s \n", srcFileName, strerror(errno));
@@ -3596,6 +3926,7 @@ int FIO_compressMultipleFilenames(FIO_ctx_t* const fCtx,
             return 1;
         }
         dstFile = FIO_openDstFile(fCtx, prefs, dstDir, NULL, NULL, outFileName, DEFAULT_FILE_PERMISSIONS);
+        FIO_endCreate();
         /* The shared output is only used through its stream after opening. */
         UTIL_closeParentDir(dstDir, -1);
         if (dstFile == NULL) {  /* could not open outFileName */
@@ -3631,6 +3962,10 @@ int FIO_compressMultipleFilenames(FIO_ctx_t* const fCtx,
 
 #ifdef FIO_GPU_FEED_PREFETCH
         if (gpuSeries) FIO_startGpuSeries(&ress, prefs, fCtx, inFileNamesTable);
+        if (ress.series.thStarted) {
+            const char* const env = getenv("ZSTD_GPU_WRITER");
+            if (env == NULL || strcmp(env, "0") != 0) FIO_LateWriter_start(&ress.late, &ress.io, &ress.gpuBufs);
+        }
 #endif
         for (; fCtx->currFileIdx < fCtx->nbFilesTotal; ++fCtx->currFileIdx) {
             const char* const srcFileName = inFileNamesTable[fCtx->currFileIdx];
@@ -3648,11 +3983,20 @@ int FIO_compressMultipleFilenames(FIO_ctx_t* const fCtx,
             } else {
                 dstFileName = FIO_determineCompressedName(srcFileName, outDirName, suffix);  /* cannot fail */
             }
+#ifdef FIO_GPU_FEED_PREFETCH
+            FIO_LateWriter_waitForFile(&ress.late, srcFileName);
+#endif
             if (gpuSeries) FIO_announceGpuFile(&ress, fCtx, inFileNamesTable);
             status = FIO_compressFilename_srcFile(fCtx, prefs, &ress, dstFileName, srcFileName, compressionLevel);
             if (!status) fCtx->nbFilesProcessed++;
             error |= status;
         }
+#ifdef FIO_GPU_FEED_PREFETCH
+        {   unsigned const nbFailed = FIO_LateWriter_stop(&ress.late);
+            fCtx->nbFilesProcessed -= (int)nbFailed;
+            error |= nbFailed != 0;
+        }
+#endif
     }
 
     if (FIO_shouldDisplayMultipleFileSummary(fCtx)) {
@@ -4230,7 +4574,7 @@ static int FIO_decompressDstFile(FIO_ctx_t* const fCtx,
         dstFile = FIO_openDstFile(fCtx, prefs, dstDir, srcFileName,
                                   strcmp(srcFileName, stdinmark) ? srcFileStat : NULL,
                                   dstFileName, dstFilePermissions);
-        if (dstFile==NULL) return 1;
+        if (dstFile==NULL) { FIO_endCreate(); return 1; }
         dstFd = fileno(dstFile);
         /* identity of the file just created : on failure, remove only that one */
         if (strcmp(dstFileName, stdoutmark))
@@ -4244,13 +4588,12 @@ static int FIO_decompressDstFile(FIO_ctx_t* const fCtx,
          * and the user presses Ctrl-C when asked if they wish to overwrite.
          */
         addHandler(dstDir, dstFileName, dstFileStatValid ? &dstFileStat : NULL);
+        FIO_endCreate();
     }
 
     result = FIO_decompressFrames(fCtx, ress, prefs, dstFileName, srcFileName);
 
     if (releaseDstFile) {
-        clearHandler();
-
         if (transferStat) {
             UTIL_setFDStat(dstFd, dstFileName, srcFileStat);
         }
@@ -4263,6 +4606,8 @@ static int FIO_decompressDstFile(FIO_ctx_t* const fCtx,
         if (transferStat) {
             UTIL_utimeInDir(dstDir, dstFileName, srcFileStat);
         }
+
+        clearHandler();   /* not before : what is still buffered is written by the close */
 
         if ( (result != 0)  /* operation failure */
           && strcmp(dstFileName, stdoutmark)  /* special case : don't remove() stdout */
@@ -4549,6 +4894,7 @@ FIO_decompressMultipleFilenames(FIO_ctx_t* const fCtx,
                 return 1;
             }
             dstFile = FIO_openDstFile(fCtx, prefs, dstDir, NULL, NULL, outFileName, DEFAULT_FILE_PERMISSIONS);
+            FIO_endCreate();
             UTIL_closeParentDir(dstDir, -1);
             if (dstFile == 0) EXM_THROW(19, "cannot open %s", outFileName);
             AIO_WritePool_setFile(ress.writeCtx, dstFile);
