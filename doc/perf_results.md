@@ -1531,3 +1531,25 @@ takes 0.2 s more to be on the disk, 0.8 s as 256 files). "Uncached" : the input 
 | Hard disk, 256 x 1 MB | 2464 | 2235 | 1891 | 1728 | 1610 | 2445 |
 
   So the CLI's reader could save about a third there by announcing the next ~16 files.
+
+## G70 : the next small files are loaded ahead (2026-12-30)
+
+As proposed above : the reader thread of a series tells the kernel about the next files
+(posix_fadvise(WILLNEED)), up to 16 of them, while less than 32 MB are ahead. Files that the CPU
+compresses are included. Input that is not in memory, GPU server, output to memory, 3070, -T4,
+median of 5 (hard disk : 2), ms :
+
+| | SSD : cat | G69 | **G70** | Hard disk : cat | G69 | **G70** |
+|---|---|---|---|---|---|---|
+| 256 x 1 MB | 845 | 904 | **561** | 2861 | 3138 | **2320** |
+| 64 x 4 MB | 579 | 825 | **531** | 1857 | 2197 | **1804** |
+| 380 files, 20 KB to 2 MB | 813 | 877 | **638** | 2479 | 2952 | **1969** |
+| 8 x 32 MB | 509 | 562 | 561 | 1631 | 1655 | 1669 |
+
+- Faster than `cat` for the small ones, which does not do this.
+- Not for files over 8 MB : announcing their start made 8 x 32 MB slower on the SSD (568 to 621 ms),
+  announcing all of them piece by piece too (646). Within a large file the kernel keeps the disk
+  busy by itself.
+- Input in memory : as G69. Frames do not depend on it.
+
+Verified on the 3070 and 3060 : the checks of G69, against G69 (same frames).

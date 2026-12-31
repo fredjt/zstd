@@ -1763,3 +1763,8 @@ incomplete output now and then, which it did before too. Numbers in `doc/perf_re
 Measured afterwards on real disks (`doc/perf_results.md`, Real disks) : uncached input is limited by
 the disk. Next candidate : have the kernel read the next ~16 files of a series ahead, ~1/3 less for
 many uncached files.
+
+## G70 (2026-12-30) : the next small files are loaded ahead - DONE, positive
+
+Many small files that are not in memory : up to 38% less time on an SSD, 33% on a hard disk.
+Numbers in `doc/perf_results.md` (G70).

@@ -456,6 +456,8 @@ static void FIO_SyncCompressIO_finish(FIO_SyncCompressIO* io)
  * it, and the alternation disappears. */
 #define FIO_PF_MAXBUF 4
 #define FIO_PF_MAXCHUNK 16
+#define FIO_PF_ANNOUNCE 16
+#define FIO_PF_ANNOUNCE_BYTES (32 MB)
 typedef struct {
     U8*      buf[FIO_PF_MAXBUF]; /* the ring of feed buffers */
     size_t   cap;         /* capacity of each buffer */
@@ -495,6 +497,8 @@ typedef struct {
     int      fillBuf;         /* where it is */
     size_t   fillPos;
     long long lastIn[FIO_PF_MAXBUF];   /* last chunk in each buffer, -1 : none */
+    int      nextAnnounced;   /* G70 : first file that the kernel has not been told about */
+    size_t   announced[FIO_PF_ANNOUNCE];   /* file n's bytes that it has, at n % FIO_PF_ANNOUNCE */
 } FIO_FeedPrefetcher;
 
 /* Has a file not been written to in between ? */
@@ -533,6 +537,39 @@ static int FIO_FeedPrefetcher_nextFile(FIO_FeedPrefetcher* pf, stat_t* st)
     return -1;
 }
 
+/* G70 : have the kernel load the next files. It reads ahead within a file, but not from one to
+ * the next, so the disk would have nothing to do between them. Only files of one chunk, and not
+ * before the current one is at its last chunk : within a large file, the kernel keeps the disk
+ * busy by itself, and is only disturbed. Files that are left to the CPU are included.
+ * Nothing depends on it : whatever goes wrong here is left to when the file is read. */
+static void FIO_FeedPrefetcher_announceFiles(FIO_FeedPrefetcher* pf)
+{
+#ifdef POSIX_FADV_WILLNEED
+    U64 ahead = pf->left;   /* of the current file */
+    int n;
+    if (pf->left > pf->cap) return;
+    if (pf->nextAnnounced < pf->nextName) pf->nextAnnounced = pf->nextName;
+    for (n = pf->nextName; n < pf->nextAnnounced; n++) ahead += pf->announced[n % FIO_PF_ANNOUNCE];
+    for (; n < pf->nbNames && n < pf->nextName + FIO_PF_ANNOUNCE && ahead < FIO_PF_ANNOUNCE_BYTES; n++) {
+        stat_t st;
+        size_t size = 0;
+        if (strcmp(pf->names[n], stdinmark) && stat(pf->names[n], &st) == 0 && S_ISREG(st.st_mode)
+         && st.st_size > 0 && (U64)st.st_size <= pf->cap) {
+            int const fd = open(pf->names[n], O_RDONLY | O_NONBLOCK | O_CLOEXEC);   /* it may be a FIFO by now */
+            if (fd >= 0) {
+                size = (size_t)st.st_size;
+                (void)posix_fadvise(fd, 0, (off_t)size, POSIX_FADV_WILLNEED);
+                close(fd);
+        }   }
+        pf->announced[n % FIO_PF_ANNOUNCE] = size;
+        ahead += size;
+    }
+    pf->nextAnnounced = n;
+#else
+    (void)pf;
+#endif
+}
+
 /* Read chunk @c, slot @i, from the current file or the next one, into the current buffer if there
  * is room, else into the next one, as soon as that has been used up.
  * @return : 0 if there is nothing left, or nobody wants it any more. */
@@ -548,6 +585,7 @@ static int FIO_FeedPrefetcher_fillFromFiles(FIO_FeedPrefetcher* pf, long long c,
         file = FIO_FeedPrefetcher_nextFile(pf, &st);
         if (file < 0) return 0;
     }
+    FIO_FeedPrefetcher_announceFiles(pf);
     want = (size_t)MIN((U64)pf->cap, pf->left);
     pthread_mutex_lock(&(pf->mx));
     if (want > pf->cap - pf->fillPos) {
