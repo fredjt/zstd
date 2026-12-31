@@ -1759,3 +1759,7 @@ main thread.
 With the server, 256 files of 1 MB : 0.18 s instead of 0.25 (3070). Ctrl-C no longer leaves an
 incomplete output now and then, which it did before too. Numbers in `doc/perf_results.md`
 (G69).
+
+Measured afterwards on real disks (`doc/perf_results.md`, Real disks) : uncached input is limited by
+the disk. Next candidate : have the kernel read the next ~16 files of a series ahead, ~1/3 less for
+many uncached files.

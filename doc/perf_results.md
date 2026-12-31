@@ -1497,6 +1497,37 @@ without a server looked 5% slower than G67's. 17 alternating rounds : 421 and 42
 Verified on the 3070 and 3060 : the checks of G68, against G68 (same frames); new, with and
 without a server : metadata, inputs that are outputs, a file given twice, write errors, a
 later file that ends the program, a read-only directory, and Ctrl-C at random times (2632
-runs on both cards, 811 of decompression : no partial output, no file lost); random delays in
+runs on both cards, and 811 more of decompression : no partial output, no file lost); random delays in
 the writer. The scripts now
 also report tests that have not given a result.
+
+## Real disks (2026-12-30, measurement only)
+
+All timings above have their files in memory. Here on the T7910's disks : a SATA SSD (MX500) and
+a hard disk (SAS, 7200 rpm). -3, 256 MB of /usr/lib + /usr/share, 3070, G69, median of 3 (hard disk :
+2). ms until the command ends; its output is then mostly still in the page cache (on the SSD it
+takes 0.2 s more to be on the disk, 0.8 s as 256 files). "Uncached" : the input was evicted first
+(on the SSD, checked with fincore). `cat` : what reading alone takes.
+
+| | cat | CPU -T1 | CPU -T4 | CPU -T16 | GPU | GPU server |
+|---|---|---|---|---|---|---|
+| SSD, 1 file, cached | 7 | 1783 | 586 | 321 | 346 | **147** |
+| SSD, 1 file, uncached | 499 | 1872 | 681 | 595 | 590 | **513** |
+| SSD, 256 x 1 MB, cached | 8 | 2035 | 4569 | 4313 | 436 | **168** |
+| SSD, 256 x 1 MB, uncached | 836 | 3113 | | | 1034 | **912** |
+| Hard disk, 1 file, cached | 7 | 1731 | 586 | 314 | 364 | **155** |
+| Hard disk, 1 file, uncached | 2034 | 2309 | 2095 | 2098 | 2106 | 2051 |
+
+- Uncached, the disk sets the pace : with the server, zstd takes 1 to 3% longer than cat for one
+  file, 9% for 256. A faster GPU path would not show.
+- Several uncached files are read more slowly than one, as each is only asked for when the one
+  before it is done. Plain reads, with posix_fadvise(WILLNEED) on the next files :
+
+| files ahead | 0 | 1 | 4 | 16 | 64 | zstd, GPU server |
+|---|---|---|---|---|---|---|
+| SSD, 256 x 1 MB | 842 | 559 | 567 | 554 | 552 | 921 |
+| SSD, 64 x 4 MB | 754 | 567 | 560 | 533 | 559 | 811 |
+| SSD, 512 x 256 KB | 576 | 375 | 352 | 352 | 328 | 600 |
+| Hard disk, 256 x 1 MB | 2464 | 2235 | 1891 | 1728 | 1610 | 2445 |
+
+  So the CLI's reader could save about a third there by announcing the next ~16 files.
